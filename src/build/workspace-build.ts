@@ -110,8 +110,10 @@ function sawRunning(id: number, pods: readonly KPod[]): void {
 /**
  * Of `pods`, the build pods of workspace `io.workspaceId` that have not ended, the call numbers of those whose command may still
  * run. A pod whose command has ended stays Running until the kubelet sees its container exit, a few seconds after the session
- * read the end; it has nothing left to run, so it does not hold the next command back. Its call's status is read only for a pod
- * this process saw Running on an earlier look, at most every STATUS_EVERY_MS, so a long build waited behind costs few reads.
+ * read the end; it has nothing left to run, so it does not hold the next command back. Its call's status is read on the first
+ * look at it Running and then at most every STATUS_EVERY_MS, so a long build waited behind costs few reads. The first look must
+ * read it: the next line of a build starts its command the moment the line before it ends, while that line's pod still reads
+ * Running, and a background start is refused rather than wait (workspace-tools.ts shell).
  * Only an exit the command wrote ends it: a workspace pod that starts again marks its unfinished calls killed (`ws init`) while
  * their build pods may still run them, so a killed call, and a status that cannot be read, count as running.
  */
@@ -121,11 +123,12 @@ async function callsRunning(io: BuildIo, pods: readonly KPod[], now: number = Da
   const out: number[] = [];
   for (const p of pods) {
     const n = Number(p.metadata.labels?.[BUILD_CALL_LABEL]);
-    const look = kept.get(p.metadata.name);
-    if (p.status?.phase !== "Running" || !(n > 0) || !look) {
+    if (p.status?.phase !== "Running" || !(n > 0)) {
       out.push(n);
       continue;
     }
+    let look = kept.get(p.metadata.name);
+    if (!look) kept.set(p.metadata.name, (look = { readAt: null, ended: false }));
     if (look.ended) continue;
     if (look.readAt !== null && now - look.readAt < STATUS_EVERY_MS) {
       out.push(n);

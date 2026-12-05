@@ -264,7 +264,31 @@ test("a build pod still running a call its restarted workspace pod marked killed
   kube.builds.delete("ws-1-build-9997");
   assert.ok(r.isError && /^not run: the workspace's other build command/.test(r.text), r.text);
   assert.equal(kube.created.length, before);
-  assert.equal(kube.statusReads.get("9997"), 1, "seen running on the first look, read on the next, not again within the interval");
+  assert.equal(kube.statusReads.get("9997"), 1, "read on the first look, not again within the interval");
+});
+
+test("a build pod this process never saw running, whose call has ended, does not hold the next command back", async () => {
+  // A build's next line starts its command in the background the moment the line before it ends, while that line's pod still
+  // reads Running until the kubelet sees the exit. A process that never listed that pod Running (a runner that restarted since,
+  // or one that followed the line through its call's status alone) reads the call's status instead of counting it as running.
+  assert.equal((await run(["sh", helper, "run", "9995", "60", "--", "true"])).code, 0);
+  kube.builds.set("ws-1-build-9995", { metadata: { name: "ws-1-build-9995", labels: { "craft.build/workspace-build": String(ws), "craft.build/build-call": "9995" } }, spec: { nodeName: "node-a" }, status: { phase: "Running" } });
+  writeFileSync(join(root, "src/build-next.sh"), "echo next\n");
+  kube.pendingReads = 0;
+  const before = kube.created.length;
+  const r = await shellCall({ command: "sh ./build-next.sh", background: true });
+  kube.builds.delete("ws-1-build-9995");
+  assert.ok(!r.isError, r.text);
+  assert.equal(kube.created.length, before + 1, "the command gets its own build pod");
+  assert.ok((kube.statusReads.get("9995") ?? 0) > 0, "the ended call is read on the first look");
+  const { id } = JSON.parse(r.text) as { id: number };
+  const session = new WorkspaceSession(db, api, ws);
+  const status = async () => await session.call("shell_status", { id, wait_sec: 2 }, Number((await db.get(db.k.insertInto("workspace_calls")
+    .values({ workspace_id: ws, tool: "shell_status", args: JSON.stringify({ id, wait_sec: 2 }), state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id));
+  let st = await status();
+  for (let i = 0; i < 10 && !/^exited/.test(st.text); i++) st = await status();
+  assert.match(st.text, /^exited 0 after .*\nnext/, st.text);
+  for (let i = 0; i < 50 && [...kube.builds.values()].some((p) => p.status?.phase === "Running"); i++) await new Promise((res) => setTimeout(res, 100));
 });
 
 test("a pod the namespace's quota refuses is a named wait, made once the quota lets it, through a failed read", async () => {
