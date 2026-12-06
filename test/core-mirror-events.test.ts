@@ -12,8 +12,9 @@ import { addInbox } from "../src/data/item/inbox.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { drainInbox, emit } from "../src/item/events.ts";
-import { STRANDED_GRACE_MS, sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
+import { mergeSweepViolations, STRANDED_GRACE_MS, sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
 import { sweepStep } from "../src/runner/core-steps.ts";
+import { computeChecks } from "../src/health-checks.ts";
 import { loadSweepMark } from "../src/data/jobs/index.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
 import { WritePacedError } from "../src/github/write.ts";
@@ -189,6 +190,77 @@ test("the sweep step saves where its re-runs stopped and runs its later passes; 
     assert.equal(after?.resumeAfter, null, "the next sweep reached the last item");
     assert.equal((mark?.checked ?? 0) + (after?.checked ?? 0), 3, "and re-ran only the items the first one left");
     assert.doesNotMatch(rest.note ?? "", /next sweep/);
+  } finally {
+    await t.close();
+  }
+});
+
+test("partial sweeps carry earlier broken invariants on items outside the latest slice until a sweep covers them", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, {
+      1: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+      2: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+      3: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+    });
+    // Item 1 has a running task whose run ended within STRANDED_GRACE_MS (keeps an I2 violation across rechecks);
+    // items 2 and 3 have live claimed runs (healthy).
+    const t1 = await insertTask(db, { item: key(1), kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, at(0));
+    assert.ok(await moveTask(db, t1.id, ["queued"], { state: "running", at: at(0) }));
+    const r1 = await insertRun(db, { taskId: t1.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(0) });
+    assert.ok(await endRun(db, r1.id, { end: "infra", layer: "runner", error: `${REPORT_LOST} lost` }, { at: at(5) }));
+    for (const n of [2, 3]) {
+      const tk = await insertTask(db, { item: key(n), kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, at(0));
+      assert.ok(await moveTask(db, tk.id, ["queued"], { state: "running", at: at(0) }));
+      await insertRun(db, { taskId: tk.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(0) });
+    }
+
+    // First sweep stops after item 1 and records item 1's I2 violation.
+    let calls = 0;
+    await sweepStep(db, at(10), undefined, { timeUp: async () => ++calls > 0 });
+    const first = await loadSweepMark(db);
+    assert.deepEqual(first?.resumeAfter, key(1));
+    assert.deepEqual(first?.violations.map((v) => [v.ref, v.invariant]), [["app#1", "I2"]]);
+    assert.equal((await computeChecks(db, Date.parse(at(11)))).find((c) => c.id === "core")?.state, "fail");
+
+    // Second sweep covers only items 2 and 3 (both healthy): item 1's fault stays in the mark and in health.
+    await sweepStep(db, at(15));
+    const second = await loadSweepMark(db);
+    assert.equal(second?.resumeAfter, null);
+    assert.deepEqual(second?.violations.map((v) => [v.ref, v.invariant]), [["app#1", "I2"]]);
+    assert.equal((await computeChecks(db, Date.parse(at(16)))).find((c) => c.id === "core")?.state, "fail");
+
+    // Once item 1 is fixed and the next sweep covers its slice again, the carried violation clears.
+    await insertRun(db, { taskId: t1.id, try: 2, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(17) });
+    calls = 0;
+    await sweepStep(db, at(20), undefined, { timeUp: async () => ++calls > 0 });
+    const third = await loadSweepMark(db);
+    assert.deepEqual(third?.resumeAfter, key(1));
+    assert.deepEqual(third?.violations, []);
+    assert.equal((await computeChecks(db, Date.parse(at(21)))).find((c) => c.id === "core")?.state, "ok");
+
+    // Pure merge rules: I1 never carries over; checked refs outside the slice are replaced without duplicates;
+    // items inside the slice clear even if they left SWEPT_STATES and were not in checkedRefs.
+    const merged = mergeSweepViolations(
+      [
+        { ref: "app#1", invariant: "I2", detail: "old outside" },
+        { ref: "app#2", invariant: "I1", detail: "created idle" },
+        { ref: "app#3", invariant: "I5", detail: "resting checked" },
+        { ref: "app#5", invariant: "I2", detail: "inside slice but left swept states" },
+        { ref: "app#9", invariant: "I2", detail: "after slice" },
+      ],
+      {
+        startedAfter: key(3),
+        resumeAfter: key(6),
+        checkedRefs: new Set(["app#3", "app#6"]),
+        violations: [{ item: key(3), invariant: "I5", detail: "resting fresh" }],
+      },
+    );
+    assert.deepEqual(merged, [
+      { ref: "app#1", invariant: "I2", detail: "old outside" },
+      { ref: "app#9", invariant: "I2", detail: "after slice" },
+      { ref: "app#3", invariant: "I5", detail: "resting fresh" },
+    ]);
   } finally {
     await t.close();
   }

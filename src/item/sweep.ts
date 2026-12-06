@@ -25,11 +25,19 @@ export const STRANDED_GRACE_MS = 30 * 60_000;
 /** `reduce`: the item's reducer step threw; the sweep went on with the other items. */
 export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I8" | "I10" | "reduce"; detail: string };
 /**
- * `checked` counts the items re-run in this sweep (with those an interrupted run of it re-ran before). `resumeAfter` is the last
- * item re-run when the sweep stopped at its time slice, the start of the next sweep's re-runs; null when the re-runs reached the
- * last item.
+ * `checked` counts the items re-run in this sweep (with those an interrupted run of it re-ran before). `startedAfter` is the item
+ * after which this sweep's re-runs began (null when they started at the first item). `resumeAfter` is the last item re-run when
+ * the sweep stopped at its time slice, the start of the next sweep's re-runs; null when the re-runs reached the last item.
+ * `checkedRefs` holds every item whose invariants or mirror-diff step this sweep ran.
  */
-export type SweepReport = { checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[]; resumeAfter: ItemKey | null };
+export type SweepReport = {
+  checked: number;
+  corrected: { item: ItemKey; waitKind: WaitKind | null }[];
+  violations: Violation[];
+  startedAfter: ItemKey | null;
+  resumeAfter: ItemKey | null;
+  checkedRefs: Set<string>;
+};
 /**
  * How far a sweep's re-runs got: the last item re-run (in repo, number order) and the report until then. `start` is the item after
  * which this sweep's re-runs began (null: at the first item).
@@ -95,7 +103,8 @@ export const SWEEP_DEPS: SweepDeps = {
  */
 export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: SweepOptions = {}): Promise<SweepReport> {
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
-  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [], resumeAfter: null };
+  const checkedRefs = new Set<string>();
+  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [], startedAfter: null, resumeAfter: null, checkedRefs };
   // First, so the items a lift resumes are re-run in this pass when they fall inside its slice (after `o.after`, before the time
   // slice ends); the others are re-run by the sweep that reaches them.
   await d.liftPostMergeTrips(db);
@@ -115,6 +124,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
       : r.github === "MERGED" ? { item: r.item, at: now, kind: "merged", by: r.mergedBy, sha: null } : { item: r.item, at: now, kind: "closed", by: null };
     try {
       const done = await d.reduceItem(db, event);
+      checkedRefs.add(itemId(r.item));
       if (done.after !== r.state) report.corrected.push({ item: r.item, waitKind: null });
     } catch (e) {
       failed(r.item, `the ${event.kind} event the mirror shows`, e);
@@ -152,6 +162,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
             report.checked++;
             last = item;
             rechecked.add(itemId(item));
+            checkedRefs.add(itemId(item));
             const r = await d.recheckItem(db, item, now);
             const wait = stateOf(r.next, before).wait;
             if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
@@ -170,6 +181,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   };
   await rerunFrom(o.from?.after ?? from);
   if (from && !report.checked) { from = undefined; await rerunFrom(from); }
+  report.startedAfter = from ?? null;
 
   const runsByTask = new Map<number, number>();
   for (const run of await d.liveRuns(db)) runsByTask.set(run.taskId, (runsByTask.get(run.taskId) ?? 0) + 1);
@@ -201,6 +213,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
       d.openQuestionsOf(db, page),
     ]));
     for (const item of page) {
+      checkedRefs.add(itemId(item));
       const row = rows.get(itemId(item));
       if (!row) continue;
       const live = tasks.get(itemId(item)) ?? [];
@@ -220,6 +233,45 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
     if (missing.length < I1_CHUNK) break;
   }
   return report;
+}
+
+/** Order of items in `itemsInStates`: repo bytewise, then number ascending. */
+const cmpItem = (a: ItemKey, b: ItemKey): number => (a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : a.number - b.number);
+
+/** Parses `repo#number` from a stored violation ref; null when unreadable. */
+function parseItemRef(ref: string): ItemKey | null {
+  const i = ref.lastIndexOf("#");
+  if (i <= 0) return null;
+  const n = Number(ref.slice(i + 1));
+  return Number.isInteger(n) ? { repo: ref.slice(0, i), number: n } : null;
+}
+
+/** Whether `item` falls inside the swept slice `(after, through]` (null after = from the start; null through = to the end). */
+function inSlice(item: ItemKey, after: ItemKey | null, through: ItemKey | null): boolean {
+  if (after && cmpItem(item, after) <= 0) return false;
+  if (through && cmpItem(item, through) > 0) return false;
+  return true;
+}
+
+/**
+ * Combines the latest sweep's violations with the previous sweep mark's: a partial sweep checks invariants only on its slice
+ * (`startedAfter`..`resumeAfter`), so earlier faults on items outside that slice stay in health until a later sweep covers them.
+ * I1 (a missing row) is fixed on the sweep that reports it and is never carried over; any item checked in this sweep (including
+ * resting rows with work and mirror diffs) or inside its slice is replaced by this sweep's result.
+ */
+export function mergeSweepViolations(
+  prev: readonly { ref: string; invariant: string; detail: string }[],
+  r: Pick<SweepReport, "violations" | "startedAfter" | "resumeAfter" | "checkedRefs">,
+): { ref: string; invariant: string; detail: string }[] {
+  const current = r.violations.map((v) => ({ ref: itemId(v.item), invariant: v.invariant, detail: v.detail }));
+  if (!prev.length || (!r.startedAfter && !r.resumeAfter)) return current;
+  const covered = new Set<string>([...r.checkedRefs, ...current.map((v) => v.ref)]);
+  const carried = prev.filter((v) => {
+    if (v.invariant === "I1" || covered.has(v.ref)) return false;
+    const key = parseItemRef(v.ref);
+    return key !== null && !inSlice(key, r.startedAfter, r.resumeAfter);
+  });
+  return [...carried, ...current];
 }
 
 /** Rows the I1 check creates per read, and reads per sweep: the rest are created by the next sweep. */

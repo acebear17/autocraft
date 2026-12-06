@@ -19,7 +19,7 @@ import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
 import { loadFacts, loadFactsMany, sessionEnvironments, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
-import { sweep, type SweepCursor } from "../item/sweep.ts";
+import { mergeSweepViolations, sweep, type SweepCursor } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { withdrawCall } from "../remote/calls.ts";
@@ -618,7 +618,7 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   await saveSweepMark(db, {
     at: now, checked: r.checked,
     corrected: r.corrected.map((c) => ({ ref: itemId(c.item), waitKind: c.waitKind })),
-    violations: r.violations.map((v) => ({ ref: itemId(v.item), invariant: v.invariant, detail: v.detail })),
+    violations: mergeSweepViolations(prev?.violations ?? [], r),
     resumeAfter: r.resumeAfter,
   });
   const log = o.log ?? (() => {});
