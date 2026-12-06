@@ -4,7 +4,7 @@
 // calls or agent runs, which lie outside it, runs again under the writer lock (outsideJobs).
 import { appendFileSync } from "node:fs";
 import type { Db } from "../db/index.ts";
-import { clearLeases, expiredHolds, jobLeftovers, jobsBatch, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markEndedStatements, markResumed, releaseJobLeases, releaseLeases, JOBS_READY_CHANNEL, removeLaneState, NEWER_STATE_FAILED, RUNNER_STOPPED, saveLaneState, serverNowIso, type HeldRow, type ResumeKind } from "../data/jobs/index.ts";
+import { clearLeases, expiredHolds, jobLeftovers, jobsBatch, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markEndedIds, markEndedStatements, markResumed, releaseJobLeases, releaseLeases, JOBS_READY_CHANNEL, removeLaneState, NEWER_STATE_FAILED, RUNNER_STOPPED, saveLaneState, serverNowIso, type HeldRow, type HoldGuard, type ResumeKind } from "../data/jobs/index.ts";
 import { failRunning } from "../data/inference/index.ts";
 import { clearJobReplies, withdrawJobCalls } from "../data/runners/index.ts";
 import { MAX_RESUMES } from "./resuming.ts";
@@ -107,7 +107,7 @@ export async function cancelJob(db: Db, id: number, by: string): Promise<void> {
  * (or, after an unclean stop, MAX_RESUMES crash resumes), or it is a command-line run (`requested_by` cli: its process belongs to
  * the command, which records its end). A job a command only queues (CLI_QUEUE_BY) runs under the runner like any other, so it resumes.
  */
-export async function resumeJobs(db: Db, rows: { id: number; kind: ResumeKind }[], why: string): Promise<Set<number>> {
+export async function resumeJobs(db: Db, rows: { id: number; kind: ResumeKind; hold?: HoldGuard }[], why: string): Promise<Set<number>> {
   if (!rows.length) return new Set();
   const kinds = new Map(rows.map((r) => [r.id, r.kind]));
   const resumed = await jobsWrite(db, async () => {
@@ -210,30 +210,44 @@ export const mayRecover = (r: Pick<HeldRow, "held_by" | "held_until">, now: stri
  * failed (it may not resume). Their own calls, replies, model calls and work leases end as recoverJobs describes; with `scoped` that
  * happens here, job by job, else the caller sweeps them with those of every other job it takes.
  */
-async function takeBack(db: Db, rows: HeldRow[], kind: ResumeKind, o: TakeBack & { why: string; who: string; scoped: boolean }): Promise<Set<number>> {
+async function takeBack(db: Db, rows: HeldRow[], kind: ResumeKind, o: TakeBack & { why: string; who: string; scoped: boolean; expired?: boolean }): Promise<Set<number>> {
   if (!rows.length) return new Set();
-  for (const r of rows) o.stop(r);
+  const holdOf = (r: HeldRow): HoldGuard => ({
+    heldBy: r.held_by,
+    epoch: Number(r.hold_epoch),
+    ...(o.expired || (r.held_by !== null && r.held_until !== null && !mayTakeOver(r.held_by)) ? { expired: true } : {}),
+  });
+  const guards = new Map(rows.map((r) => [r.id, holdOf(r)]));
+  for (const r of rows) {
+    if (!guards.get(r.id)!.expired) o.stop(r);
+  }
   const cancelled = new Set(rows.filter((r) => r.cancel_requested_at !== null).map((r) => r.id));
-  const resumed = await resumeJobs(db, rows.filter((r) => !cancelled.has(r.id)).map((r) => ({ id: r.id, kind })), o.why);
+  const resumed = await resumeJobs(db, rows.filter((r) => !cancelled.has(r.id)).map((r) => ({ id: r.id, kind, hold: guards.get(r.id)! })), o.why);
   const ended = rows.filter((r) => !resumed.has(r.id));
-  // Only a job the restart ended keeps the calls open task runs wait on (as in endJob); a cancelled one or one stopped at its deadline does not.
-  const stopped = new Set(ended.filter((r) => !cancelled.has(r.id) && !DEADLINE_ERROR.test(r.error ?? "")).map((r) => r.id));
-  await jobsWrite(db, async () => {
-    await markEnded(db, ended.map((r) => ({ id: r.id, state: cancelled.has(r.id) ? "cancelled" : "failed", error: cancelled.has(r.id) ? r.error : r.error ?? RUNNER_STOPPED, clearProgress: false })));
-    await dropJobCalls(db, "The runner stopped during this call.", ended.filter((r) => !stopped.has(r.id)).map((r) => r.id));
+  const endedIds = ended.length ? await jobsWrite(db, async () => {
+    const ids = new Set(await markEndedIds(db, ended.map((r) => ({ id: r.id, state: cancelled.has(r.id) ? "cancelled" : "failed", error: cancelled.has(r.id) ? r.error : r.error ?? RUNNER_STOPPED, clearProgress: false, hold: guards.get(r.id)! }))));
+    if (!ids.size) return ids;
+    const gone = ended.filter((r) => ids.has(r.id));
+    // Only a job the restart ended keeps the calls open task runs wait on (as in endJob); a cancelled one or one stopped at its deadline does not.
+    const stopped = new Set(gone.filter((r) => !cancelled.has(r.id) && !DEADLINE_ERROR.test(r.error ?? "")).map((r) => r.id));
+    await dropJobCalls(db, "The runner stopped during this call.", gone.filter((r) => !stopped.has(r.id)).map((r) => r.id));
     if (o.scoped) {
       // What recoverJobs sweeps for every job it takes, for these alone: the calls open task runs wait on stay (as in endJob).
       await dropJobCalls(db, "The runner stopped during this call.", [...stopped], true);
-      if (ended.length) await releaseLeases(db, { jobIds: ended.map((r) => r.id) });
+      await releaseLeases(db, { jobIds: [...ids] });
     } else {
       // Replies an earlier run of the job left unread are not kept (as in endJob).
       outsideJobs(db, await clearJobReplies(db, [...stopped], { keepOpenRuns: true }));
     }
-  });
+    return ids;
+  }) : new Set<number>();
+  const taken = new Set([...resumed, ...endedIds]);
   for (const r of rows) {
+    if (!taken.has(r.id)) continue;
+    if (guards.get(r.id)!.expired) o.stop(r);
     o.log(resumed.has(r.id) ? `job ${r.id}: left running by ${o.who}, queued to resume` : `job ${r.id}: left running by ${o.who}, marked ${cancelled.has(r.id) ? "cancelled" : "failed"}`);
   }
-  return resumed;
+  return taken;
 }
 
 /**
@@ -253,16 +267,17 @@ export async function recoverJobs(db: Db, o: TakeBack & { skip: (id: number) => 
   const mine = rows.filter((r) => !o.skip(r.id) && mayRecover(r, now));
   const kept = rows.filter((r) => !mine.includes(r)).map((r) => r.id);
   const kind = await stopBegun(db, Date.now()) ? "graceful" as const : "crash" as const;
-  await takeBack(db, mine, kind, { ...o, why: kind === "graceful" ? "the runner stopped for a restart" : "the runner restarted", who: "an earlier runner", scoped: !!o.scoped });
+  const taken = await takeBack(db, mine, kind, { ...o, why: kind === "graceful" ? "the runner stopped for a restart" : "the runner restarted", who: "an earlier runner", scoped: !!o.scoped });
+  const keep = [...kept, ...mine.filter((r) => !taken.has(r.id)).map((r) => r.id)];
   // Model calls of a runner that is gone no longer hold an account slot.
-  const orphans = await failRunning(db, "The runner stopped during this call.", o.scoped ? { noJob: true } : { exceptJobs: kept });
+  const orphans = await failRunning(db, "The runner stopped during this call.", o.scoped ? { noJob: true } : { exceptJobs: keep });
   if (orphans) o.log(`${orphans} agent runs left running by an earlier runner, marked failed`);
   if (!o.scoped) {
-    await withdrawJobCalls(db, "The runner stopped during this call.", undefined, { keepOpenRuns: true, exceptJobs: kept });
-    await clearLeases(db, kept);
+    await withdrawJobCalls(db, "The runner stopped during this call.", undefined, { keepOpenRuns: true, exceptJobs: keep });
+    await clearLeases(db, keep);
   }
-  if (rows.every((r) => mine.includes(r) || o.skip(r.id))) await noteStopped(db);
-  return mine.length;
+  if (rows.every((r) => taken.has(r.id) || o.skip(r.id))) await noteStopped(db);
+  return taken.size;
 }
 
 /**
@@ -275,8 +290,9 @@ export async function reclaimExpired(db: Db, o: TakeBack & { skip: (id: number) 
   const rows = (await expiredHolds(db)).filter((r) => !o.skip(r.id));
   if (!rows.length) return [];
   const kind = await stopBegun(db, Date.now()) ? "graceful" as const : "crash" as const;
-  await takeBack(db, rows, kind, { ...o, why: "the job's lease ran out", who: "a process whose lease ran out", scoped: true });
+  const taken = await takeBack(db, rows, kind, { ...o, why: "the job's lease ran out", who: "a process whose lease ran out", scoped: true, expired: true });
+  if (!taken.size) return [];
   const now = await serverNowIso(db);
   if ((await loadRunning(db)).every((r) => o.skip(r.id) || mayRecover(r, now))) await noteStopped(db);
-  return rows.map((r) => r.id);
+  return rows.filter((r) => taken.has(r.id)).map((r) => r.id);
 }

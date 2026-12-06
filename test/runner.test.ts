@@ -210,6 +210,56 @@ describe("runner", () => {
     await db.run(db.k.updateTable("jobs").set({ state: "cancelled" }).where("id", "=", id));
   });
 
+  test("a stale reclaimExpired does not requeue, fail, or drop leases and calls of a job another process reclaimed or renewed", async (t) => {
+    const at = new Date().toISOString();
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const future = new Date(Date.now() + 60_000).toISOString();
+    const seed = async (repo: string, crashResumes: number) => Number((await db.get(db.k.insertInto("jobs").values({
+      step: "test-echo", params: "{}", repo, requested_by: "boss", requested_at: at, state: "running", started_at: at,
+      held_by: "pod-a:1", held_until: past, hold_epoch: 1, crash_resumes: crashResumes,
+    }).returning("id")))!.id);
+    // One job still below MAX_RESUMES (stale take-back tries markResumed), one at MAX_RESUMES after B's reclaim
+    // (stale take-back falls through to markEndedIds), and one whose original holder renewed its lease in between.
+    const [reclaimed, atLimit, renewed] = [await seed("r1", 0), await seed("r2", 1), await seed("r3", 0)];
+    const rules = (id: number, repo: string) => ({ id, step: "test-echo", repo, number: null, cap: null, mutexSteps: [], logPath: join(dir, `job-${id}.log`) });
+    const all = db.all.bind(db);
+    let raced = false;
+    t.mock.method(db, "all", (async (q: Parameters<typeof db.all>[0], o?: Parameters<typeof db.all>[1]) => {
+      if (!raced && q.compile().sql.includes("lane_state")) {
+        raced = true;
+        await db.run(db.k.updateTable("jobs").set({ held_until: future }).where("id", "=", renewed));
+        assert.deepEqual(await reclaimExpired(db, { skip: () => false, stop: () => {}, log: () => {} }), [reclaimed, atLimit]);
+        for (const [id, repo] of [[reclaimed, "r1"], [atLimit, "r2"]] as const) {
+          assert.equal(await claimJob(db, { ...rules(id, repo), holder: "pod-b:1" }), 2);
+          await db.run(db.k.insertInto("work_leases").values({ key: `race:${id}`, job_id: id, step: "test-echo", taken_at: at }));
+          await db.run(db.k.insertInto("remote_calls").values({ job_id: id, step: "fixup", stage: 7, prompt_id: "fixup.patch", prompt_version: "v", tier: "top", effort: "high", asked_model: "opus", bundle: "{}", state: "queued", items: "[]", repo: "app", since: 1, seen_at: 1, queued_since: 1, max_attempts: 2, timeout_ms: 1_200_000 }));
+        }
+      }
+      return await all(q, o);
+    }) as typeof db.all);
+    const stopped: number[] = [];
+    const logs: string[] = [];
+    try {
+      assert.deepEqual(await reclaimExpired(db, { skip: () => false, stop: (r) => stopped.push(r.id), log: (l) => logs.push(l) }), []);
+    } finally {
+      t.mock.restoreAll();
+    }
+    assert.equal(raced, true);
+    assert.deepEqual(stopped, []);
+    assert.deepEqual(logs, []);
+    for (const [id, expectedCrash] of [[reclaimed, 1], [atLimit, 2]] as const) {
+      const row = (await db.get(db.k.selectFrom("jobs").select(["state", "held_by", "hold_epoch", "crash_resumes", "error"]).where("id", "=", id)))!;
+      assert.deepEqual([row.state, row.held_by, Number(row.hold_epoch), Number(row.crash_resumes), row.error], ["running", "pod-b:1", 2, expectedCrash, null]);
+      assert.equal((await db.all(db.k.selectFrom("work_leases").select("key").where("job_id", "=", id))).length, 1);
+      assert.equal((await db.get(db.k.selectFrom("remote_calls").select("state").where("job_id", "=", id)))!.state, "queued");
+    }
+    const kept = (await db.get(db.k.selectFrom("jobs").select(["state", "held_by", "hold_epoch", "crash_resumes"]).where("id", "=", renewed)))!;
+    assert.deepEqual([kept.state, kept.held_by, Number(kept.hold_epoch), Number(kept.crash_resumes)], ["running", "pod-a:1", 1, 0]);
+    await db.run(db.k.deleteFrom("work_leases").where("job_id", "in", [reclaimed, atLimit]));
+    await db.run(db.k.deleteFrom("remote_calls").where("job_id", "in", [reclaimed, atLimit]));
+    await db.run(db.k.updateTable("jobs").set({ state: "cancelled" }).where("id", "in", [reclaimed, atLimit, renewed]));
+  });
+
   test("a process whose job lease another process took records no end for the job", async () => {
     const at = new Date().toISOString();
     const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: at, state: "queued" }).returning("id")))!.id);

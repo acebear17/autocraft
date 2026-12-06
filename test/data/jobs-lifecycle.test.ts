@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { queryDb } from "../../src/db/query-db.ts";
 import {
-  addJobItems, flushJobItems, loadJobItems, loadJobs, markCancelQueued, markCancelRequested, markDeadlineStops, markEnded, markResumed, noteJobItem, openJobPulse, pulseJob, recordResult,
+  addJobItems, flushJobItems, loadJobItems, loadJobs, markCancelQueued, markCancelRequested, markDeadlineStops, markEnded, markEndedIds, markResumed, noteJobItem, openJobPulse, pulseJob, recordResult,
 } from "../../src/data/jobs/index.ts";
 import { both, seedJobs } from "./jobs-fixture.ts";
 
@@ -30,6 +30,37 @@ both("markEnded ends only running jobs, each with its own state and error, and c
   const rows = await loadJobs(db, [a!, b!, c!]);
   assert.deepEqual([a!, b!, c!].map((id) => [rows.get(id)!.state, rows.get(id)!.error, rows.get(id)!.progress]), [["done", null, null], ["failed", "boom", "half"], ["queued", null, "half"]]);
   assert.equal(await markDeadlineStops(db, [{ id: b!, error: "late" }, { id: a!, error: "late" }]), 0, "ended jobs keep their error");
+  return null;
+});
+
+both("markResumed and markEndedIds honour a hold guard and leave renewed or reclaimed jobs alone", async (db) => {
+  const [reclaimed, renewed, expiredResume, expiredEnd] = await seedJobs(db, [
+    { state: "running" }, { state: "running" }, { state: "running" }, { state: "running" },
+  ]);
+  const q = queryDb(db);
+  const past = new Date(Date.now() - 60_000).toISOString();
+  const future = new Date(Date.now() + 60_000).toISOString();
+  await q.run(q.k.updateTable("jobs").set({ held_by: "pod-b:1", held_until: future, hold_epoch: 2 }).where("id", "=", reclaimed!));
+  await q.run(q.k.updateTable("jobs").set({ held_by: "pod-a:1", held_until: future, hold_epoch: 1 }).where("id", "=", renewed!));
+  await q.run(q.k.updateTable("jobs").set({ held_by: "pod-a:1", held_until: past, hold_epoch: 1 }).where("id", "in", [expiredResume!, expiredEnd!]));
+  const stale = { heldBy: "pod-a:1", epoch: 1, expired: true };
+  const resumed = await markResumed(db, [
+    { id: reclaimed!, kind: "crash", hold: stale },
+    { id: renewed!, kind: "crash", hold: stale },
+    { id: expiredResume!, kind: "crash", hold: stale },
+  ]);
+  assert.deepEqual(resumed.map((r) => r.id), [expiredResume!]);
+  const ended = await markEndedIds(db, [
+    { id: reclaimed!, state: "failed", error: "stopped", clearProgress: false, hold: stale },
+    { id: renewed!, state: "failed", error: "stopped", clearProgress: false, hold: stale },
+    { id: expiredEnd!, state: "failed", error: "stopped", clearProgress: false, hold: stale },
+  ]);
+  assert.deepEqual(ended, [expiredEnd!]);
+  const rows = await loadJobs(db, [reclaimed!, renewed!, expiredResume!, expiredEnd!]);
+  assert.deepEqual(
+    [reclaimed!, renewed!, expiredResume!, expiredEnd!].map((id) => [rows.get(id)!.state, rows.get(id)!.held_by, Number(rows.get(id)!.hold_epoch)]),
+    [["running", "pod-b:1", 2], ["running", "pod-a:1", 1], ["queued", null, 1], ["failed", null, 1]],
+  );
   return null;
 });
 

@@ -6,7 +6,7 @@ import { atomically } from "../../db/rows.ts";
 import * as kx from "../../db/kx.ts";
 import { MAX_RESUMES, MAX_TOTAL_RESUMES } from "../../runner/resuming.ts";
 import { drainJobItems } from "./items.ts";
-import type { HeldRow } from "./leases.ts";
+import type { HeldRow, HoldGuard } from "./leases.ts";
 import { nowIso, numberOf } from "./sql.ts";
 import type { JobFlags, JobPatch, JobPulse, JobResult, PulseRow } from "./types.ts";
 
@@ -86,6 +86,19 @@ const waitingForTaker = (eb: kx.AnyEb) => {
   return eb.and([eb.exists(calls(["queued"])), eb.not(eb.exists(calls(["leased"])))]);
 };
 
+/** Matches each row whose `hold` guard is set only while that lease still stands (and, with `expired`, `held_until` is still past the server's clock). */
+const holdMatches = (db: Db, eb: kx.AnyEb, rows: readonly { id: number; hold?: HoldGuard }[]) =>
+  eb.or(rows.map((r) => {
+    const h = r.hold;
+    if (!h) return eb("id", "=", r.id);
+    return eb.and([
+      eb("id", "=", r.id),
+      h.heldBy === null ? eb("held_by", "is", null) : eb("held_by", "=", h.heldBy),
+      eb("hold_epoch", "=", h.epoch),
+      ...(h.expired ? [eb("held_until", "<", kx.serverIso(db))] : []),
+    ]);
+  }));
+
 /**
  * How a running job resumes: `graceful` after a stop of its runner, `crash` after a crash or kill (it counts toward MAX_RESUMES),
  * `handover` when its run found saved state newer than its build (NEWER_STATE_EXIT, src/runner/lifecycle.ts endJob), so a newer
@@ -100,44 +113,61 @@ export type ResumeKind = "graceful" | "crash" | "handover";
  * goes back to the queue, its lease given up; a dispatched job stays dispatched (its `dispatched_at` moves to now). Ids missing from
  * the result did not resume.
  */
-export async function markResumed(db: Db, rows: { id: number; kind: ResumeKind }[]): Promise<{ id: number; resumes: number; crash_resumes: number; log_path: string | null; dispatched_at: string | null }[]> {
+export async function markResumed(db: Db, rows: { id: number; kind: ResumeKind; hold?: HoldGuard }[]): Promise<{ id: number; resumes: number; crash_resumes: number; log_path: string | null; dispatched_at: string | null }[]> {
   if (!rows.length) return [];
   const q = queryDb(db);
   const at = nowIso();
   // A job the runner dispatched to the job workers stays dispatched, claimable again from now (as a woken one, src/data/jobs/park.ts).
-  const one = async (ids: number[], crash: boolean) => await q.all(q.k.updateTable("jobs")
-    .set((eb) => ({
-      state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), started_at: null, ended_at: null, pid: null, progress: null, error: null, held_by: null, held_until: null,
-      dispatched_at: eb.case().when("dispatched_at", "is", null).then(eb.lit(null)).else(eb.val(at)).end(),
-    }))
-    .where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "running").where("cancel_requested_at", "is", null)
-    // A park counts in `resumes` too (src/runner/park.ts) but not toward the restart limit: `waits` has its own cap.
-    .where((eb) => crash ? eb(eb("resumes", "-", eb.ref("waits")), "<", MAX_TOTAL_RESUMES) : eb.or([eb(eb("resumes", "-", eb.ref("waits")), "<", MAX_TOTAL_RESUMES), waitingForTaker(eb)]))
-    .$if(crash, (b) => b.where("crash_resumes", "<", MAX_RESUMES)).where("requested_by", "<>", "cli")
-    .where((eb) => eb.or([eb("error", "is", null), eb.and([eb.not(kx.like(db, "error", eb.val("stopped: ran past %"))), eb.not(kx.like(db, "error", eb.val("stopped: no progress for %")))])]))
-    .returning(["id", "resumes", "crash_resumes", "log_path", "dispatched_at"]));
-  const graceful = rows.filter((r) => r.kind !== "crash").map((r) => r.id), crash = rows.filter((r) => r.kind === "crash").map((r) => r.id);
+  const one = async (list: { id: number; hold?: HoldGuard }[], crash: boolean) => {
+    const out: { id: number; resumes: number; crash_resumes: number; log_path: string | null; dispatched_at: string | null }[] = [];
+    for (const part of kx.batches(list)) {
+      out.push(...await q.all(q.k.updateTable("jobs")
+        .set((eb) => ({
+          state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), started_at: null, ended_at: null, pid: null, progress: null, error: null, held_by: null, held_until: null,
+          dispatched_at: eb.case().when("dispatched_at", "is", null).then(eb.lit(null)).else(eb.val(at)).end(),
+        }))
+        .where(kx.inList(db, "id", part.map((r) => r.id), "bigint")).where("state", "=", "running").where("cancel_requested_at", "is", null)
+        .$if(part.some((r) => r.hold !== undefined), (b) => b.where((eb) => holdMatches(db, eb, part)))
+        // A park counts in `resumes` too (src/runner/park.ts) but not toward the restart limit: `waits` has its own cap.
+        .where((eb) => crash ? eb(eb("resumes", "-", eb.ref("waits")), "<", MAX_TOTAL_RESUMES) : eb.or([eb(eb("resumes", "-", eb.ref("waits")), "<", MAX_TOTAL_RESUMES), waitingForTaker(eb)]))
+        .$if(crash, (b) => b.where("crash_resumes", "<", MAX_RESUMES)).where("requested_by", "<>", "cli")
+        .where((eb) => eb.or([eb("error", "is", null), eb.and([eb.not(kx.like(db, "error", eb.val("stopped: ran past %"))), eb.not(kx.like(db, "error", eb.val("stopped: no progress for %")))])]))
+        .returning(["id", "resumes", "crash_resumes", "log_path", "dispatched_at"])));
+    }
+    return out;
+  };
+  const graceful = rows.filter((r) => r.kind !== "crash"), crash = rows.filter((r) => r.kind === "crash");
   const run = async () => [...(graceful.length ? await one(graceful, false) : []), ...(crash.length ? await one(crash, true) : [])];
-  return graceful.length && crash.length ? await db.write(run) : await run();
+  const stmts = kx.batches(graceful).length + kx.batches(crash).length;
+  return stmts > 1 ? await db.write(run) : await run();
 }
 
-/** Sets the end of running jobs (a job that left `running` meanwhile is untouched): state, error as given, pid and lease cleared, progress cleared where asked; one statement per 500 rows. */
-export async function markEnded(db: Db, rows: { id: number; state: string; error: string | null; clearProgress: boolean }[]): Promise<number> {
+/** Sets the end of running jobs (a job that left `running` or whose `hold` changed meanwhile is untouched): state, error as given, pid and lease cleared, progress cleared where asked; one statement per 500 rows. */
+export async function markEnded(db: Db, rows: { id: number; state: string; error: string | null; clearProgress: boolean; hold?: HoldGuard }[]): Promise<number> {
   const q = queryDb(db);
   let n = 0;
   for (const s of markEndedStatements(db, rows)) n += (await q.run(s)).changes;
   return n;
 }
 
+/** Like `markEnded`, returning the ids that actually ended (rows that left `running` or whose `hold` changed meanwhile are omitted). */
+export async function markEndedIds(db: Db, rows: { id: number; state: string; error: string | null; clearProgress: boolean; hold?: HoldGuard }[]): Promise<number[]> {
+  const q = queryDb(db);
+  const out: number[] = [];
+  for (const s of markEndedStatements(db, rows)) out.push(...(await q.all(s.returning("id"))).map((r) => Number(r.id)));
+  return out;
+}
+
 /** markEnded's statements, one per 500 rows; a batch takes them only without an error text, which travels as a parameter. */
-export function markEndedStatements(db: Db, rows: { id: number; state: string; error: string | null; clearProgress: boolean }[]) {
+export function markEndedStatements(db: Db, rows: { id: number; state: string; error: string | null; clearProgress: boolean; hold?: HoldGuard }[]) {
   const q = queryDb(db);
   const t = nowIso();
   return kx.batches(rows).map((part) => q.k.updateTable("jobs").set({
     state: kx.caseOf("id", part.map((r) => [r.id, r.state] as const)), ended_at: t, pid: null, held_by: null, held_until: null,
     error: kx.caseOf<string | null>("id", part.map((r) => [r.id, r.error] as const)),
     progress: (eb) => eb.case().when(kx.inList(db, "id", part.filter((r) => r.clearProgress).map((r) => r.id), "bigint")).then(eb.lit(null)).else(eb.ref("progress")).end(),
-  }).where(kx.inList(db, "id", part.map((r) => r.id), "bigint")).where("state", "=", "running"));
+  }).where(kx.inList(db, "id", part.map((r) => r.id), "bigint")).where("state", "=", "running")
+    .$if(part.some((r) => r.hold !== undefined), (b) => b.where((eb) => holdMatches(db, eb, part))));
 }
 
 /** Sets the stop error of running jobs the runner flagged for their deadline or lack of progress. */
@@ -155,7 +185,7 @@ export async function markDeadlineStops(db: Db, rows: { id: number; error: strin
 /** Running jobs with their leases, for `recover`; `error` lets the caller keep or fill the stored one. */
 export async function loadRunning(db: Db): Promise<HeldRow[]> {
   const q = queryDb(db);
-  return await q.all(q.k.selectFrom("jobs").select(["id", "pid", "cancel_requested_at", "error", "held_by", "held_until"]).where("state", "=", "running").orderBy("id"));
+  return await q.all(q.k.selectFrom("jobs").select(["id", "pid", "cancel_requested_at", "error", "held_by", "held_until", "hold_epoch"]).where("state", "=", "running").orderBy("id"));
 }
 
 /**
