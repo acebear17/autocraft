@@ -133,6 +133,28 @@ function commandsText(v: unknown): string | null {
   return Array.isArray(v) && v.every((x) => typeof x === "string") ? v.join(", ") : typeof v === "string" ? v : null;
 }
 
+/** Whether a commands field carries text longer than COMMAND_TEXT_MAX (so commandsFrom would drop it). */
+function tooLongCommands(v: unknown): boolean {
+  const s = commandsText(v);
+  return s !== null && s.length > COMMAND_TEXT_MAX;
+}
+
+/** Reason when a question's recommendation or any option's commands exceed COMMAND_TEXT_MAX; null otherwise. */
+function overLongQuestionCommands(v: unknown): string | null {
+  const o = v as Record<string, unknown> | null;
+  if (!o || typeof o !== "object") return null;
+  if (tooLongCommands(o.recommendation)) return `a review question's recommended commands are longer than the ${COMMAND_TEXT_MAX} characters a command takes`;
+  if (Array.isArray(o.options)) {
+    for (const x of o.options) {
+      const p = x as Record<string, unknown> | null;
+      if (p && typeof p === "object" && tooLongCommands(p.commands ?? p.command)) {
+        return `a review question option's commands are longer than the ${COMMAND_TEXT_MAX} characters a command takes`;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * The commands a report names, written as a maintainer would write them ("fix 3, then merge"); a list of such texts is read as
  * one. Null when the text is not plain commands, is only a yes, or is longer than the parser's own limit (COMMAND_TEXT_MAX, the
@@ -283,9 +305,9 @@ export function reviewPost(task: Task, r: TaskResult): string {
 /**
  * The run's end from the session's report. A review never pushes. `nothing-to-do` is read as a reply (a review that found
  * nothing has replied; for a delta review, unless it says otherwise, the commits are accepted). A delta review that does not
- * say whether the commits are accepted, a decision without a readable question, an issue review with no recommendation whose
- * text and commands read (one whose commands are over COMMAND_TEXT_MAX says so), or an issue review whose recommendation names
- * work beside a backlog, ask-author, hold or release, fails the try.
+ * say whether the commits are accepted, a decision without a readable question, any recommendation or question whose commands
+ * are over COMMAND_TEXT_MAX, an issue review with no recommendation whose text and commands read, or an issue review whose
+ * recommendation names work beside a backlog, ask-author, hold or release, fails the try.
  */
 export function reviewEnd(task: Task, report: SessionReport, input?: SessionInput): RunEnd {
   const scope = scopeOf(task);
@@ -303,13 +325,14 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
     summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
   };
   if (scope === "full" || scope === "issue") {
+    const o = raw.recommendation as Record<string, unknown> | null;
+    if (!(scope === "issue" && report.outcome === "needs-decision") && o && typeof o === "object" && tooLongCommands(o.commands ?? o.command)) {
+      return failed(`${scope === "issue" ? "an issue" : "a full"} review's recommended commands are longer than the ${COMMAND_TEXT_MAX} characters a command takes`, result);
+    }
     const rec = recommendationOf(raw.recommendation, repo, scope);
     // An issue review whose recommendation does not read would come back as a question nobody needs (`review and implement`
     // would stop at it); a fresh review is tried instead.
     if (scope === "issue" && !rec && report.outcome !== "needs-decision") {
-      const o = raw.recommendation as Record<string, unknown> | null;
-      const written = o && typeof o === "object" ? commandsText(o.commands ?? o.command) : null;
-      if (written && written.length > COMMAND_TEXT_MAX) return failed(`an issue review's recommended commands are longer than the ${COMMAND_TEXT_MAX} characters a command takes`, result);
       const read = o && typeof o === "object" ? commandsFrom(o.commands ?? o.command, repo) : null;
       if (read && issueDecision(read).length) return failed("an issue review's recommendation had no text", result);
       return failed(`an issue review gave no recommendation whose commands read${unreadCommands(raw.recommendation)}`, result);
@@ -322,6 +345,8 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
     if (ofIssue || scope === "post-merge") return failed(`a ${scope} review asked for a decision`, result);
     const q = questionOf(raw.question, repo, scope === "delta" && accepted === false ? "author-work" : "decision");
     if (!q) return failed("the review asked for a decision without a readable question", result);
+    const overLong = overLongQuestionCommands(raw.question);
+    if (overLong) return failed(overLong, result);
     result.question = q;
     if (posts(scope, result)) result.reply = reviewPost(task, result);
     return { end: "outcome", outcome: "needs-decision", result };

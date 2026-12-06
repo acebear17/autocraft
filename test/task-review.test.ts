@@ -174,3 +174,41 @@ test("an issue review whose recommended commands are over the limit a command ta
   assert.ok(end.end === "outcome" && end.outcome === "failed");
   assert.match(end.why, new RegExp(`longer than the ${COMMAND_TEXT_MAX} characters`));
 });
+
+test("over-long commands in a full review recommendation or a review question fail with the limit reason instead of dropping silently", () => {
+  const over = `fix: ${"Update the handler and keep its contract. ".repeat(200)}`;
+  assert.ok(over.length > COMMAND_TEXT_MAX);
+  const limitRe = new RegExp(`longer than the ${COMMAND_TEXT_MAX} characters`);
+
+  const fullRec = reviewKind.end(task, JSON.parse(JSON.stringify({
+    outcome: "replied", summary: "Reviewed.", recommendation: { text: "Fix it.", commands: over },
+  })) as SessionReport);
+  assert.ok(fullRec.end === "outcome" && fullRec.outcome === "failed");
+  assert.match(fullRec.why, limitRe);
+
+  const optionOver = reviewKind.end(task, JSON.parse(JSON.stringify({
+    outcome: "needs-decision",
+    summary: "Needs a call.",
+    question: {
+      text: "Which path should we take?",
+      options: [
+        { label: "Keep current behavior", commands: "merge", recommended: true },
+        { label: "Rewrite everything", commands: over },
+      ],
+    },
+  })) as SessionReport);
+  assert.ok(optionOver.end === "outcome" && optionOver.outcome === "failed");
+  assert.match(optionOver.why, limitRe);
+
+  const questionRecOver = reviewKind.end(task, JSON.parse(JSON.stringify({
+    outcome: "needs-decision",
+    summary: "Needs a call.",
+    question: {
+      text: "Which path should we take?",
+      recommendation: over,
+      options: [{ label: "Keep current behavior", commands: "merge", recommended: true }],
+    },
+  })) as SessionReport);
+  assert.ok(questionRecOver.end === "outcome" && questionRecOver.outcome === "failed");
+  assert.match(questionRecOver.why, limitRe);
+});
