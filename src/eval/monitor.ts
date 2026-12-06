@@ -3,6 +3,7 @@
 // eval over all of them and the report over those its reader may see.
 import type { Db } from "../db/index.ts";
 import { loadEvalFacts, loadMonitorFacts, type EvalEvidence, type EvalFacts, type MonitorFacts } from "../data/eval/index.ts";
+import { listQuietPrs } from "../data/security/index.ts";
 import type { MonitorEvidence, MonitorFinding, MonitorTrain, MonitorUnread } from "../dash/api/v2/shapes.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { DETECTOR_RULES, dur, HOUR, type Detector, type Group, type HealthCheck, type RunnerWaitFact } from "./detect.ts";
@@ -33,33 +34,69 @@ export async function defaultSources(): Promise<MonitorSources> {
   };
 }
 
-/** Who a report is for: the repos they may see, and whether records tied to no repo are theirs to see (operators and maintainers). */
-type Audience = { repos: ReadonlySet<string>; staff: boolean };
+/** Who a report is for: the repos they may see, whether records tied to no repo are theirs to see (operators and maintainers), and the quiet pull requests they may not see. */
+type Audience = { repos: ReadonlySet<string>; staff: boolean; quiet?: ReadonlySet<string> };
 type Records = { facts: EvalFacts; monitor: MonitorFacts | undefined; runnerWaits: RunnerWaitFact[] };
 
 /**
- * The records the detectors may count for `a`, so that no threshold, count, time or bound of a finding comes from a repo `a` may
- * not see: a record of another repo is left out, one tied to no repo is kept for staff only. Model call runs and finished jobs'
- * run times are the instance's history, tied to no repo here, and stay (their rate drops are staff only).
+ * The records the detectors may count for `a`, so that no threshold, count, time or bound of a finding comes from a repo or quiet
+ * pull request `a` may not see: a record of another repo or a quiet pull request is left out, one tied to no repo is kept for staff
+ * only. A merge car with a quiet member drops that member and its summary; a car holding only quiet members stays only while a
+ * visible car sits above it. Model call runs and finished jobs' run times are the instance's history, tied to no repo here, and stay
+ * (their rate drops are staff only).
  */
 function recordsFor(a: Audience, x: Records): Records {
+  const quiet = a.staff ? undefined : a.quiet;
+  const isQuiet = (repo: string, number: number): boolean => quiet !== undefined && quiet.has(`${repo}#${number}`);
+  const mentionsQuiet = (repo: string, text: string | null): boolean => {
+    if (!text || !quiet?.size) return false;
+    for (const m of text.matchAll(/(?:([A-Za-z0-9._-]+))?#([1-9][0-9]*)\b/g)) {
+      if (quiet.has(`${m[1] ?? repo}#${m[2]}`)) return true;
+    }
+    return false;
+  };
   const of = (repo: string | null): boolean => (repo === null ? a.staff : a.repos.has(repo));
   const rows = <T extends { repo: string | null }>(xs: readonly T[]): T[] => xs.filter((r) => of(r.repo));
+  const itemRows = <T extends { repo: string; number: number }>(xs: readonly T[]): T[] => xs.filter((r) => a.repos.has(r.repo) && !isQuiet(r.repo, r.number));
   const calls = <T extends { repo: string | null; refs: Ref[] }>(xs: readonly T[]): T[] => xs
-    .filter((c) => (c.repo !== null ? a.repos.has(c.repo) : c.refs.length ? c.refs.some((r) => a.repos.has(r.repo)) : a.staff))
-    .map((c) => ({ ...c, refs: c.refs.filter((r) => a.repos.has(r.repo)) }));
+    .filter((c) => {
+      const refs = c.refs.filter((r) => a.repos.has(r.repo) && !isQuiet(r.repo, r.number));
+      if (c.refs.length) return refs.length > 0 && (c.repo === null || a.repos.has(c.repo));
+      return c.repo !== null ? a.repos.has(c.repo) : a.staff;
+    })
+    .map((c) => ({ ...c, refs: c.refs.filter((r) => a.repos.has(r.repo) && !isQuiet(r.repo, r.number)) }));
+  const cleanCars = (xs: MonitorFacts["cars"]): MonitorFacts["cars"] => {
+    const cleaned = rows(xs).map((c) => {
+      const hasQuiet = c.prs.some((n) => isQuiet(c.repo, n));
+      if (!hasQuiet) return { car: mentionsQuiet(c.repo, c.summary) ? { ...c, summary: null } : c, quietOnly: false };
+      const prs = c.prs.filter((n) => !isQuiet(c.repo, n));
+      return {
+        car: { ...c, prs, summary: null, failedJob: prs.length === 0 ? null : c.failedJob },
+        quietOnly: c.prs.length > 0 && prs.length === 0,
+      };
+    });
+    const byId = new Map(cleaned.map((c) => [c.car.id, c]));
+    const kept = new Set<number>();
+    for (const c of cleaned) {
+      if (c.quietOnly) continue;
+      for (let cur: (typeof cleaned)[number] | undefined = c; cur && !kept.has(cur.car.id); cur = cur.car.belowId === null ? undefined : byId.get(cur.car.belowId)) kept.add(cur.car.id);
+    }
+    return cleaned.filter((c) => kept.has(c.car.id)).map((c) => c.car);
+  };
   const f = x.facts, m = x.monitor;
   return {
     facts: {
       ...f, queuedCalls: calls(f.queuedCalls), liveJobs: rows(f.liveJobs), endedJobs: rows(f.endedJobs),
-      audit: f.audit.filter((r) => { const t = r.target?.split("#"); return t?.length === 2 ? a.repos.has(t[0]!) : a.staff; }),
-      merged: rows(f.merged), builds: rows(f.builds), taskRuns: rows(f.taskRuns),
+      audit: f.audit.filter((r) => { const t = r.target?.split("#"); return t?.length === 2 ? a.repos.has(t[0]!) && !(quiet?.has(r.target!) ?? false) : a.staff; }),
+      merged: itemRows(f.merged),
+      builds: f.builds.filter((b) => a.repos.has(b.repo) && (b.number === null || !isQuiet(b.repo, b.number))),
+      taskRuns: itemRows(f.taskRuns),
     },
     monitor: m && {
-      ...m, items: rows(m.items), prChecks: rows(m.prChecks), cars: rows(m.cars), carRuns: rows(m.carRuns), landed: rows(m.landed),
-      ejections: rows(m.ejections), questions: rows(m.questions), leasedCalls: calls(m.leasedCalls), liveTasks: rows(m.liveTasks),
+      ...m, items: itemRows(m.items), prChecks: itemRows(m.prChecks), cars: cleanCars(m.cars), carRuns: rows(m.carRuns), landed: rows(m.landed),
+      ejections: itemRows(m.ejections), questions: itemRows(m.questions), leasedCalls: calls(m.leasedCalls), liveTasks: itemRows(m.liveTasks),
     },
-    runnerWaits: x.runnerWaits.filter((w) => a.repos.has(w.item.repo)),
+    runnerWaits: x.runnerWaits.filter((w) => a.repos.has(w.item.repo) && !isQuiet(w.item.repo, w.item.number)),
   };
 }
 
@@ -121,8 +158,10 @@ export type MonitorOptions = {
   repo?: string | null;
   /** Only findings last seen at or after this time. */
   sinceMs?: number | null;
-  /** Operators and maintainers: findings tied to no repo (health), rate drops and Task Runner waits are shown to them only. */
+  /** Operators and maintainers: findings tied to no repo (health), rate drops, Task Runner waits and quiet pull requests are shown to them only. */
   staff: boolean;
+  /** Quiet pull requests (`repo#number`) hidden from a non-staff reader; loaded from the database when absent and `!staff`. */
+  quiet?: ReadonlySet<string>;
   sources?: MonitorSources;
 };
 
@@ -132,17 +171,19 @@ export type MonitorOptions = {
  * car), or, with no named cause, every item it blocks is among the items a higher-ranked one blocks. With each repo's train line.
  */
 export async function findProblems(db: Db, o: MonitorOptions, log: (l: string) => void = () => {}): Promise<{ findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[] }> {
-  const { groups, monitor, unread } = await detectNow(db, o.sources ?? await defaultSources(), o.nowMs, log, { repos: new Set(o.readable ?? o.repos), staff: o.staff });
+  const quiet = o.staff ? new Set<string>() : (o.quiet ?? await listQuietPrs(db));
+  const isQuiet = (r: Ref): boolean => quiet.has(refKey(r));
+  const { groups, monitor, unread } = await detectNow(db, o.sources ?? await defaultSources(), o.nowMs, log, { repos: new Set(o.readable ?? o.repos), staff: o.staff, quiet });
   const visible = new Set(o.repo ? o.repos.filter((r) => r === o.repo) : o.repos);
   const repoless = o.staff && !o.repo;
-  const shown = (e: EvalEvidence): boolean => (e.ref ? visible.has(e.ref.repo) : e.repo ? visible.has(e.repo) : repoless);
+  const shown = (e: EvalEvidence): boolean => (e.ref ? visible.has(e.ref.repo) && !isQuiet(e.ref) : e.repo ? visible.has(e.repo) : repoless);
   const ranked: Ranked[] = [];
   for (const g of groups) {
     if (!o.staff && STAFF_ONLY.has(g.detector)) continue;
     const evidence = g.evidence.filter(shown).sort((a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id));
     if (!evidence.length) continue;
     const blocked = new Map<string, Ref>();
-    for (const r of [...(g.blocked ?? []), ...evidence.flatMap((e) => (e.ref ? [e.ref] : []))]) if (visible.has(r.repo)) blocked.set(refKey(r), r);
+    for (const r of [...(g.blocked ?? []), ...evidence.flatMap((e) => (e.ref ? [e.ref] : []))]) if (visible.has(r.repo) && !isQuiet(r)) blocked.set(refKey(r), r);
     const oldest = evidence[evidence.length - 1]!.at, lastSeen = evidence[0]!.at;
     if (o.sinceMs != null && Date.parse(lastSeen) < o.sinceMs) continue;
     const ageMs = Math.max(0, o.nowMs - Date.parse(oldest));

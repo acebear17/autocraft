@@ -30,7 +30,7 @@ export async function get(db: Db, req: Req): Promise<MonitorResponse> {
   if (repo !== null && !repos.includes(repo)) throw new HttpError(404, `${repo} is not a repository you can see`);
   const sinceMs = sinceOf(req.query.get("since"), nowMs);
   const [found, capacity] = await Promise.all([
-    findProblems(db, { nowMs, repos, readable, repo, sinceMs, staff: r.staff }, console.log),
+    findProblems(db, { nowMs, repos, readable, repo, sinceMs, staff: r.staff, quiet: r.quiet }, console.log),
     r.staff ? capacityLine(db, repos, nowMs) : Promise.resolve(null),
   ]);
   return { now: new Date(nowMs).toISOString(), repo, since: sinceMs === null ? null : new Date(sinceMs).toISOString(), ...found, capacity };

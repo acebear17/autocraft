@@ -161,6 +161,65 @@ test("a reader's findings count only the repos they may see: another repo's reco
   assert.ok(seen.every((f) => f.summary.startsWith(`${f.count} piece`) && f.firstSeen >= iso(NOW - 40 * M)), "no summary or age from the other repo");
 });
 
+/** Marks PR app#pr as a quiet security-fix PR (finding number `finding`). */
+async function markQuiet(w: World, finding: number, pr: number): Promise<void> {
+  await w.db.run(w.db.k.insertInto("security_findings").values({
+    repo: "app", number: finding, scan_id: 1, area: "a", title: "t", severity: "high", state: "landing",
+    refs: "[]", reach: "r", impact: "i", fingerprint: `fp-${finding}`, fix_pr: pr, created_at: iso(NOW - H), updated_at: iso(NOW - H),
+  }));
+}
+
+test("a reader without internals sees no details of quiet security-fix PRs in findings, counts or car summaries; staff still see them", async () => {
+  const w = await newWorld();
+  await markQuiet(w, 1, 30);
+  // Repeated asks & step-failing: 2 normal PRs + 1 quiet PR reaches the threshold of 3 only for staff.
+  await parkedUpdate(w, 30, 200);
+  await parkedUpdate(w, 31, 201);
+  await parkedUpdate(w, 32, 202);
+  // Question flip-flop on the quiet PR.
+  for (const i of [1, 2, 3]) {
+    await w.db.run(w.db.k.insertInto("questions").values({
+      repo: "app", number: 30, kind: "recommendation", text: `secret question ${i}`, recommendation: "[]", cause: "{}", asked_at: iso(NOW - (4 - i) * H), state: "withdrawn", withdrawn_at: iso(NOW - (4 - i) * H + 10 * M),
+    }));
+  }
+  // Stale CI wait (head SHA and conflict) on the quiet PR.
+  await w.db.run(w.db.k.insertInto("item_state").values({
+    repo: "app", number: 30, kind: "pr", state: "waiting", wait_kind: "ci", wait_ref: "head:deadbeef1234", wait_since: iso(NOW - H), updated_at: iso(NOW - H),
+  }));
+  await w.db.run(w.db.k.insertInto("pr_checks").values({
+    repo: "app", number: 30, head_oid: "deadbeef1234", overall: "failure", checks: "[]", mergeable: "CONFLICTING", fetched_at: iso(NOW - 20 * M),
+  }));
+  // Infrastructure retries on the quiet PR.
+  await w.db.run(w.db.k.insertInto("tasks").values({
+    repo: "app", number: 30, kind: "fix", pushes: 1, head_at_start: "deadbeef1234", state: "queued", infra_failures: 8, created_at: iso(NOW - 2 * H),
+  }));
+  // Quiet-only stalled car with a summary.
+  await markQuiet(w, 2, 33);
+  await car(w, 2001, [33], { firstFailedAt: NOW - 90 * M, ciRerunAt: NOW - 80 * M });
+  await w.db.run(w.db.k.updateTable("merge_batches").set({ summary: "secret failure detail on #33" }).where("id", "=", 2001));
+
+  const staffFindings = flat((await find(w, { staff: true })).findings);
+  assert.ok(staffFindings.some((f) => f.detector === "repeated-asks"));
+  assert.ok(staffFindings.some((f) => f.detector === "question-flip-flop"));
+  assert.ok(staffFindings.some((f) => f.detector === "stale-ci-wait"));
+  assert.ok(staffFindings.some((f) => f.detector === "infra-retries"));
+  assert.ok(staffFindings.some((f) => f.detector === "car-stalled" && f.evidence.some((e) => /secret failure detail/.test(e.note))));
+
+  const viewer = await find(w, { staff: false });
+  assert.deepEqual(viewer.findings, [], "non-staff sees no findings driven by quiet PRs");
+  assert.deepEqual(viewer.trains, [], "quiet-only car and PR do not appear in train lines");
+
+  // A mixed car (one normal PR + one quiet PR) stays visible for the normal PR, without the quiet PR or the car's summary.
+  await markQuiet(w, 3, 36);
+  await car(w, 2002, [35, 36], { firstFailedAt: NOW - 90 * M, ciRerunAt: NOW - 80 * M });
+  await w.db.run(w.db.k.updateTable("merge_batches").set({ summary: "culprit summary mentioning #36" }).where("id", "=", 2002));
+  const mixedViewer = flat((await find(w, { staff: false })).findings);
+  const stalled = mixedViewer.find((f) => f.detector === "car-stalled")!;
+  assert.ok(stalled, "the mixed car is still reported for its visible PR");
+  assert.deepEqual(stalled.blocked, [{ repo: "app", number: 35 }]);
+  assert.ok(stalled.evidence.every((e) => !/culprit summary|#36/.test(e.note)), "car summary is blanked when a quiet PR is in the car");
+});
+
 test("a task that waits for a Task Runner with free slots is shown to staff only", async () => {
   const w = await newWorld();
   const wait = { taskId: 5, kind: "review", item: { repo: "app", number: 7 }, since: iso(NOW - H), reasons: [{ login: "mira", takes: true, why: null, text: "may take it", numbers: null, runners: [{ slots: 4, busy: 0, skip: null }] }] };
