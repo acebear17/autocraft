@@ -177,6 +177,31 @@ test("a write permission cached over a minute ago is read again through the GitH
   assert.match(rest.sent.slice(sent).map((s) => s.body.content ?? "").join("\n"), /no write access to texturecraft/);
 });
 
+test("a permission-read failure on an @-command posts a fixed reason without GitHub API paths or internal errors", async () => {
+  await db.run(db.k.insertInto("tracked_repos").values([{ name: "texturecraft" }]).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, [{ name: "texturecraft", owner: "storytold", visibility: "public" }]);
+  await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: 3, kind: "pr", state: "OPEN", title: "Fix 3", body: "", head_oid: "sha3", url: "https://github.com/storytold/texturecraft/pull/3" }).onConflict((oc) => oc.doNothing()));
+  await coreRows(db);
+  await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "texturecraft", permission: "admin", checked_at: new Date(Date.now() - 2 * 3_600_000).toISOString() }).onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet({ permission: "admin", checked_at: new Date(Date.now() - 2 * 3_600_000).toISOString() })));
+
+  for (const [id, permission] of [
+    ["pe-http", async () => ({ kind: "error" as const, why: "GitHub permission check failed: GET /repos/secret-org/texturecraft/collaborators/nora/permission: HTTP 502" })],
+    ["pe-throw", async () => { throw new Error("SQLITE_BUSY: /var/lib/autocraft.db"); }],
+  ] as const) {
+    const own = new Pings({ db, keys, rest, search: {} as Search, log: (l) => assert.fail(l), commands: new AtCommands({ db, keys, rest, log: (l) => assert.fail(l), permission }) });
+    await own.dispatch("READY", { user: { id: "100" } });
+    const sent = rest.sent.length;
+    const m = { id, channel_id: "c1", guild_id: "g1", content: "<@100> review texturecraft#3", type: 0, author: { id: "u70" } };
+    await handleDispatch(db, keys, "MESSAGE_CREATE", m);
+    await own.dispatch("MESSAGE_CREATE", m);
+    await own.idle();
+    const posted = rest.sent.slice(sent).map((s) => s.body.content ?? "").join("\n");
+    assert.ok(!(await started()).includes("texturecraft#3"));
+    assert.match(posted, /could not read nora's write access to texturecraft \(the permission check failed\)/);
+    assert.ok(!posted.includes("/repos/") && !posted.includes("secret-org") && !posted.includes("HTTP 502") && !posted.includes("SQLITE_BUSY"), posted);
+  }
+});
+
 test("`status` in reply to a message that links a pull request answers with that pull request only, not search results", async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "texturecraft" }]).onConflict((oc) => oc.doNothing()));
   await putRepos(db, [{ name: "texturecraft", owner: "storytold", visibility: "public" }]);

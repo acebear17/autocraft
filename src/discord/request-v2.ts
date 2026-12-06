@@ -70,6 +70,9 @@ export async function discordRequest(db: Db, o: {
   read?: ReadDeps; permission?: PermissionFn;
 }): Promise<Shown> {
   const access = writeAccess(db, o.login, o.permission);
+  // Keep raw GitHub API paths and internal error text out of Discord replies.
+  const permissionError = async (repo: string): Promise<string | null> =>
+    (await access.writeError(repo)) !== null ? t("the permission check failed") : null;
   const result = await request(db, {
     actor: { login: o.login, githubId: null },
     on: null,
@@ -79,7 +82,7 @@ export async function discordRequest(db: Db, o: {
     replyTo: replyRef({ guildId: o.guildId ?? "", channelId: o.channelId ?? "", messageId: o.messageId }),
     ...(o.author ? { replyAuthor: o.author } : {}),
   // Its sender waits for the outcome.
-  }, { canWrite: access.canWrite, permissionError: access.writeError, replyLater: o.replyLater, refuseWithoutRunner: true, ...(o.read ? { readers: o.read } : {}) });
+  }, { canWrite: access.canWrite, permissionError, replyLater: o.replyLater, refuseWithoutRunner: true, ...(o.read ? { readers: o.read } : {}) });
   return shownOf(result);
 }
 
