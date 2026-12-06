@@ -12,7 +12,10 @@ import { awaitCall, enqueueCall } from "../src/remote/calls.ts";
 import { allocation, GivenBackError, WaitLimitError } from "../src/agents/call.ts";
 import { CALL_WAIT_LIMIT } from "../src/data/jobs/index.ts";
 import { resetTries, retryRule } from "../src/task/retry.ts";
-import { GIVEN_BACK } from "../src/task/contract.ts";
+import { GIVEN_BACK, NO_ROOM } from "../src/task/contract.ts";
+import { InfraError } from "../src/effects/infra.ts";
+import { insertRun, insertTask, moveTask } from "../src/data/task/index.ts";
+import { askTaskRunner, PUSH_CHECK_ID } from "../src/task/push-check.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { queueView } from "../src/remote/queue-view.ts";
 
@@ -212,6 +215,62 @@ both("a turn whose bound runner stays full until its queue limit is given back a
     assert.ok(o instanceof WaitLimitError, `the wait limit, not ${String(o)}`);
     assert.match(o.message, /u0's runner: ok/);
     assert.equal(own.full(), false);
+  } finally {
+    allocation.pollMs = poll;
+  }
+});
+
+both("askTaskRunner: a push-check call whose bound runner stays full is given back instead of ending as no-room; a roomy runner or own-lane call ends as no-room", async ({ db }) => {
+  const q = queryDb(db);
+  const poll = allocation.pollMs;
+  allocation.pollMs = 10;
+  try {
+    const [fullToken, roomy] = await seedRunners(db, 2);
+    const fresh = async () => {
+      const now = Date.now();
+      await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: now, idle_claim_at: now }).where("token_id", "=", roomy!));
+      await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: now }).where("token_id", "=", fullToken!));
+      await q.run(q.k.updateTable("main.remote_calls").set({ heartbeat_at: now, leased_at: now - 5000 }).where("state", "=", "leased"));
+      dropSnapshotCache(db);
+    };
+    await q.run(q.k.updateTable("main.remote_helpers").set({ slots: 1 }).where("token_id", "=", fullToken!));
+    await seedCall(db, { state: "leased", tokenId: fullToken!, userLogin: "u0", tier: "top" });
+    const at = new Date().toISOString();
+    const runTask = async (number: number, login: string, kind: "fix" | "do", requestedBy: { login: string; at: string; via: "github" } | null) => {
+      const task = await insertTask(db, {
+        item: { repo: "org/b", number }, kind, scope: kind === "do" ? "push" : null, pushes: true,
+        instruction: null, trigger: {}, requestedBy, headAtStart: "a".repeat(40),
+      }, at);
+      await moveTask(db, task.id, ["queued"], { state: "running", at });
+      await insertRun(db, { taskId: task.id, try: 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
+      return task;
+    };
+    const input = [{ ref: "org/b#1", kind: "fix", scope: "Fixes part 1.", title: "t", files: [{ path: "a.ts", status: "modified" }], diff: "+x\n" }];
+
+    await fresh();
+    const busyTask = await runTask(1, "u0", "fix", null);
+    let busyErr: unknown = null;
+    try { await askTaskRunner(db, busyTask, PUSH_CHECK_ID, input, "push check", { maxWaitMs: 30 }); } catch (e) { busyErr = e; }
+    assert.ok(busyErr instanceof InfraError && busyErr.layer === "runner", `expected runner InfraError, got ${String(busyErr)}`);
+    assert.ok(busyErr.message.startsWith(GIVEN_BACK), `expected GIVEN_BACK, got ${busyErr.message}`);
+    assert.match(busyErr.message, /u0's Task Runner stayed full/);
+    assert.equal(await q.get(q.k.selectFrom("main.remote_runner_cooloffs").select("token_id").where("token_id", "=", fullToken!)), undefined, "a full runner does not cool off");
+
+    await fresh();
+    const roomyTask = await runTask(2, "u1", "fix", null);
+    let roomyErr: unknown = null;
+    try { await askTaskRunner(db, roomyTask, PUSH_CHECK_ID, input, "push check", { maxWaitMs: 30 }); } catch (e) { roomyErr = e; }
+    assert.ok(roomyErr instanceof InfraError && roomyErr.layer === "runner", `expected runner InfraError, got ${String(roomyErr)}`);
+    assert.ok(roomyErr.message.startsWith(NO_ROOM), `expected NO_ROOM, got ${roomyErr.message}`);
+    assert.match(roomyErr.message, /u1's runner: ok/);
+
+    await fresh();
+    const ownTask = await runTask(3, "u0", "do", { login: "u0", at, via: "github" });
+    let ownErr: unknown = null;
+    try { await askTaskRunner(db, ownTask, PUSH_CHECK_ID, input, "push check", { maxWaitMs: 30 }); } catch (e) { ownErr = e; }
+    assert.ok(ownErr instanceof InfraError && ownErr.layer === "runner", `expected runner InfraError, got ${String(ownErr)}`);
+    assert.ok(ownErr.message.startsWith(NO_ROOM), `expected NO_ROOM, got ${ownErr.message}`);
+    assert.match(ownErr.message, /u0's runner: ok/);
   } finally {
     allocation.pollMs = poll;
   }

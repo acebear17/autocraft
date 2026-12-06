@@ -2,7 +2,7 @@
 // task's scope sentence and passes or names what is outside the scope or blocking. It runs on the Task Runner that runs the
 // task's session (the run's runner, which the item core's routing chose), in a call of its own with no tools.
 import type { Db } from "../db/index.ts";
-import { NO_ROOM, type GateInput, type GateProblem, type Task } from "./contract.ts";
+import { GIVEN_BACK, NO_ROOM, type GateInput, type GateProblem, type Task } from "./contract.ts";
 import type { PushCheckInput } from "../prompts/tasks.ts";
 import { runsOf } from "../data/task/index.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
@@ -12,11 +12,11 @@ import { awaitCall, enqueueCall } from "../remote/calls.ts";
 import { callLevel } from "../remote/level.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import { finishCallRun } from "../agents/runs.ts";
-import { NoTakerError, WaitLimitError } from "../agents/call.ts";
+import { GivenBackError, NoTakerError, WaitLimitError } from "../agents/call.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { InfraError } from "../effects/infra.ts";
 import { withdrawIfStopped } from "./stop.ts";
-import { runLane } from "../runner/core-route.ts";
+import { giveBackCheck, runLane } from "../runner/core-route.ts";
 
 export const PUSH_CHECK_ID = "task.push-check";
 /** The most a push check waits in the call queue for its Task Runner. */
@@ -72,7 +72,7 @@ export async function pushCheck(input: GateInput, db: Db): Promise<GateProblem[]
  * call's id and its reply text. No runner, no taker within PUSH_CHECK_QUEUE_WAIT_MS or a failed call is infra (runner or call);
  * `what` names the call in those errors.
  */
-export async function askTaskRunner<K extends ClaudePromptId>(db: Db, task: Task, promptId: K, input: ClaudeInput[K], what: string): Promise<{ id: number; text: string }> {
+export async function askTaskRunner<K extends ClaudePromptId>(db: Db, task: Task, promptId: K, input: ClaudeInput[K], what: string, o?: { maxWaitMs?: number }): Promise<{ id: number; text: string }> {
   const run = (await runsOf(db, task.id)).find((r) => r.endedAt === null && r.runner !== null);
   const login = run?.runner?.login;
   if (!login) throw new InfraError("runner", `task ${task.id} has no open run on a Task Runner for its ${what}`);
@@ -82,7 +82,10 @@ export async function askTaskRunner<K extends ClaudePromptId>(db: Db, task: Task
   const items = [{ repo: task.item.repo, number: task.item.number }];
   const parts = claudeParts(promptId, input, false);
   const tier = tierOfModel(model);
-  const own = runLane(task, login) === "own";
+  const lane = runLane(task, login);
+  const own = lane === "own";
+  const maxWaitMs = o?.maxWaitMs ?? PUSH_CHECK_QUEUE_WAIT_MS;
+  const giveBack = giveBackCheck(db, login, task.item.repo, tier, lane, maxWaitMs);
   const args = claudeArgs(promptId, model, false, undefined, parts.system);
   let out: Awaited<ReturnType<typeof awaitCall>>, id: number;
   try {
@@ -97,8 +100,9 @@ export async function askTaskRunner<K extends ClaudePromptId>(db: Db, task: Task
     });
     // A cancel since the try's last check did not see this call: withdrawn here; the try reads its task and stops.
     if (await withdrawIfStopped(db, task.id, id)) throw new InfraError("call", `task ${task.id} ended; its ${what} call ${id} was withdrawn`);
-    out = await awaitCall(db, id, { log: () => {}, maxWaitMs: PUSH_CHECK_QUEUE_WAIT_MS });
+    out = await awaitCall(db, id, { log: () => {}, maxWaitMs, giveBack });
   } catch (e) {
+    if (e instanceof GivenBackError) throw new InfraError("runner", `${GIVEN_BACK} ${e.message}`, { cause: e });
     if (e instanceof NoTakerError || e instanceof WaitLimitError) throw new InfraError("runner", `${NO_ROOM} ${(e as Error).message}`, { cause: e });
     throw e;
   }
