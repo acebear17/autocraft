@@ -146,4 +146,18 @@ both("a bound call whose runner holds for its usage limit until a known time nam
   const held = await why();
   assert.match(held, /olga's Task Runner \(usage limit until \d\d:\d\d UTC\)/, "the hold and when it ends");
   assert.doesNotMatch(held, /not ready/);
+
+  // A usage hold ending past the 30-minute hold limit is not named as a hold the turn will wait out.
+  await status({ readiness: "quota-held", until: new Date(Date.now() + 3 * 3600_000).toISOString() });
+  const far = await why();
+  assert.match(far, /not ready/, "a usage hold past the hold limit falls back to not ready");
+  assert.doesNotMatch(far, /usage limit until/);
+
+  // Another fresh runner of the same login that is merely not ready also prevents naming the usage hold.
+  await status({ readiness: "quota-held", until: new Date(Date.now() + 20 * 60_000).toISOString() });
+  const second = (await createToken(db, "olga", "helper-2", { kind: "runner" })).row.id;
+  await storeStatus(db, second, "olga", parseStatus({ slots: 2, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 }, readiness: "paused" }));
+  const mixed = await why();
+  assert.match(mixed, /not ready/, "a paused sibling runner prevents naming a usage hold");
+  assert.doesNotMatch(mixed, /usage limit until/);
 });

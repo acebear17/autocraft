@@ -5,7 +5,8 @@ import { orderedOf, releaseSkip, skipsRunner, type ReleaseSkip } from "./cands.t
 import { t } from "../i18n/index.ts";
 import { claimClass, gating } from "./claim-class.ts";
 import { pickCounts } from "./picks-rules.ts";
-import { hhmm, loginRenewalOf, loginWaitIn, runnerHoldOf, runnerWaitText, waitingOnIn, type RunnerWait } from "./takers.ts";
+import { hhmm, loginRenewalOf, loginWaitIn, runnerWaitText, waitingOnIn, type RunnerWait } from "./takers.ts";
+import { STATUS_FRESH_MS } from "./helpers.ts";
 import { runnerTakes } from "./rules.ts";
 import { skipsIn, taskOfStep, TASK_CHOICES } from "./my-tasks.ts";
 import { itemsFit, type ItemFilter } from "./task-items.ts";
@@ -13,11 +14,12 @@ import type { Tier } from "./protocol.ts";
 import { CALLER_STALE_MS } from "./room.ts";
 import type { Db } from "../db/index.ts";
 import { loadQueue, pickerLoginsOf, readyRunnersOf, type QueueSnapshot } from "../data/runners/index.ts";
-import { canWriteOf as roomCanWrite, freshReady, itemFilterIn, loadView, tiersOf, type RemoteView } from "./view.ts";
+import { canWriteOf as roomCanWrite, itemFilterIn, loadView, tiersOf, type RemoteView } from "./view.ts";
 import { interactivePoolHasRoom, poolHasRoom, startedOf } from "./started.ts";
 import { scaled } from "./time-scale.ts";
 import { interactive } from "./interactive-slots.ts";
 import { POOL_ROOM_WAIT_MS } from "../stages/registry.ts";
+import { TURN_QUEUE_WAIT_MS } from "../task/session.ts";
 
 /** A fresh, ready Task Runner of a user who is not cooled off. `free`: slots without the fast lane its token does not use, within its Max calls at once. */
 export type ReadyRunner = { tokenId: number; login: string; role: string; manual: boolean; tiers: ReadonlySet<Tier>; free: number; repos: ReadonlySet<string> | null; skip: ReadonlySet<string>; items?: ItemFilter };
@@ -152,8 +154,9 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
     const waits = !asked || followUp || picked !== null || r.forLogin !== null ? null : waitOf(v, r, showPicker);
     const released = releaseSkip(r, nowMs);
     const own = followUp ? r.sticky_login : r.forLogin;
+    const waitedMs = r.queuedMs + (r.queuedSince === null ? 0 : Math.max(0, nowMs - r.queuedSince));
     const renewsAt = asked && picked === null && own ? loginRenewalOf(v, own) : null;
-    const held = renewsAt === null && asked && picked === null && own ? usageHoldOf(v, own) : null;
+    const held = renewsAt === null && asked && picked === null && own ? usageHoldOf(v, own, waitedMs) : null;
     const pool = waits === null && asked && !followUp && picked === null && r.forLogin === null ? poolWaitOf(v, r, nowMs, showPicker) : null;
     const why = whyWaiting({ released: released && { ...released, shown: showPicker }, renews: renewsAt === null ? null : { login: own!, at: renewsAt, shown: showPicker }, held: held && { ...held, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker }, waits, pool }, runners, n, canWrite);
     // A call of repos or a task no ready runner takes is passed over, so it is no call ahead of the next; nor is one bound to a user.
@@ -162,7 +165,7 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
     const cls = claimClass(r, nowMs);
     calls.push({
       id: r.id, step: r.step, promptId: r.prompt_id, tier: r.tier, model: r.askedModel, refs: r.refs, repos: r.repos, forLogin: r.forLogin,
-      waitedMs: r.queuedMs + (r.queuedSince === null ? 0 : Math.max(0, nowMs - r.queuedSince)), followUp, gating: gating(r),
+      waitedMs, followUp, gating: gating(r),
       pickedBy: picked, pickUntil: picked === null ? null : r.pickUntil, seenAt: r.seen_at, lastError: r.error, why, ahead: n, of: 0, cls,
     });
   }
@@ -170,12 +173,23 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
   return { calls, runners };
 }
 
-/** The usage hold with a known end that `login`'s Task Runners wait out (WhyCall.held), while none of them is ready; else null. */
-function usageHoldOf(v: RemoteView, login: string): RunnerWait | null {
-  const key = login.toLowerCase();
-  if (v.snapshot.runners.some((r) => r.login.toLowerCase() === key && freshReady(v.snapshot, r, v.now))) return null;
-  const w = runnerHoldOf(v, login);
-  return w.hold === "usage-limit" && w.until !== null ? { ...w, login } : null;
+/**
+ * The usage hold with a known end within the turn's hold limit that `login`'s Task Runners wait out (WhyCall.held), while
+ * every fresh runner of theirs is in a usage hold (none ready, none merely not ready or cooling off); else null.
+ */
+function usageHoldOf(v: RemoteView, login: string, waitedMs: number): RunnerWait | null {
+  const key = login.toLowerCase(), nowMs = v.now;
+  const fresh = v.snapshot.runners.filter((r) => r.login.toLowerCase() === key && r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS);
+  if (!fresh.length || !fresh.every((r) => r.readiness === "quota-held" && !v.snapshot.cooled.has(r.tokenId))) return null;
+  const ends = fresh.flatMap((r) => {
+    if (r.until === null) return [];
+    const at = Date.parse(r.until);
+    return Number.isFinite(at) && at > nowMs ? [at] : [];
+  });
+  if (!ends.length) return null;
+  const until = Math.min(...ends);
+  if (waitedMs >= TURN_QUEUE_WAIT_MS || until - nowMs > TURN_QUEUE_WAIT_MS - waitedMs) return null;
+  return { login, hold: "usage-limit", until };
 }
 
 /** The pool wait of an unbound call of a person's work (WhyCall.pool): while it is within POOL_ROOM_WAIT_MS and a shared runner reports room for it. */
