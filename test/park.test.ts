@@ -614,13 +614,19 @@ test("a run in its passes holds a slot of its runner only while one of its pass 
   await savePassRecord(s.db, s.run.id, { plan: null, calls });
   assert.deepEqual(await slots(), { calling: [false], pending: 0 });
   // A pass call still queued on bob's runner holds one.
-  calls.c = { call: await call("queued") };
+  const queued = await call("queued");
+  calls.c = { call: queued };
   await savePassRecord(s.db, s.run.id, { plan: null, calls });
   assert.deepEqual(await slots(), { calling: [true], pending: 1 });
   // Queued on another login's runner, it is not bob's.
   calls.c.login = "eve";
   await savePassRecord(s.db, s.run.id, { plan: null, calls });
   assert.deepEqual(await slots(), { calling: [false], pending: 0 });
+  // A malformed non-string login in pass_record does not throw and is treated as absent.
+  await s.db.run(s.db.k.updateTable("task_runs").set({
+    pass_record: JSON.stringify({ plan: null, calls: { c: { call: queued, login: 42 }, d: { call: queued, login: { bad: true } } } }),
+  }).where("id", "=", s.run.id));
+  assert.deepEqual(await slots(), { calling: [true], pending: 1 });
   await s.t.close();
 });
 

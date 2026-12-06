@@ -613,7 +613,7 @@ export async function liveRunLanes(db: Db, nowMs: number): Promise<{ login: stri
     if (r.call_id) return [];
     const calls = parse<Partial<PassRecord> | null>(r.pass_record as string | null, null)?.calls;
     return calls && typeof calls === "object"
-      ? Object.values(calls).flatMap((c) => (c && typeof c.call === "string" && /^\d{1,15}$/.test(c.call) ? [{ id: Number(c.call), login: c.login ?? null }] : []))
+      ? Object.values(calls).flatMap((c) => (c && typeof c.call === "string" && /^\d{1,15}$/.test(c.call) ? [{ id: Number(c.call), login: typeof c.login === "string" ? c.login : null }] : []))
       : [];
   });
   const callIds = [...new Set([...rows.flatMap((r) => (r.call_id ? [Number(r.call_id)] : [])), ...passCalls.flatMap((cs) => cs.map((c) => c.id))])];
