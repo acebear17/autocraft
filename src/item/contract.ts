@@ -1137,6 +1137,8 @@ export type PrFacts = FactsBase & {
   /** `ownHead`: the head repository is the pipeline account's fork (a PR AutoCraft opened on the legacy identity). */
   /** `ownPr`: the PR's GitHub author is one of AutoCraft's logins (its implementations, carries and red-main PRs alike). */
   github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; defaultHead: string | null; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean; ownHead?: boolean; ownPr?: boolean };
+  /** Current title and body from the mirror, loaded only while a non-dropped part carries `Part.suggested`. */
+  prText?: { title: string; body: string | null };
   /** AutoCraft writes as the GitHub App (src/github/identity.ts), which GitHub lets push no workflow change to a fork. */
   app?: boolean;
   /**
@@ -1289,6 +1291,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "draft-changed"; draft: boolean }
   /** The PR's base branch changed on GitHub: next() re-reads the base, so a base question whose cause is gone is withdrawn. */
   | { kind: "base-changed"; base: string }
+  /** The PR's title or body changed on GitHub while a part holds a suggested description change (Part.suggested). */
+  | { kind: "description-changed" }
   | { kind: "mergeable-changed"; mergeable: "mergeable" | "conflicting" | "unknown" }
   | { kind: "comment"; author: string; commentId: string }
   | { kind: "review-submitted"; reviewer: string; state: string }

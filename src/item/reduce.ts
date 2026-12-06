@@ -197,7 +197,7 @@ const LIVE: TaskState[] = ["queued", "running"];
  * Item events that most often change nothing (a reading of what next() read already, a comment from someone the item does
  * not wait on): like a re-check, their step runs first on a read snapshot and takes the write lock only when it writes.
  */
-const READ_FIRST: readonly EventKind[] = ["checks-changed", "mergeable-changed", "comment", "files-read", "review-submitted", "draft-changed", "base-changed", "links-changed"];
+const READ_FIRST: readonly EventKind[] = ["checks-changed", "mergeable-changed", "comment", "files-read", "review-submitted", "draft-changed", "base-changed", "description-changed", "links-changed"];
 
 type TaskMove = { id: number; from: TaskState[]; patch: Parameters<typeof taskData.moveTask>[3] };
 
@@ -315,6 +315,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     // A refusal for a draft or another base clears once the PR is marked ready or retargeted.
     case "draft-changed": case "base-changed":
       clearable();
+      break;
+    case "description-changed":
       break;
     case "head-moved": {
       row.triesSince = event.at;
@@ -847,6 +849,46 @@ function describeEnds(it: Intent, task: Task, result: TaskResult, ownPr: boolean
   const named = new Set(parts);
   const suggested = { ...(d.title && { title: d.title }), edits: d.edits };
   it.row.parts = it.row.parts.map((p) => (named.has(p.n) && p.state !== "dropped" ? { ...p, suggested } : p));
+}
+
+const lf = (s: string): string => s.replace(/\r\n/g, "\n");
+
+/**
+ * Clears or trims `Part.suggested` once the PR ended (merged/closed), the part was dropped, or the PR's current title and body
+ * already carry the change (the suggested title matches, or an edit's `old` text is gone or already superseded by `new`). Parts
+ * whose suggestion was added in this same step (`prevParts` had none on that part) are kept as written. Returns `parts` unchanged
+ * when nothing is cleared.
+ */
+export function pruneSuggested(parts: Part[], pr: { title: string; body: string | null } | null, ended: boolean, prevParts?: readonly Part[]): Part[] {
+  const prevByN = prevParts ? new Map(prevParts.map((p) => [p.n, p])) : null;
+  const body = pr?.body !== null && pr?.body !== undefined ? lf(pr.body) : null;
+  let changed = false;
+  const next = parts.map((p) => {
+    const s = p.suggested;
+    if (!s) return p;
+    if (ended || p.state === "dropped") {
+      changed = true;
+      const { suggested: _, ...rest } = p;
+      return rest;
+    }
+    if (!pr || (prevByN && !prevByN.get(p.n)?.suggested)) return p;
+    const title = s.title && pr.title.trim() !== s.title.trim() ? s.title : undefined;
+    const edits = body === null ? s.edits : s.edits.filter((e) => {
+      const old = lf(e.old), now = lf(e.new);
+      return old.length > 0 && body.includes(old) && !(now.length > 0 && body.includes(now) && now.includes(old));
+    });
+    if (!title && !edits.length) {
+      changed = true;
+      const { suggested: _, ...rest } = p;
+      return rest;
+    }
+    if (title !== s.title || edits.length !== s.edits.length) {
+      changed = true;
+      return { ...p, suggested: { ...(title && { title }), edits } };
+    }
+    return p;
+  });
+  return changed ? next : parts;
 }
 
 /**
@@ -1584,6 +1626,11 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     if (unnamed) throw new Error(`effect key ${unnamed.key} does not name its item ${itemId(unnamed.item)}`);
     if (send.length) await d.enqueue(db, send, at);
 
+    const endedNow = state === "merged" || state === "closed";
+    if (row2.parts.some((p) => p.suggested)) {
+      const pruned = pruneSuggested(row2.parts, facts.kind === "pr" ? (facts.prText ?? null) : null, endedNow, original.parts);
+      if (pruned !== row2.parts) row2 = { ...row2, parts: pruned };
+    }
     const final: ItemRow = { ...row2, state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, redMain: facts.kind === "pr" ? facts.redMain : null, updatedAt: at };
     const rowWritten = !sameRow(final, stored);
     if (rowWritten) await writeRow(db, d, final, version);

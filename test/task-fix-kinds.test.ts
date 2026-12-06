@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type Facts, type ItemEvent, type ItemRow, type Next, type Part, type Question } from "../src/item/contract.ts";
-import { reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
+import { pruneSuggested, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { stopsOfRuns } from "../src/data/task/stops.ts";
 import type { GateInput, KindModule, RunEnd, SessionReport, Task, TaskRun, TaskSpec, TaskTrigger } from "../src/task/contract.ts";
 import { ciFixKind, mergedSeed } from "../src/task/kinds/ci-fix.ts";
@@ -250,6 +250,36 @@ test("fix: a part that changes only the description pushes the file parts, asks 
   } finally {
     await t.close();
   }
+});
+
+test("Part.suggested is trimmed and cleared when the author applies the description change or the PR ends", () => {
+  const suggested = {
+    title: "Decode 16-bit PNGs only",
+    edits: [
+      { old: "Also fixes 8-bit images.", new: "Only 16-bit images change." },
+      { old: "Fixes PNG decoder", new: "Fixes PNG decoder (16-bit only)" },
+    ],
+  };
+  const part: Part = { n: 3, title: "Correct the description", source: "review", blocking: false, state: "fixed", suggested };
+  const parts = [part];
+
+  // Unchanged PR title and body: keeps the whole suggestion unchanged.
+  assert.equal(pruneSuggested(parts, { title: "Fix PNG", body: "Fixes PNG decoder\nAlso fixes 8-bit images." }, false, parts), parts);
+
+  // Freshly added in this step (prevParts had no suggestion on part 3): kept as written.
+  assert.equal(pruneSuggested(parts, { title: "Decode 16-bit PNGs only", body: "" }, false, [{ ...part, suggested: undefined }]), parts);
+
+  // Author applies the first edit in their own words and extends the second (where new contains old): both edits clear, title remains.
+  const onlyTitle = pruneSuggested(parts, { title: "Fix PNG", body: "Fixes PNG decoder (16-bit only)\nOnly 16-bit paths touched." }, false, parts);
+  assert.deepEqual(onlyTitle[0]!.suggested, { title: "Decode 16-bit PNGs only", edits: [] });
+
+  // Author updates the title too: Part.suggested is cleared completely.
+  const cleared = pruneSuggested(onlyTitle, { title: "Decode 16-bit PNGs only", body: "Fixes PNG decoder (16-bit only)\nOnly 16-bit paths touched." }, false, onlyTitle);
+  assert.equal(cleared[0]!.suggested, undefined);
+
+  // Merging or closing the PR, or dropping the part, clears Part.suggested regardless of the body.
+  assert.equal(pruneSuggested(parts, null, true, parts)[0]!.suggested, undefined);
+  assert.equal(pruneSuggested([{ ...part, state: "dropped" }], null, false, parts)[0]!.suggested, undefined);
 });
 
 test("ci-fix: a push ends pushed; a failure that is not the PR's is no failed try, so its ends ask nobody", async () => {

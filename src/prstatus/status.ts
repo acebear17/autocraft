@@ -147,12 +147,14 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   if (people) out.push(people);
   if (v.queue) out.push(queueLine(v.queue));
   if (v.parts.length) out.push([t("Parts:"), ...v.parts.map(partLine)].join("\n"));
-  let suggestedLeft = SUGGESTED_TOTAL_MAX;
-  for (const p of v.parts) {
-    if (!p.suggested || p.state === "dropped") continue;
-    const section = suggestedSection(p.n, p.suggested, Math.min(SUGGESTED_SECTION_MAX, suggestedLeft));
-    suggestedLeft = Math.max(0, suggestedLeft - section.length);
-    out.push(section);
+  if (v.state !== "merged" && v.state !== "closed") {
+    let suggestedLeft = SUGGESTED_TOTAL_MAX;
+    for (const p of v.parts) {
+      if (!p.suggested || p.state === "dropped") continue;
+      const section = suggestedSection(p.n, p.suggested, Math.min(SUGGESTED_SECTION_MAX, suggestedLeft));
+      suggestedLeft = Math.max(0, suggestedLeft - section.length);
+      out.push(section);
+    }
   }
   if (v.investigation) out.push(investigationSection(v.investigation));
   if (v.plan) out.push(planSection(v.plan));

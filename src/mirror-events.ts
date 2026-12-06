@@ -17,7 +17,7 @@ import { loadComments, loadGates, loadItems } from "./data/mirror/index.ts";
 import { REVIEW_READ_FAILURES, REVIEWS_READ } from "./merge/writer-reviews.ts";
 import { namesDependency, statesDependency } from "./deps/text.ts";
 
-type ItemSeen = { kind: string; state: string; author: string | null; head: string | null; base: string | null; draft: boolean; mergeable: string | null; ci: string | null; closedAt: string | null; mergedBy: string | null; updatedAt: string | null; reviewDecision: string | null; body: string | null; stateReason: string | null };
+type ItemSeen = { kind: string; state: string; author: string | null; head: string | null; base: string | null; draft: boolean; mergeable: string | null; ci: string | null; closedAt: string | null; mergedBy: string | null; updatedAt: string | null; reviewDecision: string | null; title: string | null; body: string | null; stateReason: string | null };
 
 type CommentSeen = { id: string; author: string | null; at: string | null };
 /** A PR's stored writer opinions (review_gates): each writer's latest state by login, and whether failed reads hold its merge. */
@@ -37,7 +37,7 @@ async function read(db: Db, keys: ItemKey[], withComments: ReadonlySet<string>):
     const s = (c: string) => (typeof r[c] === "string" ? (r[c] as string) : null);
     items.set(itemId(k), {
       kind: String(r.kind), state: String(r.state), author: s("author"), head: s("head_oid"), base: s("base_ref"), draft: Number(r.is_draft ?? 0) === 1,
-      mergeable: s("mergeable"), ci: s("ci_state"), closedAt: s("closed_at"), mergedBy: s("merged_by"), updatedAt: s("updated_at"), reviewDecision: s("review_decision"), body: s("body"), stateReason: s("state_reason"),
+      mergeable: s("mergeable"), ci: s("ci_state"), closedAt: s("closed_at"), mergedBy: s("merged_by"), updatedAt: s("updated_at"), reviewDecision: s("review_decision"), title: s("title"), body: s("body"), stateReason: s("state_reason"),
     });
   }
   const full = keys.filter((k) => withComments.has(itemId(k)));
@@ -107,6 +107,9 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
       // The mirror keeps the decision, not each review, so the reviewer is not named.
       if (was.reviewDecision !== now.reviewDecision && now.reviewDecision) {
         add({ item, at, key: `review:${now.reviewDecision}:${now.head}`, kind: "review-submitted", reviewer: "a reviewer", state: now.reviewDecision });
+      }
+      if (now.state === "OPEN" && (was.title !== now.title || was.body !== now.body) && core.get(id)?.parts.some((p) => p.suggested && p.state !== "dropped")) {
+        add({ item, at, key: `description:${hash(`${now.title ?? ""}\0${now.body ?? ""}`)}`, kind: "description-changed" });
       }
     }
     const seen = new Set((before.comments.get(id) ?? []).map((c) => c.id));

@@ -79,6 +79,10 @@ test("a description change suggested for a part shows its new wording, with ment
   assert.doesNotMatch(shown, /@lee|<b>/);
   const dropped = statusText({ ...base, parts: [part("dropped")] }, o).line;
   assert.ok(!dropped.includes("Only 16-bit images change") && !dropped.includes("Decode 16-bit PNGs only"));
+  for (const state of ["merged", "closed"] as const) {
+    const ended = statusText({ ...base, state, label: state === "merged" ? "Merged" : "Closed", parts: [part("fixed")] }, o).line;
+    assert.ok(!ended.includes("Suggested description change"), `${state} PRs omit suggested description changes`);
+  }
 });
 
 test("a suggested description change is cut to fit the comment: long texts are shortened and the edits past the budget are counted", () => {

@@ -17,7 +17,7 @@ import { pacedResultOf } from "../effects/paced.ts";
 import { ciTimesMsOf, effectsOf, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
-import type { MainHeadSummary } from "../data/mirror/types.ts";
+import type { ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
 import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
@@ -1315,8 +1315,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
-    loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "card"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
+  const suggestedPrKeys = prKeys.filter((k) => rowOf(k).parts.some((p) => p.suggested && p.state !== "dropped"));
+  const [prs, prTexts, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
+    loadPrMirror(db, prKeys), suggestedPrKeys.length ? loadItems(db, suggestedPrKeys, "text") : Promise.resolve(new Map<string, ItemOf<"text">>()), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "card"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
     aheadFor(db, nowMs),
@@ -1714,6 +1715,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       reviewsUnread: reviewsUnreadOf(k),
     };
     const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt, question?.state === "open" ? question.taskId ?? null : null);
+    const textRow = prTexts.get(key);
     const facts: PrFacts = {
       ...base, kind: "pr",
       github: {
@@ -1723,6 +1725,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         // The mirror's author, who opened the PR on GitHub (`author` names the carried PR's author).
         ...(it.author && ours.has(plainLogin(it.author)) ? { ownPr: true } : {}),
       },
+      ...(textRow ? { prText: { title: textRow.title ?? "", body: textRow.body } } : {}),
       app: identity === "app",
       ...(afterUpdate ? { afterUpdate } : {}),
       landing: landingOf(landings.get(key), {

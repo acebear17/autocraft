@@ -160,6 +160,7 @@ function what(event: ItemEvent): string {
     case "files-read": return `Files read at ${short(event.head)}`;
     case "draft-changed": return event.draft ? "Marked as draft" : "Marked ready for review";
     case "base-changed": return `Base changed to ${event.base}`;
+    case "description-changed": return "Pull request description changed";
     case "mergeable-changed": return event.mergeable === "mergeable" ? "GitHub reports the branch can merge" : event.mergeable === "conflicting" ? "GitHub reports a conflict" : "GitHub has no merge state yet";
     case "comment": return `${event.author} commented`;
     case "review-submitted": return event.state === REVIEWS_READ ? "The reviews were read from GitHub again" : `${event.reviewer} reviewed (${event.state.toLowerCase().replace(/_/g, " ")})`;
