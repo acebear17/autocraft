@@ -13,7 +13,7 @@ import type { Db } from "../../db/index.ts";
 import { readConfig, SETTINGS } from "../../data/control/index.ts";
 import { REVIEW_LENSES, type ReviewLens } from "../../prompts/tasks.ts";
 import { claudePromptOf } from "../../prompts/index.ts";
-import type { FailedEnd, KindModule, PassCall, PassContext, PassPlan, ReviewPasses, RunEnd, SessionInput, SessionReport } from "../contract.ts";
+import { GIVEN_BACK, type FailedEnd, type KindModule, type PassCall, type PassContext, type PassPlan, type ReviewPasses, type RunEnd, type SessionInput, type SessionReport } from "../contract.ts";
 import { turnText } from "../kinds/prompt-text.ts";
 import { REPORT_MESSAGE, TURN_CALL, type SessionPrompt, type TurnAs } from "../session.ts";
 import { InfraError } from "../../effects/infra.ts";
@@ -663,9 +663,11 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
     if (done.length && !done.some((d) => d.got)) {
       const reasons = done.map((d, n) => `pass ${n + 1}${d.call.lens ? ` (${d.call.lens}${d.call.area !== undefined ? `, area ${d.call.area}` : ""})` : ""}: ${d.call.stopped ? `stopped (${d.call.stopped})` : d.call.error ?? "no report"}`);
       const lateOnes = done.filter((d) => d.late).length;
+      const allGivenBack = lateOnes === 0 && done.every((d) => d.failure?.layer === "runner" && d.failure.message.startsWith(GIVEN_BACK));
       // A pass that ended on its own keeps its failure layer (the infrastructure wait reads it); a cut pass has none.
-      const layer = done.find((d) => d.failure)?.failure?.layer ?? "call";
-      throw new InfraError(layer, `none of the ${done.length} specialist passes returned a report${lateOnes ? ` (${lateOnes} cut at the time limit)` : ""}: ${reasons.join("; ")}`.slice(0, NO_PASS_WHY_MAX));
+      const layer = allGivenBack ? "runner" : done.find((d) => d.failure)?.failure?.layer ?? "call";
+      const prefix = allGivenBack ? `${GIVEN_BACK} ` : "";
+      throw new InfraError(layer, `${prefix}none of the ${done.length} specialist passes returned a report${lateOnes ? ` (${lateOnes} cut at the time limit)` : ""}: ${reasons.join("; ")}`.slice(0, NO_PASS_WHY_MAX));
     }
     const finished = done.filter((d) => !d.late);
     const unreported = finished.filter((d) => !d.got);
