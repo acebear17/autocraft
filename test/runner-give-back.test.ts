@@ -131,6 +131,45 @@ both("giveBackCheck: a runner that stops taking calls during a hold, or a hold t
   assert.match((await open(late + 2 * MIN + GIVE_BACK_AFTER_MS, 31 * MIN + GIVE_BACK_AFTER_MS)) ?? "", /quota-held/);
 });
 
+both("giveBackCheck: heldUntil ignores runners with another harness or without the turn's tier", async ({ db }) => {
+  const q = queryDb(db);
+  const HOLD = 30 * 60_000, MIN = 60_000, at = NOW, iso = (ms: number) => new Date(ms).toISOString();
+  const [r0, r1] = await seedRunners(db, 2);
+  const addRunner = async (login: string, hash: string, harness: string, models: Record<string, string>) => {
+    const id = Number((await q.get(q.k.insertInto("main.mcp_tokens").values({ login, token_hash: hash, kind: "runner", created_at: "2026-05-01T00:00:00.000Z", expires_at: "2027-01-01T00:00:00.000Z" }).returning("id")))!.id);
+    await q.run(q.k.insertInto("main.remote_helpers").values({
+      token_id: id, login, readiness: "login-refresh", until: iso(at + 10 * MIN), harness, models: JSON.stringify(models),
+      reserve: JSON.stringify({ fiveHour: 20, weekly: 20 }), reported_at: at, slots: 3, busy: 0,
+    }));
+    return id;
+  };
+  // Both logins' claude top runners are quota-held with no known end.
+  await q.run(q.k.updateTable("main.remote_helpers").set({ readiness: "quota-held", until: null, reported_at: at }).where("token_id", "in", [r0!, r1!]));
+  // u0 also has a codex runner refreshing until +10 min; u1 also has a small-only claude runner refreshing until +10 min.
+  const codex = await addRunner("u0", "h-u0-codex", "codex", { top: "claude-opus-4" });
+  const smallOnly = await addRunner("u1", "h-u1-small", "claude", { small: "claude-haiku-4" });
+  dropSnapshotCache(db);
+
+  const checkCodex = giveBackCheck(db, "u0", "org/b", "top", "slots", HOLD);
+  const checkSmall = giveBackCheck(db, "u1", "org/b", "top", "slots", HOLD);
+  assert.equal(await checkCodex(at, 0), null);
+  assert.equal(await checkSmall(at, 0), null);
+  assert.equal(checkCodex.holding(), false, "a codex runner's refresh end does not hold a claude turn");
+  assert.equal(checkSmall.holding(), false, "a small-only runner's refresh end does not hold a top-tier turn");
+  const late = at + GIVE_BACK_AFTER_MS;
+  await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: late }).where("token_id", "in", [r0!, r1!, codex, smallOnly]));
+  dropSnapshotCache(db);
+  assert.match((await checkCodex(late, GIVE_BACK_AFTER_MS)) ?? "", /quota-held/);
+  assert.match((await checkSmall(late, GIVE_BACK_AFTER_MS)) ?? "", /quota-held/);
+
+  // Once u1's second claude runner offers the top tier, its refresh end holds the turn.
+  await q.run(q.k.updateTable("main.remote_helpers").set({ models: JSON.stringify({ top: "claude-opus-4", small: "claude-haiku-4" }) }).where("token_id", "=", smallOnly));
+  dropSnapshotCache(db);
+  const checkTop = giveBackCheck(db, "u1", "org/b", "top", "slots", HOLD);
+  assert.equal(await checkTop(late, GIVE_BACK_AFTER_MS), null);
+  assert.equal(checkTop.holding(), true, "a claude runner offering the turn's tier holds the turn");
+});
+
 both("a bound call whose runner holds for its usage limit until a known time names that wait", async ({ db }) => {
   const q = queryDb(db);
   await q.run(q.k.insertInto("main.access").values({ login: "olga", role: "operator" }));

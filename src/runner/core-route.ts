@@ -903,7 +903,9 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
       const st = loginState({ snapshot, accepted, pending: new Map(), interactivePending: new Map(), now: nowMs }, login, repo, [tier], lane === "interactive" ? "interactive" : "slots");
       why = st.ok || full(st.why) ? null : st.why;
       fault = !st.ok && st.fault ? st.fault : [];
-      until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs) : null;
+      until = why === "login-refresh" || why === "quota-held"
+        ? heldUntil(snapshot, login, nowMs, { harness: "claude", tier, accepted, workspace: true, interactive: lane === "interactive" })
+        : null;
       if (why === null) { since = null; ended = null; }
     }
     const holds = why === "login-refresh" || why === "quota-held";

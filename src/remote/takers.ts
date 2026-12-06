@@ -318,7 +318,7 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
     const since = st.marked.get(c.id);
     // A call bound to a login whose runners reported when they are back (a login refresh, a usage hold) waits for that end: its turn's give-back check keeps it (core-route.ts giveBackCheck).
     const own = c.parent_id !== null || c.seen_at < nowMs - CALLER_STALE_MS || pickCounts(c, nowMs, (who) => pickers.has(who))
-      || (c.forLogin !== null && heldUntil(st.snapshot, c.forLogin, nowMs) !== null);
+      || (c.forLogin !== null && heldUntil(st.snapshot, c.forLogin, nowMs, { ...(c.workspace && { harness: "claude", workspace: true }), tier: c.tier, accepted }) !== null);
     if (own || takes(c)) {
       if (since !== undefined) plan.clear.push(c.id);
     } else if (since === undefined) plan.mark.push(c.id);

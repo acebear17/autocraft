@@ -57,12 +57,25 @@ export const takesCalls = (r: RunnerRow): boolean => r.role === "maintainer" || 
 
 /**
  * When `login`'s runners are back from a hold whose end they reported: the earliest future time among its runners that take
- * calls and reported lately of a login refresh's or a usage hold's `until`, or a ready runner's harness login renewal
- * (RunnerRow.loginRenewsAt). Null when none of them names one. Pure.
+ * calls and reported lately (and match `filter`, when given: harness, workspace helper version, interactive lane and offered
+ * tier) of a login refresh's or a usage hold's `until`, or a ready runner's harness login renewal (RunnerRow.loginRenewsAt).
+ * Null when none of them names one. Pure.
  */
-export function heldUntil(s: RunnerSnapshot, login: string, nowMs: number): number | null {
+export function heldUntil(
+  s: RunnerSnapshot,
+  login: string,
+  nowMs: number,
+  filter?: { harness?: string; tier?: Tier; accepted?: Record<Tier, string[]>; workspace?: boolean; interactive?: boolean },
+): number | null {
   const key = login.toLowerCase();
-  const ends = s.runners.filter((r) => r.login.toLowerCase() === key && takesCalls(r) && r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS).flatMap((r) => {
+  const ends = s.runners.filter((r) => {
+    if (r.login.toLowerCase() !== key || !takesCalls(r) || r.reportedAt === null || r.reportedAt < nowMs - STATUS_FRESH_MS) return false;
+    if (filter?.harness !== undefined && r.harness !== filter.harness) return false;
+    if (filter?.workspace && tooOldForWorkspaces(r)) return false;
+    if (filter?.interactive && r.interactiveLane !== true) return false;
+    if (filter?.tier !== undefined && filter.accepted !== undefined && !tiersOf(r.models, filter.accepted).has(filter.tier)) return false;
+    return true;
+  }).flatMap((r) => {
     if ((r.readiness === "login-refresh" || r.readiness === "quota-held") && r.until !== null) return [Date.parse(r.until)];
     if (r.readiness === "ready" && r.loginRenewsAt != null) return [r.loginRenewsAt];
     return [];
