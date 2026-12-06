@@ -169,6 +169,22 @@ test("a task that waits for a Task Runner with free slots is shown to staff only
   assert.deepEqual(await read(false), []);
 });
 
+test("non-staff monitor requests skip computing health checks and Task Runner waits", async () => {
+  const w = await newWorld();
+  let checksCalls = 0, waitCalls = 0;
+  const tracked = {
+    runnerFreshMs: 0,
+    checks: async () => { checksCalls++; return []; },
+    runnerWaits: async () => { waitCalls++; return []; },
+  };
+  await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff: false, sources: tracked });
+  assert.equal(checksCalls, 0);
+  assert.equal(waitCalls, 0);
+  await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff: true, sources: tracked });
+  assert.equal(checksCalls, 1);
+  assert.equal(waitCalls, 1);
+});
+
 test("a failed read of the monitor's records or the health checks is named in the report, and the eval's other detectors still run", async () => {
   const w = await newWorld();
   await setEvalRepo(w.db, "app", OPERATOR);

@@ -74,11 +74,13 @@ export async function detectNow(db: Db, s: MonitorSources, nowMs: number, log: (
     log(`eval: ${name} not read: ${String((e as Error).message ?? e).slice(0, 200)}`);
     return instead;
   };
+  const staff = audience === undefined || audience.staff;
   const [facts, monitor, checks, runnerWaits] = await Promise.all([
     loadEvalFacts(db, { sinceMs: nowMs - 24 * HOUR, mergedSinceMs: nowMs - 7 * 24 * HOUR, buildsSinceMs: nowMs - 7 * 24 * HOUR }),
     loadMonitorFacts(db, { nowMs }).catch(left("records", "monitor records", undefined)),
-    s.checks(db, nowMs).catch(left("health", "health checks", [] as HealthCheck[])),
-    (s.runnerWaits?.(db, nowMs) ?? Promise.resolve([])).catch(left("runner-waits", "runner waits", [] as RunnerWaitFact[])),
+    // Health checks and Task Runner waits only give staff findings, so skip them for non-staff readers.
+    staff ? s.checks(db, nowMs).catch(left("health", "health checks", [] as HealthCheck[])) : Promise.resolve([] as HealthCheck[]),
+    staff && s.runnerWaits ? s.runnerWaits(db, nowMs).catch(left("runner-waits", "runner waits", [] as RunnerWaitFact[])) : Promise.resolve([] as RunnerWaitFact[]),
   ]);
   const all: Records = { facts, monitor, runnerWaits };
   const x = audience ? recordsFor(audience, all) : all;
