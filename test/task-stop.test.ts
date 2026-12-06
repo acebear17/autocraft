@@ -17,7 +17,7 @@ import { podsOf } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { awaitBuildTask, LINT_STEP } from "../src/task/build-check.ts";
 import { PUSH_CHECK_ID } from "../src/task/push-check.ts";
-import { sweepSessions } from "../src/task/session.ts";
+import { endSession, sweepSessions } from "../src/task/session.ts";
 import { endItemSessions, endSessionWork, stopTasks } from "../src/task/stop.ts";
 
 const HEAD = "a".repeat(40);
@@ -114,6 +114,20 @@ test("ending a session read before its workspace request committed ends the new 
   assert.equal((await getWorkspace(db, first))!.state, "ended", "the workspace read ends");
   assert.equal((await getWorkspace(db, second))!.state, "ended", "the workspace the ended row held ends too");
   assert.equal(await state(bound), "failed", "the call bound to it is withdrawn");
+  await db.close();
+});
+
+test("endSession releases the workspace on the ended row as well as the one read earlier", async () => {
+  const { db, now, workspace } = await setup();
+  const first = await workspace();
+  const stale = await insertSession(db, { item, form: "push", workspaceId: String(first), head: HEAD, lastCallId: null, startedAt: now });
+  const second = await workspace();
+  assert.ok(await updateSession(db, stale.id, { workspaceId: String(second) }));
+
+  await endSession(db, stale, now);
+  assert.equal((await sessionsOf(db, item)).find((s) => s.id === stale.id)!.state, "ended");
+  assert.equal((await getWorkspace(db, first))!.state, "ended", "the workspace read earlier is released");
+  assert.equal((await getWorkspace(db, second))!.state, "ended", "the workspace committed before ending is released too");
   await db.close();
 });
 

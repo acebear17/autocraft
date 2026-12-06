@@ -186,10 +186,12 @@ export async function sessionFor(db: Db, item: ItemKey, form: SessionForm, at: s
   return await insertSession(db, { item, form, workspaceId: null, head: null, lastCallId: null, startedAt: at });
 }
 
-/** Ends a session and releases its workspace. */
+/** Ends a session and releases its workspace (both the workspace read on `session` and the one the ended row held, when they differ). */
 export async function endSession(db: Db, session: ItemSession, at: string, workspace: WorkspaceDeps = workspaceDeps): Promise<void> {
-  if (!await endSessionRow(db, session.id, at)) return;
-  if (session.workspaceId !== null) await workspace.releaseWorkspace(db, { id: session.workspaceId, repo: session.item.repo, head: session.head ?? "" });
+  const ended = await endSessionRow(db, session.id, at);
+  if (!ended) return;
+  const ids = new Set([session.workspaceId, ended.workspaceId].filter((id): id is string => id !== null));
+  for (const id of ids) await workspace.releaseWorkspace(db, { id, repo: session.item.repo, head: session.head ?? "" });
 }
 
 /** Item states whose sessions end (endItemSessions). */
