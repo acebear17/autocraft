@@ -40,7 +40,7 @@ export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs:
       eb.case().when("ended_at", ">=", since).then(eb.ref("results")).else(eb.lit(null)).end().as("results")])
       .where((eb) => eb.or([eb.and([eb("ended_at", ">=", iso(o.buildsSinceMs)), eb("state", "in", ["done", "failed"])]), eb("state", "in", ["claimed", "running"])]))),
     q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
-      .select(["r.id", "r.task_id", "t.kind", "t.repo", "t.number", "r.try", "r.claimed_at", "r.ended_at", "r.end_kind", "r.outcome", "r.layer", "r.error", "r.workspace_id", "r.first_call_id"])
+      .select(["r.id", "r.task_id", "t.kind", "t.repo", "t.number", "t.state as task_state", "t.not_before as task_not_before", "r.try", "r.claimed_at", "r.ended_at", "r.end_kind", "r.outcome", "r.layer", "r.error", "r.workspace_id", "r.first_call_id"])
       .where("r.claimed_at", ">=", since)),
   ]));
   const num = (v: string | number | null): number | null => (v === null || !/^\d+$/.test(String(v)) ? null : Number(v));
@@ -70,7 +70,7 @@ export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs:
       steps: b.results === null ? null : stepTimes(b.results),
     })),
     taskRuns: runs.map((r) => ({
-      id: Number(r.id), taskId: Number(r.task_id), kind: r.kind, repo: r.repo, number: Number(r.number), try: Number(r.try), claimedAt: r.claimed_at, endedAt: r.ended_at, endKind: r.end_kind, outcome: r.outcome,
+      id: Number(r.id), taskId: Number(r.task_id), kind: r.kind, repo: r.repo, number: Number(r.number), taskState: r.task_state, taskNotBefore: r.task_not_before, try: Number(r.try), claimedAt: r.claimed_at, endedAt: r.ended_at, endKind: r.end_kind, outcome: r.outcome,
       layer: r.layer, error: r.error, workspaceId: num(r.workspace_id), firstCallId: num(r.first_call_id),
     })),
     firstCalls: firsts.map((c) => ({ id: Number(c.id), state: c.state, since: Number(c.since), leasedAt: c.leased_at === null ? null : Number(c.leased_at), startedAt: c.started_at === null ? null : Number(c.started_at) })),

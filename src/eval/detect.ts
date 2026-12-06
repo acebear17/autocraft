@@ -244,19 +244,24 @@ const stopped = (r: Run): boolean => r.endKind === "infra" && r.layer === "runne
 
 /**
  * Whether a given-back run counts as a failure of its step: the designed hand-off retries the task at once on whichever runner can
- * take it (src/task/retry.ts), so it counts only when the task's next run was not claimed within the first infra backoff
- * (INFRA_BACKOFF_MS) of its end, judged once that time has passed, or when it is one of giveBacksInRow or more give-backs of the
- * task in a row (with no other end between them). A give-back does not raise the task's try count, so the runs are in claim order,
- * not try order. `runs`: the task's runs by claim (claimedAt, then id); `i`: the index of the run in them.
+ * take it (src/task/retry.ts), so a give-back whose task later got another run, is queued to retry without backoff, or was
+ * cancelled does not count. It counts when it is one of giveBacksInRow or more give-backs of the task in a row (with no other end
+ * between them), or when it is the task's latest run and the retry did not go on (the task ended done, was queued with a backoff
+ * past INFRA_BACKOFF_MS[0], or stayed running past INFRA_BACKOFF_MS[0] without a next run). A give-back does not raise the task's
+ * try count, so the runs are in claim order, not try order. `runs`: the task's runs by claim (claimedAt, then id); `i`: the index
+ * of the run in them.
  */
 function giveBackCounts(runs: readonly Run[], i: number, now: number): boolean {
-  const end = Date.parse(runs[i]!.endedAt!), slack = INFRA_BACKOFF_MS[0]!;
-  const next = runs[i + 1];
-  if (next ? Date.parse(next.claimedAt) - end > slack : now - end > slack) return true;
   let from = i, to = i;
   while (from > 0 && givenBack(runs[from - 1]!)) from--;
   while (to < runs.length - 1 && givenBack(runs[to + 1]!)) to++;
-  return to - from + 1 >= EVAL_LIMITS.giveBacksInRow;
+  if (to - from + 1 >= EVAL_LIMITS.giveBacksInRow) return true;
+  if (runs[i + 1]) return false;
+  const r = runs[i]!, end = Date.parse(r.endedAt!), slack = INFRA_BACKOFF_MS[0]!;
+  if (r.taskState === "cancelled") return false;
+  if (r.taskState === "queued") return r.taskNotBefore !== null && Date.parse(r.taskNotBefore) - end > slack;
+  if (r.taskState === "done") return true;
+  return now - end > slack;
 }
 
 /**

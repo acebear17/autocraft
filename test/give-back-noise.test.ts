@@ -26,9 +26,9 @@ function runsOf() {
   let id = 0;
   const runs: Run[] = [];
   const run = (taskId: number, n: number, claimed: number, o: Partial<Run>): void => {
-    runs.push({ id: ++id, taskId, kind: "review", repo: "app", number: 100 + taskId, try: n, claimedAt: iso(claimed), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: null, firstCallId: null, ...o });
+    runs.push({ id: ++id, taskId, kind: "review", repo: "app", number: 100 + taskId, taskState: "running", taskNotBefore: null, try: n, claimedAt: iso(claimed), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: null, firstCallId: null, ...o });
   };
-  const back = (taskId: number, n: number, end: number): void => run(taskId, n, end - 10 * M, { endedAt: iso(end), endKind: "infra", layer: "runner", error: backErr });
+  const back = (taskId: number, n: number, end: number, o: Partial<Run> = {}): void => run(taskId, n, end - 10 * M, { endedAt: iso(end), endKind: "infra", layer: "runner", error: backErr, ...o });
   return { runs, run, back };
 }
 
@@ -66,21 +66,31 @@ test("step-failing: runs of cancelled tasks are no step failure", () => {
   assert.deepEqual(stepFailing(cancelled.runs), [], "a stopped job of a cancelled task is no failure of its step");
 });
 
-test("step-failing: a give-back whose next try did not start within the infra backoff counts, once that time has passed", () => {
-  const late = runsOf();
-  // Three tasks given back once each: one retried only after the backoff, two never retried, all long ago.
-  late.back(1, 1, NOW - 2 * H);
-  late.run(1, 1, NOW - 2 * H + INFRA_BACKOFF_MS[0]! + M, {});
-  late.back(2, 1, NOW - 2 * H + M);
-  late.back(3, 1, NOW - 2 * H + 2 * M);
-  assert.equal(stepFailing(late.runs).length, 1, "give-backs whose tries did not go on are reported");
+test("step-failing: a give-back waiting in the queue or cancelled does not count, while a lost or backed-off retry does", () => {
+  // Waiting for runner or workspace room past the backoff: claimed 10 min later, still queued now, or cancelled after the give-back.
+  const waiting = runsOf();
+  for (let t = 1; t <= 5; t++) {
+    const end = NOW - 2 * H + t * M;
+    waiting.back(t, 1, end, { taskState: "done" });
+    waiting.run(t, 1, end + 10 * M, { taskState: "done", endedAt: iso(end + 20 * M), endKind: "outcome", outcome: "done" });
+  }
+  for (let t = 6; t <= 10; t++) waiting.back(t, 1, NOW - 2 * H + t * M, { taskState: "queued", taskNotBefore: iso(NOW - 2 * H + t * M) });
+  for (let t = 11; t <= 15; t++) waiting.back(t, 1, NOW - 2 * H + t * M, { taskState: "cancelled" });
+  assert.deepEqual(stepFailing(waiting.runs), [], "queued retries, late claims and cancelled tasks after give-back are no step failure");
 
-  // The same three, but the latest ended just now: its retry may still start, so it does not count yet.
+  // Three tasks whose retries did not go on: one backed off past the slack, one ended done without another run, one stuck running past the slack.
+  const lost = runsOf();
+  lost.back(1, 1, NOW - 2 * H, { taskState: "queued", taskNotBefore: iso(NOW - 2 * H + INFRA_BACKOFF_MS[0]! + M) });
+  lost.back(2, 1, NOW - 2 * H + M, { taskState: "done" });
+  lost.back(3, 1, NOW - 2 * H + 2 * M, { taskState: "running" });
+  assert.equal(stepFailing(lost.runs).length, 1, "give-backs whose tries did not go on are reported");
+
+  // The same three, but the latest ended just now: its retry may still be re-queued, so it does not count yet.
   const fresh = runsOf();
-  fresh.back(1, 1, NOW - 2 * H);
-  fresh.back(2, 1, NOW - 2 * H + M);
-  fresh.back(3, 1, NOW - 10_000);
-  assert.deepEqual(stepFailing(fresh.runs), [], "a give-back whose retry may still start is not reported yet");
+  fresh.back(1, 1, NOW - 2 * H, { taskState: "running" });
+  fresh.back(2, 1, NOW - 2 * H + M, { taskState: "running" });
+  fresh.back(3, 1, NOW - 10_000, { taskState: "running" });
+  assert.deepEqual(stepFailing(fresh.runs), [], "a give-back whose retry may still be re-queued is not reported yet");
 });
 
 both("giveBackCheck: a quota-held runner's give-backs name quota-held, also once its give-backs cooled it off", async ({ db }) => {

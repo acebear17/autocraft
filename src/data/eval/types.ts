@@ -48,9 +48,9 @@ export type EvalFacts = {
    * reported time) only for those that ended since `sinceMs`.
    */
   builds: { id: number; step: string; repo: string; number: number | null; state: string; queuedAt: string; claimedAt: string | null; endedAt: string | null; steps: { step: string; durationMs: number }[] | null }[];
-  /** Item core task runs claimed since `sinceMs`, with their task's kind and item; `firstCallId` is the run's first model call. */
+  /** Item core task runs claimed since `sinceMs`, with their task's kind, item and state; `firstCallId` is the run's first model call. */
   taskRuns: {
-    id: number; taskId: number; kind: string; repo: string; number: number; try: number; claimedAt: string; endedAt: string | null; endKind: string | null; outcome: string | null;
+    id: number; taskId: number; kind: string; repo: string; number: number; taskState: string; taskNotBefore: string | null; try: number; claimedAt: string; endedAt: string | null; endKind: string | null; outcome: string | null;
     layer: string | null; error: string | null; workspaceId: number | null; firstCallId: number | null;
   }[];
   /** The first model calls of those runs (remote_calls; times in epoch ms). */

@@ -225,7 +225,7 @@ test("progress stops and ends that found no room are no infrastructure failures"
   const ends = (layer: string, error: string): EvalFacts => ({
     ...noFacts(),
     taskRuns: [1, 2, 3, 4].map((id) => ({
-      id, taskId: id, kind: "fix", repo: "app", number: id, try: 1, claimedAt: iso(NOW - 30 * M), endedAt: iso(NOW - 10 * M), endKind: id === 4 ? "outcome" : "infra", outcome: id === 4 ? "pushed" : null,
+      id, taskId: id, kind: "fix", repo: "app", number: id, taskState: id === 4 ? "done" : "queued", taskNotBefore: null, try: 1, claimedAt: iso(NOW - 30 * M), endedAt: iso(NOW - 10 * M), endKind: id === 4 ? "outcome" : "infra", outcome: id === 4 ? "pushed" : null,
       layer: id === 4 ? null : layer, error: id === 4 ? null : error, workspaceId: null, firstCallId: null,
     })),
   });
@@ -270,7 +270,7 @@ test("a running job, task or call is stalled only past the bound its own history
   const fixRuns: EvalFacts = {
     ...noFacts(),
     taskRuns: Array.from({ length: 10 }, (_, i) => ({
-      id: i + 1, taskId: i + 1, kind: "fix", repo: "app", number: i + 1, try: 1, claimedAt: iso(NOW - 20 * H), endedAt: iso(NOW - 15 * H), endKind: "outcome", outcome: "pushed",
+      id: i + 1, taskId: i + 1, kind: "fix", repo: "app", number: i + 1, taskState: "done", taskNotBefore: null, try: 1, claimedAt: iso(NOW - 20 * H), endedAt: iso(NOW - 15 * H), endKind: "outcome", outcome: "pushed",
       layer: null, error: null, workspaceId: null, firstCallId: null,
     })),
   };
