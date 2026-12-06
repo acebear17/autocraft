@@ -434,6 +434,22 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
     assert.equal(refusedEnd.cannot, undefined, "a failure that is not the change's on the head is no fork-workflows cannot");
     assert.equal(refused.length, 3);
     assert.equal(edits.length, 0);
+
+    // Same cut-turn conflict note, followed by a failed outcome that reads no change: the stale conflict note must not become a cannot.
+    edits.push({ "a.txt": "ONE!\n" });
+    let reportTurns = 0;
+    const reportingFailed: SessionDeps = {
+      ...session,
+      async turn(o: TurnRequest) {
+        prompts.push(o.prompt);
+        if (reportTurns++ === 0) return { callId: "1", report: null, cost: 0, stopped: { limit: "turns", error: "cut", lastText: null } };
+        return { callId: "1", report: { outcome: "failed", summary: "the tests still fail" } satisfies SessionReport, cost: 0 };
+      },
+    };
+    const reportedEnd = await runCiFix(db, fixTask, run, { ...deps, session: reportingFailed });
+    assert.ok(reportedEnd.end === "outcome" && reportedEnd.outcome === "failed", JSON.stringify(reportedEnd));
+    assert.equal(reportedEnd.cannot, undefined, "a failed report after a cut turn's conflict note is no fork-workflows cannot");
+    assert.equal(edits.length, 0);
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });

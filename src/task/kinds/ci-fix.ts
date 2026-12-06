@@ -211,7 +211,7 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDe
   const onHead: { fails: string | null } = { fails: null };
   const end = await runTask(db, task, run, kind, onHeadSession(task, m, deps, onHead));
   // The same seed and head would meet the same failure at a second try: the reducer carries the PR on AutoCraft's side or asks.
-  if (end.end === "outcome" && end.outcome === "failed" && onHead.fails !== null) return { ...end, cannot: { rule: "fork-workflows", detail: onHead.fails } };
+  if (end.end === "outcome" && end.outcome === "failed" && onHead.fails !== null && end.why === onHead.fails) return { ...end, cannot: { rule: "fork-workflows", detail: onHead.fails } };
   // A fix of the PR's own CI on such a branch records it as the head's landing refusal: that CI tested a default branch the branch
   // cannot take, so the PR goes on through a merge batch. A batch's failure is the PR's own on the current default branch.
   if (end.end !== "outcome" || end.outcome === "failed" || task.trigger.failedBatch || !task.headAtStart) return end;
