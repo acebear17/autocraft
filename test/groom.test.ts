@@ -234,6 +234,8 @@ test("a comment whose record was lost is not posted again", async () => {
   await issue(w, 5);
   await pr(w, 20, { state: "MERGED", body: "Part of #5" });
   const f = fake(w, () => ({ verdict: "partly", evidence: DONE.evidence, missing: ["A test"] }));
+  let t = NOW.getTime();
+  f.deps.now = () => new Date(t);
   await run(w, f);
   assert.equal(f.comments.length, 1);
 
@@ -241,6 +243,20 @@ test("a comment whose record was lost is not posted again", async () => {
   await run(w, f);
   assert.equal(f.comments.length, 1, "the write layer knows the comment");
   assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => r.acted), ["commented"]);
+
+  // A second reference checked later produces a partly comment naming only that reference;
+  // if its record is lost, the retry must name the same reference so the write layer recognizes it.
+  t += 60_000;
+  await pr(w, 22, { state: "MERGED", body: "Part of #5", mergedAt: "2026-01-03T00:00:00Z" });
+  await run(w, f);
+  assert.equal(f.comments.length, 2);
+  assert.match(f.comments[1]!.body, /^#22 did part of /);
+
+  t += 60_000;
+  await w.db.prepare("UPDATE groom_refs SET acted = 'none', comment_url = NULL WHERE ref_key = 'pr:22'").run();
+  await run(w, f);
+  assert.equal(f.comments.length, 2, "the retry names only #22 and does not post a duplicate comment");
+  assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => [r.key, r.acted]), [["pr:20", "commented"], ["pr:22", "commented"]]);
 });
 
 test("a comment GitHub keeps refusing is tried a few times, then left until a new reference", async () => {
