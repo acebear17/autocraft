@@ -1000,7 +1000,17 @@ describe("next() on a pull request", () => {
     const upstream = (r: ItemRow, o: Partial<PrFacts> = {}) => decide(pr({ item: up, row: row({ ...r, item: up }), links, ...o }));
     const asked = upstream(row());
     assert.ok(asked.type === "ask" && asked.ask.kind === "recommendation" && asked.ask.cause.kind === "recommendation" && !!asked.ask.cause.neededBy && asked.ask.text.includes("acme/widget#7"));
+    assert.equal(asked.ask.cause.head, null, "the needed-by cause is not bound to a head");
     assert.deepEqual(asked.ask.inbox, ["mira"], "the question reaches the dependants' starters and approvers");
+    const open: Question = JSON.parse(JSON.stringify({ id: 10, item: up, ...asked.ask, options: asked.ask.options ?? [], taskId: null, askedAt: NOW, inbox: ["mira"], state: "open" }));
+    const movedFacts = pr({
+      item: up, row: row({ item: up, acceptedHead: null }), links, question: open,
+      github: { ...pr().github, head: "bbb2222" },
+      review: { ...pr().review, headAccepted: false },
+    });
+    assert.equal(causeHolds(open, movedFacts), true, "a push to the unstarted PR does not withdraw the needed-by question");
+    const movedAsked = decide(movedFacts);
+    assert.ok(movedAsked.type === "ask" && sameQuestion(open, movedAsked.ask), "the reducer keeps the open needed-by question across pushes");
     assert.notEqual(upstream(approved()).type, "ask");
     assert.notEqual(upstream(row(), { github: { ...pr().github, draft: true } }).type, "ask", "a draft is not asked");
     const hidden = decide(pr({ item: up, row: row({ item: up }), links: { ...links, hidden: [REPO] } }));
