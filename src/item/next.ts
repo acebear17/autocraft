@@ -480,7 +480,7 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   if (ci.build?.state === "none") return requestBuild(f, ci.build);
   // No reading of the head's checks yet: nothing is known of its CI, so nothing is restarted and nobody is asked (the reading's
   // checks-changed event and the wait's re-check plan it again).
-  if (ci.state === "unread") return githubWait(f, { what: "mirror", head, reason: `CI at ${short(head)} is not read yet` }, `The checks at ${short(head)} are not read yet`);
+  if (ci.state === "unread") return githubWait(f, { what: "mirror", subject: "ci", head, reason: `CI at ${short(head)} is not read yet` }, `The checks at ${short(head)} are not read yet`);
   if (ci.state === "pending" || ci.state === "unreported") {
     if (noCheckReported(ci)) return unreported(f);
     return wait(ciWait(f, ci.rerunsAtHead || undefined), [], ci.build ? `AutoCraft builds and tests ${short(head)}` : `CI at ${short(head)} is ${ci.state}`);

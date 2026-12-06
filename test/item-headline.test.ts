@@ -37,6 +37,8 @@ const waits: Wait[] = [
   { kind: "pod", ref: "workspace:r", since, detail: { pool: "workspace" } },
   { kind: "pod", ref: "workspace:r", since, detail: { pool: "workspace", unhealthy: "rust" } },
   ...(["mergeable", "rate-limit", "log", "changes-requested", "mirror", "deps"] as const).map((what): Wait => ({ kind: "github", ref: "budget:merge", since, detail: { what, reason: "computing" } })),
+  { kind: "github", ref: "item:r#2", since, detail: { what: "mirror", subject: "ci", head } },
+  { kind: "github", ref: "item:r#2", since, detail: { what: "mirror", subject: "ci" } },
   { kind: "github", ref: "budget:merge", since, detail: { what: "budget" } },
   ...(["merge", "fork-runs", "close", undefined]).map((subject): Wait => ({ kind: "github", ref: "item:r#2", since, detail: { what: "refused", reason: "a rule", subject } } as Wait)),
   { kind: "github", ref: "item:up#3", since, detail: { what: "upstream", item: { repo: "up", number: 3 }, branch: "main", reason: "not yet" } },

@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { causeHolds, next } from "../src/item/next.ts";
+import { waitLine } from "../src/item/line.ts";
 import { ciSummary } from "../src/item/facts.ts";
 import type { CiFacts, ItemRow, Next, PrFacts, Question } from "../src/item/contract.ts";
 
@@ -55,6 +56,10 @@ test("an approved PR whose head's checks were never read waits on the mirror, as
       assert.equal(w.effects.length, 0, `nothing is restarted while the head is unread: ${w.effects.map((e) => e.kind).join(", ")}`);
       assert.equal(w.wait.kind, "github", `an unread head is a mirror wait: ${w.why}`);
       assert.equal((w.wait.detail as { what?: string }).what, "mirror");
+      assert.equal((w.wait.detail as { subject?: string }).subject, "ci");
+      const line = waitLine(w.wait);
+      assert.match(line, /CI reader.*checks at aaaaaaa/i);
+      assert.ok(!line.includes("next sync arrives"), `unread CI wait should name the CI reader, not the generic mirror sync: ${line}`);
     }
     // An open ci-silent question's cause does not hold while the head's reading is missing.
     const open = { id: 1, item: { repo: REPO, number: 7 }, state: "open", cause: { kind: "cannot", rule: "ci-silent", head: HEAD } } as unknown as Question;
