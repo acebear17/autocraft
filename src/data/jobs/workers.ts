@@ -58,15 +58,15 @@ export async function loadJobWorkers(db: Db): Promise<JobWorkerRow[]> {
 export const freshWorker = (r: Pick<JobWorkerRow, "beat_at">, nowMs: number): boolean => r.beat_at !== null && nowMs - Date.parse(r.beat_at) <= JOB_WORKER_FRESH_MS;
 
 /**
- * The jobs the job workers may run at once: the room of the fresh workers (a beat within JOB_WORKER_FRESH_MS of `nowMs`) that do not
- * drain. A worker over its event-loop delay or memory limit (`over_since`) claims nothing, so it counts only the jobs it runs
- * (`active`), which the caller takes off again, and none of its free room. One statement; joins the caller's wave.
+ * The jobs the job workers may run at once: the room of the fresh workers (a beat within JOB_WORKER_FRESH_MS of `nowMs`) that claim
+ * work. A worker that is draining or over its event-loop delay or memory limit (`over_since`) claims nothing, so it counts only the
+ * jobs it runs (`active`), which the caller takes off again, and none of its free room. One statement; joins the caller's wave.
  */
 export async function loadDispatchRoom(db: Db, nowMs: number): Promise<number> {
   const q = queryDb(db);
   const since = new Date(nowMs - JOB_WORKER_FRESH_MS).toISOString();
   const r = await q.get(q.k.selectFrom("job_workers")
-    .select((eb) => eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("over_since", "is", null).then(eb.ref("room")).else(eb.ref("active")).end()), eb.lit(0)).as("n")).where("beat_at", ">=", since).where("draining", "=", 0), { label: "jobs.loadDispatchRoom" });
+    .select((eb) => eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.and([eb("draining", "=", 0), eb("over_since", "is", null)])).then(eb.ref("room")).else(eb.ref("active")).end()), eb.lit(0)).as("n")).where("beat_at", ">=", since), { label: "jobs.loadDispatchRoom" });
   return Number(r?.n ?? 0);
 }
 

@@ -396,13 +396,20 @@ describe("runner", () => {
       await beat(2, now());
       await w.tick();
       assert.deepEqual(await dispatched(), [], "a worker over its limits claims nothing, so its free room takes nothing");
+      // A draining worker's running job does not eat into a healthy worker's dispatch room, nor does its free room invite new work.
+      const drainingJob = Number((await wDb.get(wDb.k.insertInto("jobs").values({ step: "review", repo: "drain", params: "{}", requested_by: "boss", requested_at: now(), state: "running", started_at: now(), held_by: "pod-drain:1", held_until: new Date(Date.now() + 60_000).toISOString(), hold_epoch: 1 }).returning("id")))!.id);
+      await beatJobWorker(wDb, { id: "pod-drain:1", version: "v", saved_version: 1, started_at: now(), beat_at: now(), active: 1, room: 4, rss_mb: 100, lag_ms: 0, draining: true, over_since: null });
+      await w.tick();
+      assert.deepEqual(await dispatched(), [], "a draining worker claims nothing, so its free room takes nothing");
       await beat(2);
       await w.tick();
       const first = await dispatched();
-      assert.equal(first.length, 2, "dispatched up to the workers' room");
+      assert.equal(first.length, 2, "dispatched up to the healthy worker's full room despite a draining worker's running job");
       assert.ok(first.every((r) => r.dispatch_rank !== null), "each with its place in the order");
       assert.equal(w.running.size, 0, "the runner runs nothing");
       assert.ok((await rows()).every((r) => r.state === "queued" && r.held_by === null), "and claims nothing");
+      await wDb.run(wDb.k.updateTable("jobs").set({ state: "cancelled" }).where("id", "=", drainingJob));
+      await wDb.run(wDb.k.deleteFrom("job_workers").where("id", "=", "pod-drain:1"));
       await beat(2);
       await w.tick();
       assert.equal((await dispatched()).length, 2, "the dispatched jobs no worker claimed yet take the room");

@@ -1,6 +1,6 @@
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { claimJob, claimReady, clearLeases, dispatchJobs, expiredHolds, loadHeldLeaseKeys, loadJobs, markResumed, releaseJobHold, markEnded, parkJob, releaseLeases, renewJobHolds, serverNowIso, takeLeases, takenFrom, type ClaimRules, type ReadyJob } from "../../src/data/jobs/index.ts";
+import { beatJobWorker, claimJob, claimReady, clearLeases, dispatchJobs, expiredHolds, JOB_WORKER_FRESH_MS, loadDispatchRoom, loadHeldLeaseKeys, loadJobs, markResumed, releaseJobHold, markEnded, parkJob, releaseLeases, renewJobHolds, serverNowIso, takeLeases, takenFrom, type ClaimRules, type ReadyJob } from "../../src/data/jobs/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { both, flat, seedJobs } from "./jobs-fixture.ts";
@@ -204,4 +204,18 @@ both("claimReady claims only dispatched jobs, in their dispatch order; a claimed
   assert.equal((await markResumed(db, [{ id: ids[3]!, kind: "crash" }]))[0]!.dispatched_at !== null, true);
   assert.deepEqual((await claimReady(db, { holder: "pod-b:1", limit: 4, rules })).map((j) => j.id), [ids[3]], "a resumed dispatched job is claimed with no new dispatch");
   return null;
+});
+
+both("loadDispatchRoom counts a draining or overloaded worker's active jobs and none of its free room", async (db) => {
+  const nowMs = Date.now();
+  const fresh = new Date(nowMs - 1000).toISOString();
+  const stale = new Date(nowMs - JOB_WORKER_FRESH_MS - 5000).toISOString();
+  const base = { version: "v", saved_version: 1, started_at: fresh, rss_mb: 100, lag_ms: 0 };
+  await beatJobWorker(db, { ...base, id: "pod-ok:1", beat_at: fresh, active: 1, room: 4, draining: false, over_since: null });
+  await beatJobWorker(db, { ...base, id: "pod-drain:1", beat_at: fresh, active: 2, room: 5, draining: true, over_since: null });
+  await beatJobWorker(db, { ...base, id: "pod-over:1", beat_at: fresh, active: 1, room: 6, draining: false, over_since: fresh });
+  await beatJobWorker(db, { ...base, id: "pod-stale:1", beat_at: stale, active: 2, room: 7, draining: false, over_since: null });
+  const room = await loadDispatchRoom(db, nowMs);
+  assert.equal(room, 4 + 2 + 1);
+  return room;
 });
