@@ -32,9 +32,10 @@ export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | 
 export type SweepReport = { checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[]; resumeAfter: ItemKey | null };
 /**
  * How far a sweep's re-runs got: the last item re-run (in repo, number order) and the report until then. `start` is the item after
- * which this sweep's re-runs began (null: at the first item).
+ * which this sweep's re-runs began (null: at the first item); `wrapped` is true once the re-runs reached the last item and went on
+ * from the first item up to `start`.
  */
-export type SweepCursor = { after: ItemKey; start: ItemKey | null; checked: number; corrected: SweepReport["corrected"] };
+export type SweepCursor = { after: ItemKey; start: ItemKey | null; wrapped?: boolean; checked: number; corrected: SweepReport["corrected"] };
 /**
  * A sweep's slice: `timeUp` is asked before each re-run after the first (StepContext.timeUp), so every sweep re-runs at least
  * one item; `after` is the previous sweep's `resumeAfter`, the item after which the re-runs start.
@@ -87,11 +88,11 @@ export const SWEEP_DEPS: SweepDeps = {
 /**
  * Applies the end or reopening the mirror shows for a row it contradicts, in any state, and ends the try of every task left
  * running with no open run for STRANDED_GRACE_MS (`task-stranded`: the retry rule queues its next try or ends the task, a
- * correction), then re-runs every working, waiting and asking item after `o.after` (a state or wait either changes is a missed
- * event, `corrected`) until `o.timeUp`, then checks I1–I5 and I10 on every open row that can break one (the working, waiting and
- * asking rows this sweep re-ran, since a row it did not reach would show a missed event as a fault; every idle or parked one with
- * a live task or an open question). If the rows after `o.after` are gone, the re-runs start again at the first item. An open
- * mirror item with no row gets one (state idle) and is reported under I1.
+ * correction), then re-runs every working, waiting and asking item after `o.after` — continuing from the first item up to `o.after`
+ * while `o.timeUp` is false (a state or wait either changes is a missed event, `corrected`) — then checks I1–I5 and I10 on every
+ * open row that can break one (the working, waiting and asking rows this sweep re-ran, since a row it did not reach would show a
+ * missed event as a fault; every idle or parked one with a live task or an open question). An open mirror item with no row gets
+ * one (state idle) and is reported under I1.
  */
 export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: SweepOptions = {}): Promise<SweepReport> {
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
@@ -138,13 +139,16 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   // cursor repeats only the re-runs since the last.
   let last: ItemKey | null = null;
   let unsaved = 0;
-  // The items after the resume point may have left the swept states since: a resumed pass that finds none starts again at the
-  // first item, so every sweep re-runs at least one. A sweep an interrupted run saved goes on after its cursor, from its start.
-  let from: ItemKey | undefined = o.from ? o.from.start ?? undefined : o.after ?? undefined;
+  // A sweep whose re-runs began after `from` continues from the first item up to `from` once it reaches the last item, as long
+  // as its time slice holds (including when no items remain after `from`). A sweep an interrupted run saved goes on after its
+  // cursor, keeping its start and whether it had already wrapped.
+  const from: ItemKey | undefined = o.from ? o.from.start ?? undefined : o.after ?? undefined;
+  let wrapped = !!o.from?.wrapped;
   const rechecked = new Set<string>();
-  const rerunFrom = async (start: ItemKey | undefined): Promise<void> => {
+  const rerunFrom = async (start: ItemKey | undefined, through?: ItemKey): Promise<void> => {
     for await (const page of pages(db, d, SWEPT_STATES, start)) {
       for (const item of page) {
+        if (through && cmpItem(item, through) > 0) return;
         if (last && o.timeUp && await o.timeUp()) { report.resumeAfter = last; return; }
         try {
           const before = await d.loadItemRow(db, item);
@@ -163,13 +167,20 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
         }
         if (o.save && ++unsaved >= CURSOR_EVERY) {
           unsaved = 0;
-          await o.save({ after: item, start: from ?? null, checked: report.checked, corrected: report.corrected });
+          await o.save({ after: item, start: from ?? null, ...(wrapped && { wrapped: true }), checked: report.checked, corrected: report.corrected });
         }
       }
     }
   };
-  await rerunFrom(o.from?.after ?? from);
-  if (from && !report.checked) { from = undefined; await rerunFrom(from); }
+  if (wrapped) {
+    await rerunFrom(o.from?.after, from);
+  } else {
+    await rerunFrom(o.from?.after ?? from);
+    if (from && !report.resumeAfter) {
+      wrapped = true;
+      await rerunFrom(undefined, from);
+    }
+  }
 
   const runsByTask = new Map<number, number>();
   for (const run of await d.liveRuns(db)) runsByTask.set(run.taskId, (runsByTask.get(run.taskId) ?? 0) + 1);
@@ -177,19 +188,28 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   // schema's checks hold every other invariant of a resting row (no wait, no goal when idle, its parked fields), so the
   // others cannot break one.
   const checks = async function* (): AsyncGenerator<ItemKey[]> {
-    // The rows this sweep re-ran (from `from` up to `resumeAfter`): the others wait for the sweep that reaches them, which
-    // re-runs them first, so a missed event on one is corrected there, not reported as a fault.
-    const stopAt = report.resumeAfter ? itemId(report.resumeAfter) : null;
-    // Up to the cursor an interrupted run of this sweep saved, the rows were re-run by that run.
-    let earlier = !!o.from;
-    swept: for await (const page of pages(db, d, SWEPT_STATES, from)) {
-      const inSlice = stopAt ? page.filter((item) => {
-        const before = earlier;
-        if (o.from && itemId(item) === itemId(o.from.after)) earlier = false;
-        return before || rechecked.has(itemId(item));
-      }) : page;
-      if (inSlice.length) yield inSlice;
-      if (stopAt && page.some((item) => itemId(item) === stopAt)) break swept;
+    // The rows this sweep re-ran: every swept row when it finished the whole pass (resumeAfter is null); otherwise only the
+    // slice it covered, so a missed event on a row it did not reach is corrected when a later sweep reaches it.
+    if (!report.resumeAfter) {
+      for await (const page of pages(db, d, SWEPT_STATES)) yield page;
+    } else {
+      const stopAt = itemId(report.resumeAfter);
+      const stoppedAfterWrap = !!from && cmpItem(report.resumeAfter, from) <= 0;
+      if (stoppedAfterWrap) {
+        for await (const page of pages(db, d, SWEPT_STATES, from)) yield page;
+      }
+      // Up to the cursor an interrupted run of this sweep saved, the rows were re-run by that run.
+      let earlier = stoppedAfterWrap ? !!o.from?.wrapped : !!o.from;
+      const start = stoppedAfterWrap ? undefined : from;
+      swept: for await (const page of pages(db, d, SWEPT_STATES, start)) {
+        const inSlice = page.filter((item) => {
+          const before = earlier;
+          if (o.from && itemId(item) === itemId(o.from.after)) earlier = false;
+          return before || rechecked.has(itemId(item));
+        });
+        if (inSlice.length) yield inSlice;
+        if (page.some((item) => itemId(item) === stopAt)) break swept;
+      }
     }
     const resting = await d.restingRowsWithWork(db);
     for (let i = 0; i < resting.length; i += PAGE) yield resting.slice(i, i + PAGE);
@@ -225,6 +245,8 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
 /** Rows the I1 check creates per read, and reads per sweep: the rest are created by the next sweep. */
 const I1_CHUNK = 500;
 const I1_ROUNDS = 20;
+
+const cmpItem = (a: ItemKey, b: ItemKey): number => (a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : a.number - b.number);
 
 async function* pages(db: Db, d: SweepDeps, states: readonly State[], start?: ItemKey): AsyncGenerator<ItemKey[]> {
   let after: ItemKey | undefined = start;

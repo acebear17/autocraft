@@ -151,10 +151,20 @@ test("a sweep stops at its time slice after the item it is on, and the next one 
     const faulty = (r: { violations: { invariant: string; item: ItemKey }[] }) => [...new Set(r.violations.filter((v) => v.invariant === "I2").map((v) => v.item.number))].sort();
     assert.deepEqual(faulty(first.r), [1, 2], "the invariants are checked on the rows it re-ran, not reported on the ones it did not reach");
 
-    const next = await run(first.r.resumeAfter, 99);
-    assert.deepEqual(next.rechecked, [3, 4, 5], "the next sweep goes on after it");
-    assert.deepEqual(faulty(next.r), [3, 4, 5], "and checks the rows it re-ran");
-    assert.equal(next.r.resumeAfter, null, "and the one after starts at the first item again");
+    const partialWrap = await run(first.r.resumeAfter, 4);
+    assert.deepEqual(partialWrap.rechecked, [3, 4, 5, 1], "a resumed sweep wraps from the first item while time is left");
+    assert.deepEqual(faulty(partialWrap.r), [1, 3, 4, 5], "and checks invariants only on the rows it reached");
+    assert.deepEqual(partialWrap.r.resumeAfter, key(1), "stopping before the resume point when its slice runs out");
+
+    const exactTail = await run(first.r.resumeAfter, 3);
+    assert.deepEqual(exactTail.rechecked, [3, 4, 5], "stops before wrapping if the slice ran out at the tail");
+    assert.deepEqual(faulty(exactTail.r), [3, 4, 5], "and checks only the tail");
+    assert.deepEqual(exactTail.r.resumeAfter, key(5));
+
+    const fullWrap = await run(first.r.resumeAfter, 99);
+    assert.deepEqual(fullWrap.rechecked, [3, 4, 5, 1, 2], "wraps up to the resume point without re-running items twice");
+    assert.deepEqual(faulty(fullWrap.r), [1, 2, 3, 4, 5], "and checks every swept row when the whole pass finishes");
+    assert.equal(fullWrap.r.resumeAfter, null, "and clears resumeAfter once every item was re-run");
 
     const past = await run(key(5), 99);
     assert.deepEqual(past.rechecked, [1, 2, 3, 4, 5], "a resume point with no item after it starts again at the first item");
@@ -186,8 +196,8 @@ test("the sweep step saves where its re-runs stopped and runs its later passes; 
 
     const rest = await sweepStep(db, at(20));
     const after = await loadSweepMark(db);
-    assert.equal(after?.resumeAfter, null, "the next sweep reached the last item");
-    assert.equal((mark?.checked ?? 0) + (after?.checked ?? 0), 3, "and re-ran only the items the first one left");
+    assert.equal(after?.resumeAfter, null, "the next sweep finished the pass");
+    assert.equal(after?.checked, 3, "and wrapped around to cover the items before its resume point with time left");
     assert.doesNotMatch(rest.note ?? "", /next sweep/);
   } finally {
     await t.close();
@@ -367,6 +377,22 @@ test("a sweep a restart interrupted goes on after the last item it saved, and it
   assert.deepEqual([...new Set([...Array.from({ length: from.after.number }, (_, i) => i + 1), ...rerun])].length, items.length, "every item is re-run");
   assert.equal(r.checked, items.length, "the report counts the earlier run's re-runs");
   assert.deepEqual(r.corrected.map((c) => c.item.number), [3], "and keeps its corrections");
+
+  // A sweep interrupted after wrapping resumes in the wrapped head without re-running the tail.
+  saved = null;
+  stopAt = 30;
+  rerun.length = 0;
+  await assert.rejects(sweep(db, at(14), deps, { after: key(50), save: async (c) => { saved = structuredClone(c); } }));
+  assert.ok(saved, "the wrapped run saved how far it got");
+  const wrappedFrom = saved as SweepCursor;
+  assert.equal(wrappedFrom.wrapped, true);
+  assert.deepEqual(wrappedFrom.start, key(50));
+  stopAt = 0;
+  rerun.length = 0;
+  const wrappedDone = await sweep(db, at(16), deps, { from: wrappedFrom, save: async () => {} });
+  assert.deepEqual(rerun, Array.from({ length: 50 - wrappedFrom.after.number }, (_, i) => wrappedFrom.after.number + 1 + i), "resumes only the remaining wrapped items up to start");
+  assert.equal(wrappedDone.checked, items.length);
+  assert.equal(wrappedDone.resumeAfter, null);
 });
 
 test("an item whose step throws is reported and skipped: the sweep applies the other mirror ends and re-runs every other item", async () => {

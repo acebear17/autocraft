@@ -648,7 +648,8 @@ function sweepCursorOf(value: string | null): SweepCursor | null {
   try {
     const c = JSON.parse(value) as SweepCursor;
     const startOk = c.start === null || (typeof c.start?.repo === "string" && typeof c.start.number === "number");
-    return typeof c.after?.repo === "string" && typeof c.after.number === "number" && startOk && typeof c.checked === "number" && Array.isArray(c.corrected) ? c : null;
+    const wrappedOk = c.wrapped === undefined || typeof c.wrapped === "boolean";
+    return typeof c.after?.repo === "string" && typeof c.after.number === "number" && startOk && wrappedOk && typeof c.checked === "number" && Array.isArray(c.corrected) ? c : null;
   } catch { return null; }
 }
 
