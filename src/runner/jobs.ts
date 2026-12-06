@@ -13,7 +13,7 @@ import { storedLogTail } from "./job-log.ts";
 import { blankIfHidden } from "../dash/api/visible.ts";
 import type { Db } from "../db/index.ts";
 
-export { DEADLINE_ERROR, endJob, JobError, now, resumeJob, RUNNER_STOPPED } from "./lifecycle.ts";
+export { DEADLINE_ERROR, endJob, JobError, now, resumeJob, RUNNER_CRASHED, RUNNER_STOPPED } from "./lifecycle.ts";
 export { scrub };
 export type { JobRow };
 

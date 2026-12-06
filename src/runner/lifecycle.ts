@@ -4,7 +4,7 @@
 // calls or agent runs, which lie outside it, runs again under the writer lock (outsideJobs).
 import { appendFileSync } from "node:fs";
 import type { Db } from "../db/index.ts";
-import { clearLeases, expiredHolds, jobLeftovers, jobsBatch, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markEndedStatements, markResumed, releaseJobLeases, releaseLeases, JOBS_READY_CHANNEL, removeLaneState, NEWER_STATE_FAILED, RUNNER_STOPPED, saveLaneState, serverNowIso, type HeldRow, type ResumeKind } from "../data/jobs/index.ts";
+import { clearLeases, expiredHolds, jobLeftovers, jobsBatch, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markEndedStatements, markResumed, releaseJobLeases, releaseLeases, JOBS_READY_CHANNEL, removeLaneState, NEWER_STATE_FAILED, RUNNER_CRASHED, RUNNER_STOPPED, saveLaneState, serverNowIso, type HeldRow, type ResumeKind } from "../data/jobs/index.ts";
 import { failRunning } from "../data/inference/index.ts";
 import { clearJobReplies, withdrawJobCalls } from "../data/runners/index.ts";
 import { MAX_RESUMES } from "./resuming.ts";
@@ -13,8 +13,10 @@ import { NEWER_STATE_EXIT } from "./saved-state.ts";
 import { hasConnectionLost } from "../db/errors.ts";
 import { mayTakeOver } from "../build/holder.ts";
 
-/** Error text of jobs a runner stop or restart ended without resuming them (resumeJob); the autopilot does not count them as failures. */
-export { RUNNER_STOPPED } from "../data/jobs/index.ts";
+/** Error text of jobs a runner stop or restart ended without resuming them (resumeJob); RUNNER_STOPPED is left out of failure counts, RUNNER_CRASHED counts. */
+export { RUNNER_CRASHED, RUNNER_STOPPED } from "../data/jobs/index.ts";
+/** Error text for a job whose stop or recovery resume was refused: the crash-limit error once it hit MAX_RESUMES, else RUNNER_STOPPED. */
+const stopError = (row: { crash_resumes: number }): string => (Number(row.crash_resumes) >= MAX_RESUMES ? RUNNER_CRASHED : RUNNER_STOPPED);
 /** Error of a job the runner stopped for running past its step's deadline; set when the stop is asked, so the job can finish its current item. */
 export const DEADLINE_ERROR = /^stopped: (ran past|no progress for) /;
 export const now = (): string => new Date().toISOString();
@@ -166,7 +168,7 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
   else if (finished) state = "done";
   else {
     state = "failed";
-    if (stopped) error = RUNNER_STOPPED;
+    if (stopped && !DEADLINE_ERROR.test(error ?? "")) error = stopError(row);
     // A handover the queue refused (its resume limit, a command-line run, a deadline stop): the saved version is raised already, so the end is final; the error names why, in a text the planner leaves out of its failure counts.
     else if (code === NEWER_STATE_EXIT) error = NEWER_STATE_FAILED;
     // Past its resume limit: the error says so in a text INFRA_ERROR matches, so it does not count against the job's items.
@@ -186,7 +188,7 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
   } else {
     await jobsWrite(db, async () => {
       // Replies an earlier run of the job left unread are not kept, but for a stop's: an open task run's call stays for the task's next job.
-      await dropJobCalls(db, "The job ended during this call.", [id], state === "failed" && error === RUNNER_STOPPED);
+      await dropJobCalls(db, "The job ended during this call.", [id], state === "failed" && (error === RUNNER_STOPPED || error === RUNNER_CRASHED));
       await releaseLeases(db, { jobIds: [id] });
       await markEnded(db, [ended]);
     });
@@ -219,7 +221,7 @@ async function takeBack(db: Db, rows: HeldRow[], kind: ResumeKind, o: TakeBack &
   // Only a job the restart ended keeps the calls open task runs wait on (as in endJob); a cancelled one or one stopped at its deadline does not.
   const stopped = new Set(ended.filter((r) => !cancelled.has(r.id) && !DEADLINE_ERROR.test(r.error ?? "")).map((r) => r.id));
   await jobsWrite(db, async () => {
-    await markEnded(db, ended.map((r) => ({ id: r.id, state: cancelled.has(r.id) ? "cancelled" : "failed", error: cancelled.has(r.id) ? r.error : r.error ?? RUNNER_STOPPED, clearProgress: false })));
+    await markEnded(db, ended.map((r) => ({ id: r.id, state: cancelled.has(r.id) ? "cancelled" : "failed", error: cancelled.has(r.id) ? r.error : r.error ?? stopError(r), clearProgress: false })));
     await dropJobCalls(db, "The runner stopped during this call.", ended.filter((r) => !stopped.has(r.id)).map((r) => r.id));
     if (o.scoped) {
       // What recoverJobs sweeps for every job it takes, for these alone: the calls open task runs wait on stay (as in endJob).

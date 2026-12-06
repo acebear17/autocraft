@@ -73,6 +73,8 @@ export const itemsSumSince = (eb: kx.AnyEb, step: string, sinceRef: kx.Ex): Expr
 
 /** Error text of jobs a runner stop or restart ended without resuming them; the planner does not count them as failures. */
 export const RUNNER_STOPPED = "The runner stopped while this job ran; start it again if needed.";
+/** Error text of jobs that hit the unclean-stop resume limit (MAX_RESUMES); counts as a failure of the step. */
+export const RUNNER_CRASHED = "The runner went down 3 times while this job ran; it is not resumed again.";
 /** Error text of a job whose run found saved state newer than its build and that could not be handed over (src/runner/lifecycle.ts endJob); like RUNNER_STOPPED, the planner does not count it as a failure. */
 export const NEWER_STATE_FAILED = "The job's saved state is newer than this build, and it could not be queued for a newer one; start it again if needed.";
 /** The summary prefix of a job that ended waiting for the GitHub write budget (src/runner/exec.ts): it says nothing about its items, so it neither counts as a failure nor ends a failure streak. */

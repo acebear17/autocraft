@@ -22,7 +22,7 @@ const { DEFAULT_MAX_JOBS, Runner } = await import("../src/runner/runner.ts");
 const { STEPS } = await import("../src/runner/steps.ts");
 const { FAKE_TOKEN } = await import("./runner-steps.ts");
 const { inputHash } = await import("../src/runner/classify.ts");
-const { RUNNER_STOPPED, endJob } = await import("../src/runner/jobs.ts");
+const { RUNNER_CRASHED, RUNNER_STOPPED, endJob } = await import("../src/runner/jobs.ts");
 const { noteStopping, reclaimExpired, resumeJob } = await import("../src/runner/lifecycle.ts");
 const { beatJobWorker, claimJob } = await import("../src/data/jobs/index.ts");
 const { saveSettings } = await import("../src/data/control/settings.ts");
@@ -158,7 +158,7 @@ describe("runner", () => {
     assert.equal((await getJob(db, left)).state, "queued");
     await db.run(db.k.updateTable("jobs").set({ state: "running" }).where("id", "=", left));
     await second.recover();
-    assert.equal((await getJob(db, left)).error, RUNNER_STOPPED);
+    assert.equal((await getJob(db, left)).error, RUNNER_CRASHED);
     // A command-line run is not resumed: its process belongs to the command, which may still be running it.
     const cli = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "cli", requested_at: new Date().toISOString(), state: "running", started_at: new Date().toISOString() }).returning("id")))!.id);
     await second.recover();
@@ -183,7 +183,21 @@ describe("runner", () => {
     assert.equal((await getJob(db, id)).state, "queued", "a handover is no crash");
     await db.run(db.k.updateTable("jobs").set({ state: "running" }).where("id", "=", id));
     await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
-    assert.equal((await getJob(db, id)).error, RUNNER_STOPPED, "with no stop begun, a runner that is gone crashed");
+    assert.equal((await getJob(db, id)).error, RUNNER_CRASHED, "with no stop begun, a runner that is gone crashed");
+  });
+
+  test("endJob keeps a deadline stop's error on shutdown and reports RUNNER_CRASHED once crash_resumes hits the limit", async () => {
+    const at = new Date().toISOString();
+    const deadlineMsg = "stopped: ran past 30m limit";
+    const deadlineId = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: at, state: "running", started_at: at, error: deadlineMsg }).returning("id")))!.id);
+    const d = await endJob(db, deadlineId, 143, null, null, true);
+    assert.deepEqual(d, { state: "failed", error: deadlineMsg });
+    assert.equal((await getJob(db, deadlineId)).error, deadlineMsg);
+
+    const crashedId = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: at, state: "running", started_at: at, resumes: 12, crash_resumes: 2 }).returning("id")))!.id);
+    const c = await endJob(db, crashedId, 143, null, null, true);
+    assert.deepEqual(c, { state: "failed", error: RUNNER_CRASHED });
+    assert.equal((await getJob(db, crashedId)).error, RUNNER_CRASHED);
   });
 
   test("a runner start leaves a job another live process holds, with its work leases, and the runner takes it back once its lease runs out", async () => {

@@ -24,7 +24,7 @@ import { loadSteps, type Params, type StepDef } from "./steps.ts";
 import { scopeRepos, type ScopeFor } from "./scope.ts";
 import { dropJobCalls } from "./lifecycle.ts";
 import { ackDeadlines, addAudit, freshConfig, loadLiveConfig, loadStageLimits, readSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, switchesChanged, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
-import { enqueueJobs, jobsWrite, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
+import { enqueueJobs, jobsWrite, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, RUNNER_CRASHED, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import { refreshOutsideHolds } from "../outside.ts";
@@ -201,6 +201,10 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       const repo = await evalRepo(db);
       if (!repo) return [];
       const last = (await loadLastJobPerStep(db, ["eval"])).get("eval");
+      if (last?.state === "failed" && last.error === RUNNER_CRASHED) {
+        ctx.notes.eval = "waiting for an operator to start the step again";
+        return [];
+      }
       const due = last ? Date.parse(last.requested_at) + EVAL_EVERY_MS : 0;
       if (due > Date.now()) { ctx.wake.push(due); return []; }
       return [{ step: "eval", params: { repo } }];

@@ -23,7 +23,7 @@ import { awaitCall, claimCall, submitCall } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
-import { endJob, recoverJobs, RUNNER_STOPPED } from "../src/runner/lifecycle.ts";
+import { endJob, recoverJobs, RUNNER_CRASHED } from "../src/runner/lifecycle.ts";
 import { taskStep } from "../src/runner/core-steps.ts";
 import { claimJob, markSavedVersion } from "../src/data/jobs/index.ts";
 import { NEWER_STATE_EXIT, NewerStateError, OLDEST_READ_VERSION, SAVED_STATE_VERSION } from "../src/runner/saved-state.ts";
@@ -419,7 +419,7 @@ test("a call leased on a Task Runner outlives a runner killed past its job's cra
 
   // A new leader recovers the job (no stop mark: a kill): past its crash limit it fails, and the call its task's open run waits on stays leased.
   await recoverJobs(db, { skip: () => false, stop: () => {}, log: () => {} });
-  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_STOPPED);
+  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_CRASHED);
   assert.equal((await call()).state, "leased");
   // The Task Runner answers while no job runs the task.
   const report = { outcome: "replied", summary: "Looks right." };
