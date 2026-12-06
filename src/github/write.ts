@@ -1029,14 +1029,14 @@ const COMPLETED: ExecResult = { code: 0, stdout: "completed", stderr: "" };
 
 /**
  * Cancels one workflow run, made once per job (`ci-cancel`, keyed by the run). A run that completed between the read and the cancel
- * (GitHub answers HTTP 409 "Cannot cancel a workflow run that is completed") counts as done, recorded with `completed: true` and no
- * error; `completed` says so. Every other failure is recorded as failed.
+ * (GitHub answers HTTP 409 "Cannot cancel a workflow run that is completed" or "Cannot cancel a workflow run that is not in progress")
+ * counts as done, recorded with `completed: true` and no error; `completed` says so. Every other failure is recorded as failed.
  */
 async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: string; target: string; runId: number; head: string }, details: Details): Promise<{ r: ExecResult; completed: boolean }> {
   const r = await recorded(w, identity, "ci-cancel", o.target, { ...details, run: o.runId, head: o.head },
     async () => {
       const x = await exec("gh", ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${o.runId}/cancel`], identity === "legacy" ? { inherit: true } : undefined);
-      return x.code !== 0 && httpStatus(x) === 409 && /completed/i.test(`${x.stderr} ${x.stdout}`) ? COMPLETED : x;
+      return x.code !== 0 && httpStatus(x) === 409 && /completed|not in progress/i.test(`${x.stderr} ${x.stdout}`) ? COMPLETED : x;
     },
     (x) => (x === COMPLETED ? { completed: true } : {}),
     (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),

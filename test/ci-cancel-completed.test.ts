@@ -14,6 +14,7 @@ const sha = (c: string) => c.repeat(40);
 const HEAD = sha("a");
 const ok = (v: unknown = {}): ExecResult => ({ code: 0, stdout: JSON.stringify(v), stderr: "" });
 const COMPLETED_409: ExecResult = { code: 1, stdout: "", stderr: "gh: Cannot cancel a workflow run that is completed. (HTTP 409)" };
+const NOT_IN_PROGRESS_409: ExecResult = { code: 1, stdout: "", stderr: "gh: Cannot cancel a workflow run that is not in progress. (HTTP 409)" };
 type Run = { id: number; status: string; conclusion?: string | null; run_attempt?: number };
 
 /** A fake gh: the run list at `head` is `reads[k]` on the k-th read (the last one after that), each run's cancel answers from `cancels`. */
@@ -45,20 +46,22 @@ async function prWorld() {
 }
 
 test("a CI restart counts a run that completed before its cancel as done: no failed row, not cancelled, not rerun, not waiting", async () => {
-  const { db, g } = await prWorld();
-  const gh = fakeGh(HEAD, [
-    [{ id: 1, status: "in_progress" }, { id: 2, status: "queued" }],
-    [{ id: 1, status: "completed", conclusion: "success" }, { id: 2, status: "completed", conclusion: "cancelled" }],
-  ], { 1: COMPLETED_409 });
-  const r = await ghRestartRuns({ db, login: "core" }, gh.exec, g);
-  assert.ok(!("off" in r), JSON.stringify(r));
-  assert.deepEqual(r.cancelled, [2]);
-  assert.deepEqual(r.rerun, [2], "only the run that ended cancelled is rerun");
-  assert.deepEqual(r.waiting, []);
-  const rows = await cancelRows(db);
-  assert.ok(rows.every((d) => d.state === "done" && d.error === undefined), JSON.stringify(rows));
-  assert.equal(rows.find((d) => d.run === 1)?.completed, true);
-  assert.notEqual(rows.find((d) => d.run === 2)?.completed, true);
+  for (const reply of [COMPLETED_409, NOT_IN_PROGRESS_409]) {
+    const { db, g } = await prWorld();
+    const gh = fakeGh(HEAD, [
+      [{ id: 1, status: "in_progress" }, { id: 2, status: "queued" }],
+      [{ id: 1, status: "completed", conclusion: "success" }, { id: 2, status: "completed", conclusion: "cancelled" }],
+    ], { 1: reply });
+    const r = await ghRestartRuns({ db, login: "core" }, gh.exec, g);
+    assert.ok(!("off" in r), `${reply.stderr}: ${JSON.stringify(r)}`);
+    assert.deepEqual(r.cancelled, [2], reply.stderr);
+    assert.deepEqual(r.rerun, [2], "only the run that ended cancelled is rerun");
+    assert.deepEqual(r.waiting, [], reply.stderr);
+    const rows = await cancelRows(db);
+    assert.ok(rows.every((d) => d.state === "done" && d.error === undefined), JSON.stringify(rows));
+    assert.equal(rows.find((d) => d.run === 1)?.completed, true, reply.stderr);
+    assert.notEqual(rows.find((d) => d.run === 2)?.completed, true, reply.stderr);
+  }
 });
 
 test("a CI restart whose only open run completed before its cancel reads the runs again and leaves nothing waiting", async () => {
