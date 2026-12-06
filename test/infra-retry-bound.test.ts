@@ -256,3 +256,24 @@ test("a stop that went on stays so when a later run marks the same stop dropped"
   await t.close();
   assert.equal(tries.infraBound, 1, "the bound counts only the end after the stop that went on");
 });
+
+test("a second progress stop that counts as a failed work try resets the infra bound", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const fix = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, NOW);
+  let at = 0;
+  const firstStop = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+  await endRun(db, firstStop.id, { end: "stopped", limit: "idle", error: "no progress", note: "" }, { at: minute(++at) });
+  await markStop(db, firstStop.id, true);
+  const infra1 = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+  await endRun(db, infra1.id, { end: "infra", layer: "github", error: "GitHub answered 502 Bad Gateway" }, { at: minute(++at) });
+  // Second progress stop: past STOPS_CONTINUED_MAX, so its layer stays `stopped` and it counts as a failed work try.
+  const secondStop = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+  await endRun(db, secondStop.id, { end: "stopped", limit: "idle", error: "no progress again", note: "" }, { at: minute(++at) });
+  const infra2 = await insertRun(db, { taskId: fix.id, try: 2, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+  await endRun(db, infra2.id, { end: "infra", layer: "github", error: "GitHub answered 502 Bad Gateway" }, { at: minute(++at) });
+  const tries = (await triesAt(db, item, HEAD, null)).fix!;
+  await t.close();
+  assert.equal(tries.infraBound, 1, "the bound counts only the infra end after the second stop");
+  assert.equal(tries.sameInfra?.n, 1, "the same-error streak restarts after the second stop");
+});

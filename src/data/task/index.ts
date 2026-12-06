@@ -347,9 +347,9 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
         e.sameInfra = { key: k, n: goesOn ? s.n + 1 : 1, taskId, ...(atBound.has(taskId) && { carries: true as const }) };
       }
     } else if (r.end_kind === "infra" && unread && !givenBack && inWindow) e.unread = (e.unread ?? 0) + 1;
-    // Only an outcome or a stop the next run went on from ends the bound: a dropped stop started over at the seed, and a pending
-    // one may still be dropped.
-    else if ((r.end_kind === "outcome" || (stopped && wentOnOfLayer(r.layer as string) === true)) && boundWindow) {
+    // Only an outcome, a stop the next run went on from, or a stop that ended the try as a failed work try ends the bound: a
+    // dropped stop started over at the seed, and a pending one may still be dropped.
+    else if ((r.end_kind === "outcome" || countedStop || (stopped && wentOnOfLayer(r.layer as string) === true)) && boundWindow) {
       delete e.sameInfra;
       delete e.infraBound;
     }
