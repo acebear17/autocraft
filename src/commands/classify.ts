@@ -3,7 +3,11 @@
 // what sending the text does. Pure, and imports nothing that needs Node: the web bundle imports it.
 import { noteRecipients } from "./note.ts";
 import { askedQuestion, parse, withoutMention } from "./parse.ts";
+import type { Command } from "./contract.ts";
 import type { ItemRef, Parsed } from "./parsed.ts";
+import { YES_TRAILERS } from "./vocab.ts";
+import { commentLines } from "../github/comment-lines.ts";
+import type { QuestionKind, QuestionOption } from "../item/contract.ts";
 
 /**
  * `do <instructions>` (also `do: …`): free-form work that may push (design 7.2). Without the colon, `do` followed by a word that makes
@@ -46,4 +50,47 @@ export function classifyText(text: string, o: ClassifyOptions = {}): Classified 
   const parsed = parse(said, { ...(o.repo ? { repo: o.repo } : {}) });
   if (parsed.kind !== "ambiguous") return { kind: "parsed", parsed, items: parsed.items ?? [] };
   return { kind: "ambiguous", parsed };
+}
+
+/** Words that ask for the retry option of a failed-twice question, beside its label. */
+const RETRY_WORDS: readonly string[] = ["retry", "try again", "try it again", "run it again"];
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const OPTION_TRAILER = new RegExp(String.raw`[\s,]+(?:${[...YES_TRAILERS, "pls"].map(escapeRe).join("|")})$`);
+const OPTION_LEAD = /^(?:please|pls)(?![\w-])[\s,]*/;
+/** Longer text than this beyond the longest label names no option, and is not cleaned up: its regexes cost time in the text's length squared. */
+const OPTION_SLACK = 100;
+
+/** Words as an option label is compared with them: lower case, one space, without politeness or end punctuation. */
+function optionWords(text: string): string {
+  let s = text.toLowerCase().replace(/\s+/g, " ").trim();
+  for (let before = ""; before !== s;) {
+    before = s;
+    s = s.replace(OPTION_LEAD, "").replace(/[\s.!?,]+$/, "").replace(OPTION_TRAILER, "");
+  }
+  return s;
+}
+
+/**
+ * The open question's option that `text` names by its label ("Try again", "hold."), or null. On a failed-twice question its retry
+ * option (the first) is also named by RETRY_WORDS, and runs a yes when it was stored with no commands (questions asked before the
+ * option carried its yes). Shared by request() and the web composer.
+ */
+export function matchOption(
+  text: string,
+  question: { kind: QuestionKind; options: readonly QuestionOption[] } | null | undefined,
+  slug?: string | readonly string[],
+): { option: QuestionOption; commands: Command[] } | null {
+  if (!question?.options.length) return null;
+  const own = commentLines(slug ? withoutMention(text, slug) : text).filter(Boolean).join(" ");
+  if (own.length > Math.max(...question.options.map((x) => x.label.length), ...RETRY_WORDS.map((w) => w.length)) + OPTION_SLACK) return null;
+  const said = optionWords(own);
+  if (!said) return null;
+  const retry = question.kind === "failed-twice" ? question.options[0]! : null;
+  for (const option of question.options) {
+    const isRetry = option === retry;
+    if (optionWords(option.label) !== said && !(isRetry && RETRY_WORDS.includes(said))) continue;
+    if (option.commands.length) return { option, commands: option.commands.map((c) => ({ ...c })) };
+    return isRetry ? { option, commands: [{ word: "yes" }] } : null;
+  }
+  return null;
 }

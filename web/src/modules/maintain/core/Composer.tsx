@@ -6,7 +6,7 @@ import { useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { PaperPlaneRightIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
-import { classifyText } from "../../../../../src/commands/classify.ts";
+import { classifyText, matchOption } from "../../../../../src/commands/classify.ts";
 import { describe } from "../../../../../src/commands/parse.ts";
 import { useQuery } from "../../../api/client";
 import type { ItemResponse, QuestionShape } from "../../../api/v2";
@@ -27,6 +27,10 @@ export function readingOf(text: string, question: QuestionShape | null, o: { slu
   if (c.kind === "parsed") {
     if (c.parsed.kind === "yes") return { kind: "plain", line: question ? question.yesLine : t("yes") };
     if (c.parsed.kind === "commands") return { kind: "plain", line: describe(c.parsed.parts, c.parsed.items) };
+  }
+  if (c.kind === "ambiguous") {
+    const opt = matchOption(text, question, o.slug);
+    if (opt) return { kind: "plain", line: opt.commands.length === 1 && opt.commands[0]!.word === "yes" && question ? question.yesLine : opt.option.label };
   }
   return { kind: "free" };
 }

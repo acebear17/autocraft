@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { dropsWords } from "../src/commands/plan.ts";
-import { classifyText } from "../src/commands/classify.ts";
+import { classifyText, matchOption } from "../src/commands/classify.ts";
 import { parse, statedWeight } from "../src/commands/parse.ts";
 import { WEIGHT_WORDS, type Parsed } from "../src/commands/parsed.ts";
 
@@ -227,4 +227,15 @@ test("an after clause at the end of goal work names the items it waits for, and 
   // Anything else is the router's: a condition, a repo written without its owner, no goal work beside it, a model's own words.
   for (const text of ["merge after CI", "merge after repo#12", "urgent after #3", "hold after #3", "yes after #3"]) assert.equal(parse(text).kind, "ambiguous", text);
   assert.equal(after(parse("review and merge after #3", { titles: true })), undefined);
+});
+
+test("matchOption recognizes option labels and failed-twice retry words the same way for request() and the composer", () => {
+  const failedTwice = { kind: "failed-twice" as const, options: [{ label: "Try again", commands: [{ word: "yes" as const }] }, { label: "Hold", commands: [{ word: "hold" as const }] }] };
+  for (const text of ["try again", "Retry", "please try it again!", "@autocraftbot run it again, thanks"]) {
+    assert.deepEqual(matchOption(text, failedTwice, "autocraftbot")?.commands, [{ word: "yes" }], text);
+  }
+  const decision = { kind: "decision" as const, options: [{ label: "Keep both", commands: [{ word: "do" as const, form: "push" as const, instructions: "keep both" }] }] };
+  assert.equal(matchOption("Keep both, please.", decision)?.option.label, "Keep both");
+  assert.equal(matchOption("try again", decision), null, "retry words only match failed-twice questions");
+  assert.equal(matchOption("try again", null), null);
 });

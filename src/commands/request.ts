@@ -44,14 +44,13 @@ import { findCycle, loadWaitGraph, type WaitEdge } from "../data/deps/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { trackedDep } from "../owners.ts";
 import type { Command, ItemResult, ReadRecord, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
-import { classifyText, type Classified } from "./classify.ts";
+import { classifyText, matchOption, type Classified } from "./classify.ts";
 import { parse, withoutMention } from "./parse.ts";
 import { dropsWords, planCommands, validatePlan } from "./plan.ts";
 import { refsIn, readRecordOf, routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_OWN_MAX, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
 import type { ChoiceItem } from "./read-choice.ts";
 import { AGAIN, type ReadItem } from "./read-ask.ts";
 import { partsMatching } from "./parts.ts";
-import { YES_TRAILERS } from "./vocab.ts";
 
 /** The data request() reads and the reducer it hands events to; tests replace them. */
 export type RequestStore = {
@@ -370,44 +369,13 @@ const planFeedback = (req: Request, o: RequestOptions, targets: readonly Target[
   return commands.length ? commands : null;
 };
 
-/** Words that ask for the retry option of a failed-twice question, beside its label. */
-const RETRY_WORDS: readonly string[] = ["retry", "try again", "try it again", "run it again"];
-const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const OPTION_TRAILER = new RegExp(String.raw`[\s,]+(?:${[...YES_TRAILERS, "pls"].map(escapeRe).join("|")})$`);
-const OPTION_LEAD = /^(?:please|pls)(?![\w-])[\s,]*/;
-/** Longer text than this beyond the longest label names no option, and is not cleaned up: its regexes cost time in the text's length squared. */
-const OPTION_SLACK = 100;
-
-/** Words as an option label is compared with them: lower case, one space, without politeness or end punctuation. */
-function optionWords(text: string): string {
-  let s = text.toLowerCase().replace(/\s+/g, " ").trim();
-  for (let before = ""; before !== s;) {
-    before = s;
-    s = s.replace(OPTION_LEAD, "").replace(/[\s.!?,]+$/, "").replace(OPTION_TRAILER, "");
-  }
-  return s;
-}
-
 /**
  * The commands of the open question's option the text names by its label ("Try again", "hold."), on a message to one item; else
- * null. On a failed-twice question its retry option (the first) is also named by RETRY_WORDS, and runs a yes when it was stored
- * with no commands (questions asked before the option carried its yes).
+ * null. Uses the shared matchOption in classify.ts so the web composer and request() agree.
  */
 const optionAnswer = (req: Request, o: RequestOptions, targets: readonly Target[]): Command[] | null => {
   const q = targets.length === 1 && targets[0]!.facts.question?.state === "open" ? targets[0]!.facts.question : null;
-  if (!q?.options.length) return null;
-  const own = commentLines(o.slug ? withoutMention(req.text, o.slug) : req.text).filter(Boolean).join(" ");
-  if (own.length > Math.max(...q.options.map((x) => x.label.length), ...RETRY_WORDS.map((w) => w.length)) + OPTION_SLACK) return null;
-  const said = optionWords(own);
-  if (!said) return null;
-  const retry = q.cause.kind === "failed-twice" ? q.options[0]! : null;
-  for (const option of q.options) {
-    const isRetry = option === retry;
-    if (optionWords(option.label) !== said && !(isRetry && RETRY_WORDS.includes(said))) continue;
-    if (option.commands.length) return option.commands.map((c) => ({ ...c }));
-    return isRetry ? [{ word: "yes" }] : null;
-  }
-  return null;
+  return matchOption(req.text, q, o.slug)?.commands ?? null;
 };
 
 /** What the readers see of one item, from its facts (read.ts ReadContext). */
