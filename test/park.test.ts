@@ -617,10 +617,17 @@ test("a run in its passes holds a slot of its runner only while one of its pass 
   calls.c = { call: await call("queued") };
   await savePassRecord(s.db, s.run.id, { plan: null, calls });
   assert.deepEqual(await slots(), { calling: [true], pending: 1 });
-  // Queued on another login's runner, it is not bob's.
+  // Queued on another login's runner, it is not bob's, and holds a slot on that runner instead.
   calls.c.login = "eve";
   await savePassRecord(s.db, s.run.id, { plan: null, calls });
   assert.deepEqual(await slots(), { calling: [false], pending: 0 });
+  assert.equal((await loadRouteView(s.db, Date.now())).pending.get("eve") ?? 0, 1);
+  // A second queued pass call on eve holds a second slot on eve; leased calls on eve hold none.
+  calls.d = { call: await call("queued"), login: "EVE" };
+  calls.e = { call: await call("leased"), login: "eve" };
+  await savePassRecord(s.db, s.run.id, { plan: null, calls });
+  assert.deepEqual(await slots(), { calling: [false], pending: 0 });
+  assert.equal((await loadRouteView(s.db, Date.now())).pending.get("eve") ?? 0, 2);
   await s.t.close();
 });
 

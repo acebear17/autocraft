@@ -597,11 +597,11 @@ export const FIRST_CALL_WAIT_MS = 3 * 60_000;
  * and it has made no call yet, or it was claimed within FIRST_CALL_WAIT_MS and has neither (so one routing pass after another does
  * not bind the same room again while its pod starts). A run in its passes (no main call, and a pass record that names calls) is
  * calling only while one of its pass calls is queued on its own login: a leased pass call is counted among the leases, a finished
- * one takes no slot, and one queued on another login is not this login's. The workspace rule applies only to a run with neither a
- * main call nor pass calls. A run whose call is leased (counted among the leases), whose pod is slow to start, or that works
- * between calls (a build, a check, a push) is not calling.
+ * one takes no slot, and one queued on another login is reported in `passLogins` so it holds a slot on that login instead. The
+ * workspace rule applies only to a run with neither a main call nor pass calls. A run whose call is leased (counted among the
+ * leases), whose pod is slow to start, or that works between calls (a build, a check, a push) is not calling.
  */
-export async function liveRunLanes(db: Db, nowMs: number): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean }[]> {
+export async function liveRunLanes(db: Db, nowMs: number): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean; passLogins?: string[] }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
     .select((eb) => ["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at",
@@ -623,11 +623,13 @@ export async function liveRunLanes(db: Db, nowMs: number): Promise<{ login: stri
   }
   return rows.map((r, i) => {
     const own = (r.login as string).toLowerCase(), passes = passCalls[i]!;
+    const other = r.call_id ? [] : passes.flatMap((c) => (queued.has(c.id) && c.login !== null && c.login.toLowerCase() !== own ? [c.login] : []));
     return {
       login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null,
       calling: r.call_id ? queued.has(Number(r.call_id))
         : passes.length ? passes.some((c) => queued.has(c.id) && (c.login === null || c.login.toLowerCase() === own))
         : r.workspace_id !== null || nowMs - Date.parse(r.claimed_at as string) < FIRST_CALL_WAIT_MS,
+      ...(other.length && { passLogins: other }),
     };
   });
 }

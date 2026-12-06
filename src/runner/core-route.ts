@@ -67,17 +67,21 @@ export async function loadRouteView(db: Db, nowMs: number): Promise<RouteView> {
   return { snapshot, accepted, ...pendingOf(runs), now: nowMs, score: withRunnerUnits(db, score, snapshot, nowMs) };
 }
 
-/** A live run as the routing counts it (liveRunLanes). */
-export type LiveRunLane = Parameters<typeof runLane>[0] & { login: string; calling: boolean };
+/** A live run as the routing counts it (liveRunLanes). `passLogins`: logins other than `login` where a pass call of this run is queued. */
+export type LiveRunLane = Parameters<typeof runLane>[0] & { login: string; calling: boolean; passLogins?: readonly string[] };
 
 /** The runs of each login about to make a call, in its slots and on its Interactive slots (loadRouteView). Pure. */
 export function pendingOf(runs: readonly LiveRunLane[]): Pick<RouteView, "pending" | "interactivePending"> {
   const pending = new Map<string, number>(), interactivePending = new Map<string, number>();
-  for (const r of runs) {
-    const lane = runLane(r, r.login);
-    if (lane === "own" || !r.calling) continue;
+  const add = (r: LiveRunLane, login: string) => {
+    const lane = runLane(r, login);
+    if (lane === "own") return;
     const m = lane === "interactive" ? interactivePending : pending;
-    m.set(lower(r.login), (m.get(lower(r.login)) ?? 0) + 1);
+    m.set(lower(login), (m.get(lower(login)) ?? 0) + 1);
+  };
+  for (const r of runs) {
+    if (r.calling) add(r, r.login);
+    for (const login of r.passLogins ?? []) add(r, login);
   }
   return { pending, interactivePending };
 }
