@@ -38,7 +38,7 @@ import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadPassRecord, loadTask, moveTask, pruneStages, takeOverRun } from "../data/task/index.ts";
+import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadPassRecord, loadRun, loadTask, moveTask, pruneStages, takeOverRun } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
@@ -525,14 +525,31 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
   return await finish(db, task, run.id, endAt(task.state), at, async () => endAt((await loadTask(db, task.id))?.state ?? task.state));
 }
 
+/** Sentinel thrown inside a write transaction to roll back `handLate` when `endRun` finds the run already ended. */
+class RunAlreadyEnded extends Error {}
+
+/**
+ * Ends `runId` inside the caller's write transaction, running `handLate` first when `opened` is set. Returns false without
+ * calling `handLate` when the run had already ended; throws `RunAlreadyEnded` to roll back `handLate` if another writer ended
+ * the run between the open check and `endRun`.
+ */
+async function endWithHandover(db: Db, task: Task, runId: number, end: RunEnd, at: string, opened: number | undefined): Promise<boolean> {
+  if (opened === undefined) return await endRun(db, runId, end, { at });
+  const run = await loadRun(db, runId);
+  if (!run || run.endedAt !== null) return false;
+  const ended = await handLate(db, task.item, end, at);
+  if (!(await endRun(db, runId, ended, { at }))) throw new RunAlreadyEnded();
+  return true;
+}
+
 /**
  * Ends a run and applies its end to the item in one transaction, so the item is never working without a claimed run (I2).
  * When that write fails, the end is written alone and its event is sent again by the next task step (the ended run of a
  * running task). An implementation that opened a PR then first tries the late hand-over (handLate) again with its end, in a
  * write of its own under the same locks, so the instructions that came after the push still reach the PR and the issue marks
  * them handed when the event applies; only when that write fails too is the end written as it came. False when the run had
- * ended. `again`, when given, decides the end once more inside the write, from what holds then (lose: the task's state); it
- * never decides an implementation's pushed end.
+ * ended (without committing any hand-over on the PR). `again`, when given, decides the end once more inside the write, from
+ * what holds then (lose: the task's state); it never decides an implementation's pushed end.
  */
 async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: string, again?: () => Promise<RunEnd>): Promise<boolean> {
   let end = given;
@@ -551,14 +568,14 @@ async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: stri
         end = await again();
         event = endEvent(task, runId, end, at);
       }
-      const ended = opened === undefined ? end : await handLate(db, task.item, end, at);
-      if (!(await endRun(db, runId, ended, { at }))) return false;
+      if (!(await endWithHandover(db, task, runId, end, at, opened))) return false;
       await reduceItem(db, event, undefined, { pre });
       return true;
     }, { locks });
     if (wrote) await readMoved(db, task, end, at);
     return wrote;
   } catch (e) {
+    if (e instanceof RunAlreadyEnded) return false;
     console.error(`core: event ${event.kind} on ${itemId(task.item)} not applied with its run's end: ${e instanceof Error ? e.message : String(e)}`);
     if (!(await endAlone(db, task, runId, end, at, opened, locks))) return false;
     // The event reads the run's end as written (loadRun), so the parts the retried hand-over handed reach the issue's reduce.
@@ -573,14 +590,15 @@ async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: stri
 
 /**
  * The run's end written without its event (finish's fallback); false when the run had ended. For an implementation that opened
- * PR `opened`, the late hand-over is made again in the same write, under the issue's and the PR's locks; when that write fails,
- * it is logged and the end is written as it came.
+ * PR `opened`, the late hand-over is made again in the same write, under the issue's and the PR's locks, without committing the
+ * hand-over if the run had already ended; when that write fails for another reason, it is logged and the end is written as it came.
  */
 async function endAlone(db: Db, task: Task, runId: number, end: RunEnd, at: string, opened: number | undefined, locks: string[]): Promise<boolean> {
   if (opened !== undefined) {
     try {
-      return await db.write(async () => endRun(db, runId, await handLate(db, task.item, end, at), { at }), { locks });
+      return await db.write(() => endWithHandover(db, task, runId, end, at, opened), { locks });
     } catch (e) {
+      if (e instanceof RunAlreadyEnded) return false;
       console.error(`core: instructions on ${itemId(task.item)} since its push not handed to #${opened}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
