@@ -355,6 +355,7 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // Workspace resumes (src/build/workspace-launch.ts) and the prompt a lease rewrote for one (src/build/workspace-call.ts).
   ["workspaces", "volume_fresh", "INTEGER NOT NULL DEFAULT 0"],
   ["workspaces", "resume_tries", "INTEGER NOT NULL DEFAULT 0"],
+  ["workspaces", "resume_wanted_at", "TEXT"],
   ["workspaces", "checkpoint_error", "TEXT"],
   ["workspaces", "restored", "TEXT"],
   ["workspaces", "restored_at", "TEXT"],

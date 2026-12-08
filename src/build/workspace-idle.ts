@@ -5,6 +5,8 @@ import { loadWorkspacePass } from "../data/build/index.ts";
 import type { WorkspacePass } from "../data/build/index.ts";
 import { liveSessions, liveTasksMany } from "../data/task/index.ts";
 import type { ItemKey } from "../item/contract.ts";
+import type { ItemSession, Task, TaskRun } from "../task/contract.ts";
+import { promisedSlots, unplacedRuns } from "./slot-promises.ts";
 import { SESSION_LIMITS } from "./workspace-tools.ts";
 import { itemSessionOf, RESUME_TRIES, type WorkspaceRow } from "./workspaces.ts";
 
@@ -114,4 +116,46 @@ export async function idleReady(db: Db, envId: string, nowMs: number, pass?: Wor
     }
   }
   return new Set(ready.filter((w) => !holdsSlot(w, p, busy.has(w.id), nowMs)).map((w) => w.id));
+}
+
+/**
+ * Counts active workspace slots for `envId` at `nowMs`: `all` (rows in slot-holding states), less idle ready rows
+ * (`idleReady`, checked only once the count could reach `slots`), plus `extra` (such as parked rows about to resume), plus
+ * slots promised to unplaced model runs when `session` is given. Used by both `workspacePool` (`src/item/facts.ts`) and
+ * `tryResumeWorkspace` (`src/build/workspaces.ts`) so claim and resume share one slot count.
+ */
+export async function countEnvSlots(
+  db: Db,
+  envId: string,
+  slots: number,
+  nowMs: number,
+  all: readonly WorkspaceRow[],
+  o: {
+    extra?: readonly WorkspaceRow[];
+    session?: {
+      runs: readonly TaskRun[];
+      sessions: readonly ItemSession[];
+      runTasks: ReadonlyMap<number, Task>;
+      /** Extra rows to count as already holding a workspace in `promisedSlots` (e.g. a parked row resuming for its own session). */
+      accounted?: readonly WorkspaceRow[];
+      /** Always compute the exact `promisedSlots` count even when `rows.length >= slots` or `rows.length + unplaced.length < slots`. */
+      exactPromised?: boolean;
+    };
+  } = {},
+): Promise<{ rows: WorkspaceRow[]; active: number; promised: number }> {
+  const extra = o.extra ?? [];
+  const unplaced = o.session ? unplacedRuns(o.session.runs) : [];
+  // Leaving idle ready workspaces out matters only once the count could reach the slots: below that, skip the idle check.
+  const idle = all.some((w) => w.state === "ready") && all.length + extra.length + unplaced.length >= slots
+    ? await idleReady(db, envId, nowMs)
+    : new Set<number>();
+  const rows = [...all.filter((w) => !idle.has(w.id)), ...extra];
+  if (!o.session || !unplaced.length) return { rows, active: rows.length, promised: 0 };
+  if (!o.session.exactPromised && (rows.length >= slots || rows.length + unplaced.length < slots)) {
+    const promised = rows.length >= slots ? 0 : unplaced.length;
+    return { rows, active: rows.length + promised, promised };
+  }
+  const counted = o.session.accounted?.length ? [...rows, ...o.session.accounted] : rows;
+  const promised = promisedSlots(counted, unplaced, o.session.sessions, o.session.runTasks);
+  return { rows, active: rows.length + promised, promised };
 }

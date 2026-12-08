@@ -1270,6 +1270,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
   remote_call_id INTEGER,             -- the remote call whose session uses the workspace's tools (src/build/workspace-relay.ts)
   volume_fresh INTEGER NOT NULL DEFAULT 0, -- 1: the volume was made empty for the current start, so seeding fills it
   resume_tries INTEGER NOT NULL DEFAULT 0, -- resumes that failed since the workspace was last ready
+  resume_wanted_at TEXT,              -- when a resume was held back by a full pool (cleared once resumed or stale)
   checkpoint_error TEXT,              -- why the last checkpoint failed; while set, the volume holds work no checkpoint has
   restored TEXT,                      -- how the tree last came back: kept | checkpoint <checkpoint_at> | empty (a resume); reseed | patch (a fix session)
   restored_at TEXT,
