@@ -281,6 +281,28 @@ export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, re
 export const FOLLOW_UP_RECHECK_MS = 5 * 60_000;
 
 /**
+ * Thrown by the `open-issue` writer when the follow-up is not a duplicate of an open issue and the repo's daily cap holds
+ * back filing a new issue until `until`. The outbox settles it pending with no try counted and keeps `compared`, the open
+ * issues already checked, so a later pass does not ask the model about them again.
+ */
+export class FollowUpCapError extends Error {
+  readonly until: string;
+  readonly compared: readonly number[];
+  constructor(until: string, compared: readonly number[] = []) {
+    super("over the daily follow-up cap");
+    this.name = "FollowUpCapError";
+    this.until = until;
+    this.compared = compared;
+  }
+}
+
+/** Open issue numbers already compared against a pending follow-up (stored on its row's result while the daily cap holds it). */
+export function comparedIssuesOf(result: unknown): number[] {
+  const c = (result as { compared?: unknown } | null)?.compared;
+  return Array.isArray(c) ? c.filter((n): n is number => typeof n === "number" && Number.isInteger(n)) : [];
+}
+
+/**
  * When the daily cap (`followup_daily_max`, per target repo and UTC day) holds back follow-up row `row` at `now`. The next 00:00
  * UTC when the repo's issues filed today reach the cap. When they reach it only with its pending follow-ups that go before this
  * one (higher severity first, a blocking finding as high and none as medium, then the older), FOLLOW_UP_RECHECK_MS from now: not

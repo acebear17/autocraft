@@ -6,7 +6,9 @@
 // it (mayHaveSent), and returns what it finds instead of writing again.
 import type { Db } from "../db/index.ts";
 import type { Effect, EffectRow, RestartResult } from "./contract.ts";
-import { effectMarker, mayHaveSent, type EffectWriters, type OutboxBatch } from "./outbox.ts";
+import { effectMarker, FOLLOW_UP_CAPPED, mayHaveSent, type EffectWriters, type OutboxBatch } from "./outbox.ts";
+import { clearEffectError } from "../data/effects/index.ts";
+import { comparedIssuesOf, FollowUpCapError, followUpCapHold } from "./followups.ts";
 import { InfraError } from "./infra.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
@@ -231,9 +233,11 @@ export type FiledFollowUp = { number: number; url: string; repo: string; comment
  * Files a follow-up issue; `body` carries the row's marker, by which a resend finds the issue instead. What the filed issue
  * starts (the part's `filedAs`, a regression's fix) is the outbox's, after the write (src/effects/outbox.ts afterIssueFiled).
  * A follow-up that names a file, other than a classed blocking post-merge finding (fixed at once), is first compared with the
- * open follow-up and self-evaluation issues of its repo that name the same file: the first that is the same defect gets the
- * follow-up as a comment instead of a new issue (for COMPARE_MAX_MS at most; then it is filed). A new issue gets the follow-up
- * label, made once per repo and job; when the label cannot be made the repo's issues of the job are filed without it.
+ * open follow-up and self-evaluation issues of its repo that name the same file (skipping any already compared on an earlier
+ * capped pass): the first that is the same defect gets the follow-up as a comment instead of a new issue (for COMPARE_MAX_MS
+ * at most; then the daily cap is checked before filing, throwing FollowUpCapError with the compared issues if held). A new
+ * issue gets the follow-up label, made once per repo and job; when the label cannot be made the repo's issues of the job are
+ * filed without it.
  */
 async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow, batch?: OutboxBatch): Promise<FiledFollowUp> {
   const g = await guardCoreFiling(db, e.item, e.as, e.repo ?? e.item.repo, batch?.reads);
@@ -255,16 +259,27 @@ async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: Effect
   }
   const w = { db, login: ACTOR };
   const note: Note = { by: "model", kind: "follow-up", model: null };
+  const compared = new Set(comparedIssuesOf(row.result));
   if (e.file && !e.regression) {
     const until = Date.now() + COMPARE_MAX_MS;
     for (const open of await sameFileIssues(db, repo, e.file)) {
+      if (compared.has(open.number)) continue;
       if (Date.now() >= until) break;
       const same = await sameDefect(db, { repo, followup: { title: e.title, body: e.body, file: e.file, line: e.line ?? null }, issue: open }, d.followUpJudge, until);
-      if (!same) continue;
+      if (!same) {
+        if (Date.now() < until) compared.add(open.number);
+        continue;
+      }
+      // From here the comment may reach GitHub, so a claim lost during it is looked up.
+      if (row.error === FOLLOW_UP_CAPPED) await clearEffectError(db, row.id);
       const r = await ghComment(w, g, d.exec, "core-comment", { repo, number: open.number, pr: false }, note, `The same defect was found again:\n\n${e.body}`, { effect: row.id, ...(e.part !== undefined && { part: e.part }) });
       if (r.code !== 0) throw failed(`${repo}#${open.number}: the follow-up was not commented`, r);
       return { number: open.number, url: r.stdout.trim().split("\n").pop() ?? "", repo, commented: true };
     }
+    const capUntil = await followUpCapHold(db, row, batch?.now ?? new Date().toISOString());
+    if (capUntil !== null) throw new FollowUpCapError(capUntil, [...compared]);
+    // The cap lets a held row go: from here its send may reach GitHub, so a claim lost during it is looked up.
+    if (row.error === FOLLOW_UP_CAPPED) await clearEffectError(db, row.id);
   }
   let labels: string[] = [];
   const labelled = d.labelled(), unlabelled = d.unlabelled();

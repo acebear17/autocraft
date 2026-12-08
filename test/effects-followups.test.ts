@@ -3,11 +3,11 @@ import type { Db } from "../src/db/index.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ensureItemRow, loadItemRow, postMergeFindingOf, writeItemRow } from "../src/data/item/index.ts";
-import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../src/effects/followups.ts";
+import { FollowUpCapError, followUpEffects, postMergeEffects, postMergeReviewDue } from "../src/effects/followups.ts";
 import type { ItemRow } from "../src/item/contract.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { addTrackedRepo, setRepoSwitches, writeSetting } from "../src/data/control/index.ts";
-import { enqueue, mayHaveSent, runOutbox } from "../src/effects/outbox.ts";
+import { enqueue, FOLLOW_UP_CAPPED, installEffectWriters, mayHaveSent, outboxBatch, runOutbox, sendEffect } from "../src/effects/outbox.ts";
 import { StoppedError } from "../src/agents/call.ts";
 import { sameDefect } from "../src/effects/followup-dupes.ts";
 import { issueBody, locationOf } from "../src/effects/followup-template.ts";
@@ -424,4 +424,155 @@ test("a follow-up that is the same defect as an open follow-up of its file becom
   const never = () => new Promise<never>(() => {});
   assert.equal(await sameDefect(db, ask, { jev: never, haiku: never }, Date.now()), false, "a comparison past its time is given up");
   await tdb.close();
+});
+
+async function setupCapFixture(o: { max: string; match: (title: string, issue: number) => boolean; prs: number[] }) {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  await writeSetting(db, "followup_daily_max", o.max);
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
+  await reloadRepoOwners(db);
+  await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 30, kind: "issue", state: "OPEN", author: "lee", title: "The drain loops", body: "Follow-up to #2.\n\nLoops.\n\nLocation: `src/a.ts:12`", labels: JSON.stringify(["autocraft-followup"]), created_at: AT }));
+  for (const number of o.prs) {
+    const r = await ensureItemRow(db, { repo: "app", number }, "pr", AT);
+    assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA }, r.version));
+  }
+  const calls: string[][] = [];
+  let created = 40;
+  const exec: Exec = async (_cmd, args) => {
+    calls.push(args);
+    if (args[0] === "issue" && args[1] === "create") return { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/issues/${++created}\n`, stderr: "" };
+    if (args[0] === "issue" && args[1] === "comment") return { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/issues/${args[2]}#issuecomment-5\n`, stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const asked: number[] = [];
+  const labelled = new Set(["app"]);
+  installEffectWriters(coreWriters({
+    exec, labelled: () => labelled,
+    followUpJudge: {
+      jev: async (_db, a) => { asked.push(a.issue.number); return o.match(a.followup.title, a.issue.number); },
+      haiku: async () => false,
+    },
+  }));
+  return { tdb, db, q, calls, asked, close: async () => { installEffectWriters({}); await tdb.close(); } };
+}
+
+test("over the daily cap a follow-up that duplicates an open issue of its file still comments right away", async () => {
+  const f = await setupCapFixture({ max: "1", match: () => true, prs: [1, 2] });
+  const pr1 = { repo: "app", number: 1 }, pr2 = { repo: "app", number: 2 };
+  try {
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "First issue", body: "Follow-up to #1.\n\nFirst." }], AT);
+    assert.equal((await runOutbox(f.db, AT)).sent, 1);
+    f.calls.length = 0;
+
+    const later = "2026-11-29T15:00:00.000Z";
+    await enqueue(f.db, [{ item: pr2, as: null, key: "followup:app#2:task:2:0", kind: "open-issue", title: "Duplicate drain bug", body: "Follow-up to #2.\n\nSame.\n\nLocation: `src/a.ts:14`", file: "src/a.ts", line: 14 }], later);
+    const out = await runOutbox(f.db, later);
+    assert.deepEqual([out.sent, out.capped ?? 0], [1, 0]);
+    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "comment" && a[2] === "30"), "comment posted on #30 despite the cap");
+    assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "create"), "no new issue created over the cap");
+
+    const [dupRow] = await effectsOf(f.db, pr2);
+    assert.equal(dupRow!.state, "done");
+    assert.equal((dupRow!.result as { commented?: boolean }).commented, true);
+  } finally {
+    await f.close();
+  }
+});
+
+test("over the daily cap a distinct same-file follow-up waits until the next UTC day without counting a try", async () => {
+  const f = await setupCapFixture({ max: "1", match: () => false, prs: [1, 2] });
+  const pr1 = { repo: "app", number: 1 }, pr2 = { repo: "app", number: 2 };
+  try {
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "First issue", body: "Follow-up to #1.\n\nFirst." }], AT);
+    assert.equal((await runOutbox(f.db, AT)).sent, 1);
+    f.calls.length = 0;
+
+    const later = "2026-11-29T15:00:00.000Z";
+    await enqueue(f.db, [{ item: pr2, as: null, key: "followup:app#2:task:2:0", kind: "open-issue", title: "Other bug in same file", body: "Follow-up to #2.\n\nDifferent.\n\nLocation: `src/a.ts:90`", file: "src/a.ts", line: 90 }], later);
+    const out = await runOutbox(f.db, later);
+    assert.deepEqual([out.sent, out.capped], [0, 1]);
+    assert.deepEqual(f.asked, [30]);
+    assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "create"), "no new issue created over the cap");
+
+    const [heldRow] = await effectsOf(f.db, pr2);
+    assert.equal(heldRow!.state, "pending");
+    assert.equal(heldRow!.tries, 0);
+    assert.equal(heldRow!.error, FOLLOW_UP_CAPPED);
+    assert.equal(heldRow!.nextAt, "2026-11-30T00:00:00.000Z");
+    assert.equal(mayHaveSent(heldRow!), false, "held without reaching GitHub");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a capped follow-up files on the next UTC day without re-comparing already checked issues", async () => {
+  const f = await setupCapFixture({ max: "1", match: () => false, prs: [1, 2] });
+  const pr1 = { repo: "app", number: 1 }, pr2 = { repo: "app", number: 2 };
+  try {
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "First issue", body: "Follow-up to #1.\n\nFirst." }], AT);
+    assert.equal((await runOutbox(f.db, AT)).sent, 1);
+    const later = "2026-11-29T15:00:00.000Z";
+    await enqueue(f.db, [{ item: pr2, as: null, key: "followup:app#2:task:2:0", kind: "open-issue", title: "Other bug in same file", body: "Follow-up to #2.\n\nDifferent.\n\nLocation: `src/a.ts:90`", file: "src/a.ts", line: 90 }], later);
+    assert.equal((await runOutbox(f.db, later)).capped, 1);
+
+    f.calls.length = 0;
+    f.asked.length = 0;
+    const nextDay = await runOutbox(f.db, "2026-11-30T00:05:00.000Z");
+    assert.equal(nextDay.sent, 1);
+    assert.deepEqual(f.asked, [], "#30 was already compared before the cap held it");
+    assert.ok(!f.calls.some((a) => a[0] === "api"), "no marker lookup on GitHub");
+    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "create"), "new issue filed once the next day opens");
+  } finally {
+    await f.close();
+  }
+});
+
+test("open-issue enforces the daily cap when sent without a batch clock", async () => {
+  const f = await setupCapFixture({ max: "0", match: () => false, prs: [1] });
+  const pr1 = { repo: "app", number: 1 };
+  try {
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "Other bug in same file", body: "Follow-up to #1.\n\nDifferent.\n\nLocation: `src/a.ts:90`", file: "src/a.ts", line: 90 }], AT);
+    const [row] = await effectsOf(f.db, pr1);
+    await assert.rejects(sendEffect(f.db, row!), FollowUpCapError, "direct sendEffect without a batch still enforces the cap");
+    await assert.rejects(sendEffect(f.db, row!, outboxBatch([row!], f.db)), FollowUpCapError, "a batch built without now still enforces the cap");
+    assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "create"), "no new issue created over the cap");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a capped follow-up skips open issues it already compared, and comments if a newly opened one matches", async () => {
+  const f = await setupCapFixture({ max: "1", match: (_t, issue) => issue === 35, prs: [1, 2] });
+  const pr1 = { repo: "app", number: 1 }, pr2 = { repo: "app", number: 2 };
+  try {
+    // A high-severity follow-up due later holds the medium one behind it for 5 minutes on each pass.
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "High blocker", body: "High.", severity: "high" }], "2026-11-29T12:00:00.000Z");
+    await enqueue(f.db, [{ item: pr2, as: null, key: "followup:app#2:task:2:0", kind: "open-issue", title: "Medium bug", body: "Follow-up to #2.\n\nBug.\n\nLocation: `src/a.ts:40`", file: "src/a.ts", line: 40, severity: "medium" }], AT);
+
+    assert.equal((await runOutbox(f.db, AT)).capped, 1);
+    assert.deepEqual(f.asked, [30]);
+    const [afterFirst] = await effectsOf(f.db, pr2);
+    assert.equal(afterFirst!.nextAt, "2026-11-29T10:05:00.000Z");
+
+    // Five minutes later, still held behind the high one: #30 is not asked again.
+    assert.equal((await runOutbox(f.db, "2026-11-29T10:05:00.000Z")).capped, 1);
+    assert.deepEqual(f.asked, [30]);
+
+    // A new open follow-up #35 in the same file matches: only #35 is asked, and it comments immediately while still behind the high one.
+    await f.q.run(f.q.k.insertInto("main.items").values({ repo: "app", number: 35, kind: "issue", state: "OPEN", author: "lee", title: "Matching issue", body: "Follow-up to #9.\n\nSame.\n\nLocation: `src/a.ts:42`", labels: JSON.stringify(["autocraft-followup"]), created_at: "2026-11-29T10:08:00.000Z" }));
+    const third = await runOutbox(f.db, "2026-11-29T10:10:00.000Z");
+    assert.equal(third.sent, 1);
+    assert.deepEqual(f.asked, [30, 35]);
+    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "comment" && a[2] === "35"));
+    assert.ok(!f.calls.some((a) => a[0] === "api"), "still never looked up markers on GitHub");
+    const [doneRow] = await effectsOf(f.db, pr2);
+    assert.equal(doneRow!.state, "done");
+    assert.equal((doneRow!.result as { commented?: boolean; number?: number }).commented, true);
+  } finally {
+    await f.close();
+  }
 });

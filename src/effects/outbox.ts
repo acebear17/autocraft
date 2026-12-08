@@ -8,7 +8,7 @@ import { loadRepoGuards, setting, SETTINGS } from "../data/control/index.ts";
 import { guardReads, type GuardReads } from "../github/guard.ts";
 import { loadStatusCommentIds } from "../data/github/index.ts";
 import { flushHeld, releaseHeld, withEffectSend, writeBudget, writeHeld, type BudgetTarget, type HeldWrites, type WriteBudget } from "../github/write.ts";
-import { followUpCapHold, onPostMergeFinding } from "./followups.ts";
+import { FollowUpCapError, followUpCapHold, onPostMergeFinding } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 import { pacedBy, pacedResultOf } from "./paced.ts";
 import { emit } from "../item/events.ts";
@@ -20,9 +20,10 @@ import { itemDomain } from "../db/domains.ts";
  * load once for them under its key (a load that fails is run again by the next writer that asks). A writer reads what must be
  * current for its own write itself; a shared load is for what the run's rows need alike. `reads`: what the item core's grant
  * reads (src/github/guard.ts guardCoreEffect), once for the round: the core switch, the rows' item rows and their repos' gates.
- * `budget`: the round's GitHub write budget (src/github/write.ts writeBudget).
+ * `budget`: the round's GitHub write budget (src/github/write.ts writeBudget). `now`: the run's clock, used by `open-issue` to
+ * check the daily follow-up cap after comparing open issues of the same file.
  */
-export type OutboxBatch = { rows: readonly EffectRow[]; memo<T>(key: string, load: () => Promise<T>): Promise<T>; reads?: GuardReads; budget?: WriteBudget };
+export type OutboxBatch = { rows: readonly EffectRow[]; memo<T>(key: string, load: () => Promise<T>): Promise<T>; reads?: GuardReads; budget?: WriteBudget; now?: string };
 
 export type EffectSender = (db: Db, row: EffectRow, batch?: OutboxBatch) => Promise<EffectOutcome>;
 
@@ -30,7 +31,7 @@ export type EffectSender = (db: Db, row: EffectRow, batch?: OutboxBatch) => Prom
  * The batch of one read of due rows. With `db`, its guard reads and write budget: `core`, the core switch as the run read it
  * just before (else it is read once for the round).
  */
-export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boolean } = {}): OutboxBatch {
+export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boolean; now?: string } = {}): OutboxBatch {
   const loads = new Map<string, Promise<unknown>>();
   const memo = <T>(key: string, load: () => Promise<T>): Promise<T> => {
     const known = loads.get(key);
@@ -41,7 +42,8 @@ export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boo
     void p.catch(() => { if (loads.get(key) === p) loads.delete(key); });
     return p;
   };
-  if (!db) return { rows, memo };
+  const clock = o.now !== undefined ? { now: o.now } : {};
+  if (!db) return { rows, memo, ...clock };
   const items = [...new Map(rows.map((r) => [itemId(r.effect.item), r.effect.item])).values()];
   const repos = [...new Set(rows.map((r) => r.effect.item.repo))];
   // A read of something the round's rows do not name (none of the core's writers asks one) is made on its own.
@@ -55,7 +57,7 @@ export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boo
       ? (await memo("guard:repos", () => loadRepoGuards(db, repos))).get(repo) ?? { on: false, pipelineOn: false, mainFix: false }
       : await one.repoGate(repo)),
   };
-  return { rows, memo, reads, budget: writeBudget(db, () => budgetTargets(db, rows)) };
+  return { rows, memo, reads, budget: writeBudget(db, () => budgetTargets(db, rows)), ...clock };
 }
 
 /** Kinds whose writes may create content on GitHub, the writes the budget paces: the round books a slot for each that makes one. */
@@ -159,7 +161,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
       return !waiting.has(itemId(r.effect.item));
     });
     if (!due.length) break;
-    const batch = outboxBatch(due, db, { core });
+    const batch = outboxBatch(due, db, { core, now });
     core = undefined;
     const items = new Map<string, EffectRow[]>();
     for (const r of due) {
@@ -175,7 +177,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
       await Promise.all(Array.from({ length: Math.min(o?.atOnce ?? EFFECTS_AT_ONCE, queue.length) }, async () => {
         while (!failure && next < queue.length && !over()) {
           try {
-            await sendItem(db, queue[next++]!, now, clock(), (d, row) => send(d, row, batch), stop, out, batch.budget);
+            await sendItem(db, queue[next++]!, now, clock(), send, batch, stop, out);
           } catch (e) {
             failure ??= { e };
           }
@@ -197,7 +199,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
  * run holds that one) is given back, and so is the rest once the run's time is over (`stop`), or an ordered kind (ORDERED_KINDS)
  * after an older one of its kind that stayed pending.
  */
-async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: string, send: EffectSender, stop: () => Promise<boolean>, out: Tally, budget?: WriteBudget): Promise<void> {
+async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: string, send: EffectSender, batch: OutboxBatch, stop: () => Promise<boolean>, out: Tally): Promise<void> {
   const leaseUntil = new Date(Date.parse(at) + EFFECT_LEASE_MS).toISOString();
   const claimed = await claimEffects(db, rows.map((r) => r.id), at, leaseUntil);
   const gap = rows.findIndex((r) => !claimed.has(r.id));
@@ -217,7 +219,7 @@ async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: str
           continue;
         }
       }
-      if (!(await sendOne(db, row, now, send, out, budget)) && ORDERED_KINDS.includes(row.effect.kind)) pendingKinds.add(row.effect.kind);
+      if (!(await sendOne(db, row, now, send, batch, out)) && ORDERED_KINDS.includes(row.effect.kind)) pendingKinds.add(row.effect.kind);
     }
   } finally {
     // A row given back is due again at once, as if never claimed; one the release misses is due when its lease ends. After a
@@ -235,12 +237,15 @@ export const FOLLOW_UP_CAPPED_RESEND = "over the daily follow-up cap, after an e
 
 /**
  * Sends one claimed effect and settles it. True when it ended done or failed; false when it stays pending. A follow-up issue
- * over the repo's daily cap (followUpCapHold) is not sent: it stays pending until the cap is asked again, with no try counted.
- * The send runs with its context (src/github/write.ts EffectSend): whether an earlier send may have reached GitHub, the round's
- * write budget, and the writes it made, whose audit rows are finished in the write that settles it.
+ * over the repo's daily cap (followUpCapHold) is not filed: it stays pending until the cap is asked again, with no try counted.
+ * A follow-up that names a file (classed blocking post-merge findings aside) may end as a comment on an open issue of the same
+ * defect, which does not count toward the cap, so `open-issue`'s writer compares it first and checks the cap before creating a
+ * new issue (FollowUpCapError). The send runs with its context (src/github/write.ts EffectSend): whether an earlier send may
+ * have reached GitHub, the round's write budget, and the writes it made, whose audit rows are finished in the write that settles it.
  */
-async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, out: Tally, budget?: WriteBudget): Promise<boolean> {
-  if (row.effect.kind === "open-issue") {
+async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, batch: OutboxBatch, out: Tally): Promise<boolean> {
+  const capInWriter = send === sendEffect && !!writers["open-issue"] && row.effect.kind === "open-issue" && !!row.effect.file && !row.effect.regression;
+  if (row.effect.kind === "open-issue" && !capInWriter) {
     const until = await followUpCapHold(db, row, now);
     if (until !== null) {
       const error = mayHaveSent(row) ? FOLLOW_UP_CAPPED_RESEND : FOLLOW_UP_CAPPED;
@@ -252,19 +257,29 @@ async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, 
   }
   const held: HeldWrites = [];
   try {
-    return await sendHeld(db, row, now, send, out, { mayHaveSent: mayHaveSent(row), ...(budget && { budget }), held });
+    return await sendHeld(db, row, now, send, batch, out, { mayHaveSent: mayHaveSent(row), ...(batch.budget && { budget: batch.budget }), held });
   } finally {
     // A send whose settle did not run, or failed, records its writes on their own.
     if (held.length) await flushHeld(db, held).catch((e) => console.error(`core: the writes of effect ${row.id} were not recorded: ${e instanceof Error ? e.message : String(e)}`));
   }
 }
 
-async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender, out: Tally, ctx: { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites }): Promise<boolean> {
+async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender, batch: OutboxBatch, out: Tally, ctx: { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites }): Promise<boolean> {
   const writes = ctx.held;
   let outcome: EffectOutcome;
   try {
-    outcome = await withEffectSend(ctx, () => send(db, row));
+    outcome = await withEffectSend(ctx, () => send(db, row, batch));
   } catch (e) {
+    // A follow-up that did not duplicate an open issue and whose new issue the daily cap holds back: no try counted.
+    if (e instanceof FollowUpCapError) {
+      const error = mayHaveSent(row) ? FOLLOW_UP_CAPPED_RESEND : FOLLOW_UP_CAPPED;
+      const result = e.compared.length ? { compared: e.compared } : (wasPaced(row) ? null : undefined);
+      if (await settleWith(db, writes, 1, () => settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt: e.until, error, ...(result !== undefined && { result }) }))) {
+        out.capped = (out.capped ?? 0) + 1;
+        if (wasPaced(row)) await recheckHeld(db, row, now);
+      }
+      return false;
+    }
     // GitHub's write budget or rate limit held it back: no try counted, pending until the limit frees, and the limit named
     // for the items whose next step waits on it (src/item/next.ts pacedHold).
     const paced = pacedBy(e, Date.parse(now));
