@@ -1,6 +1,7 @@
 // The self-evaluation's detectors: deterministic rules over what the records show, each yielding candidate groups keyed by
 // the cause (never by an item), with their evidence. Pure: the facts come from src/data/eval, the health checks from the caller.
 import { createHash } from "node:crypto";
+import { WARM_STEP } from "../data/build/index.ts";
 import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
 import { PACED_SUMMARY } from "../data/jobs/index.ts";
 import { CANCELLED_LAYER, SOURCE_SIZE_LAYER } from "../data/task/index.ts";
@@ -315,11 +316,13 @@ function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: n
 
 /**
  * Build tasks over 15 minutes and 1.5 times the 7-day median of the builds of their repo and step with the same plan (the same set
- * of planned step names, so a run with an extra step is not measured against runs without it), with where the time went.
+ * of planned step names, so a run with an extra step is not measured against runs without it), with where the time went. Warm
+ * producer builds (`WARM_STEP`) are left out: no PR or merge car waits on them, and their time depends on what changed on the default
+ * branch (such as a lockfile rebuild).
  */
 function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
   const L = EVAL_LIMITS, day = now - 24 * HOUR;
-  const ran = f.builds.filter((b) => (b.state === "done" || b.state === "failed") && b.claimedAt !== null && b.endedAt !== null);
+  const ran = f.builds.filter((b) => b.step !== WARM_STEP && (b.state === "done" || b.state === "failed") && b.claimedAt !== null && b.endedAt !== null);
   const total = (b: (typeof ran)[number]): number => Date.parse(b.endedAt!) - Date.parse(b.queuedAt);
   const phases = phasesBy(f, "build");
   for (const [, rows] of groupBy(ran, (b) => `${b.repo}\u0000${b.step}\u0000${[...new Set(b.plan)].sort().join("\u0001")}`)) {
@@ -329,11 +332,13 @@ function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
       const t = total(b);
       if (Date.parse(b.endedAt!) < day || t <= L.ciSlowMinMs || t <= L.ciSlowFactor * med) continue;
       const claimed = Date.parse(b.claimedAt!);
-      const parts = [`queued → claimed ${dur(claimed - Date.parse(b.queuedAt))}`];
       const pods = podsOf(phasesOf(phases, b.id));
+      const requeued = pods.some((p) => p.createdAt < claimed);
+      const claimLabel = requeued ? "last claim" : "claimed";
+      const parts = [`queued → ${claimLabel} ${dur(claimed - Date.parse(b.queuedAt))}`];
       if (pods.length) {
-        const first = pods[0]!;
-        if (first.scheduled !== null) parts.push(`claimed → first pod scheduled ${dur(first.scheduled - claimed)}`);
+        const first = requeued ? pods.find((p) => p.createdAt >= claimed) : pods[0];
+        if (first && first.scheduled !== null) parts.push(`${claimLabel} → first pod scheduled ${dur(first.scheduled - claimed)}`);
         const nodeWait = pods.reduce((n, p) => n + (p.scheduled === null ? 0 : Math.max(0, p.scheduled - p.createdAt)), 0);
         const pulls = pods.reduce((n, p) => n + startWaits(p).reduce((m, w) => m + w.ms, 0), 0);
         parts.push(`${plural(pods.length, "pod")}: waiting for a node ${dur(nodeWait)}, image pulls and container starts ${dur(pulls)}`);

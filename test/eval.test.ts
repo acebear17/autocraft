@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
+import { AUTOCRAFT_CI_STEP, WARM_STEP } from "../src/data/build/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { loadEvalCauses, loadEvalFacts, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
 import { detect, type RunnerWaitFact } from "../src/eval/detect.ts";
@@ -158,6 +159,56 @@ test("a build is slow only when it is both long and well over its own repo, step
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds, taskRuns: [], firstCalls: [], podPhases: [] };
   const slow = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "ci-slow").flatMap((g) => g.evidence.map((e) => e.id));
   assert.deepEqual(slow.sort(), [`build:${builds[4]!.id}`, `build:${builds.at(-1)!.id}`].sort());
+});
+
+test("ci-slow skips warm producer builds while still flagging slow autocraft-ci builds", () => {
+  const M = 60_000;
+  let id = 0;
+  const PLAN = ["warm build"];
+  const build = (step: string, min: number, agoH = 1): EvalFacts["builds"][number] => {
+    const end = NOW - agoH * H;
+    return { id: ++id, step, repo: "app", number: null, state: "done", queuedAt: iso(end - min * M), claimedAt: iso(end - min * M + M), endedAt: iso(end), plan: PLAN, steps: [{ step: "warm build", durationMs: (min - 1) * M }] };
+  };
+  const builds = [
+    build(WARM_STEP, 5, 30), build(WARM_STEP, 6, 50), build(WARM_STEP, 7, 70), build(WARM_STEP, 30, 1),
+    build(AUTOCRAFT_CI_STEP, 5, 30), build(AUTOCRAFT_CI_STEP, 6, 50), build(AUTOCRAFT_CI_STEP, 7, 70), build(AUTOCRAFT_CI_STEP, 30, 1),
+  ];
+  const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds, taskRuns: [], firstCalls: [], podPhases: [] };
+  const groups = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "ci-slow");
+  assert.deepEqual(groups.map((g) => g.key), [`ci-slow:${AUTOCRAFT_CI_STEP}`]);
+  assert.deepEqual(groups[0]!.evidence.map((e) => e.id), [`build:${builds[7]!.id}`]);
+});
+
+test("ci-slow labels a requeued build's claim span as queued → last claim and times that attempt's first pod", () => {
+  const M = 60_000, S = 1000;
+  const PLAN = ["check", "test"];
+  const build = (id: number, min: number, agoH: number, claimOffsetMin = 1): EvalFacts["builds"][number] => {
+    const end = NOW - agoH * H;
+    return { id, step: AUTOCRAFT_CI_STEP, repo: "app", number: 42, state: "done", queuedAt: iso(end - min * M), claimedAt: iso(end - min * M + claimOffsetMin * M), endedAt: iso(end), plan: PLAN, steps: [{ step: "test", durationMs: 8 * M }] };
+  };
+  const slow = build(4, 45, 1, 35);
+  const lastClaim = Date.parse(slow.claimedAt!);
+  const pod = (name: string, created: number, schedAfterS: number): EvalFacts["podPhases"] => [
+    { kind: "build", refId: 4, pod: name, podCreatedAt: iso(created), stage: 0, phase: "created", startedAt: iso(created), endedAt: null },
+    { kind: "build", refId: 4, pod: name, podCreatedAt: iso(created), stage: 0, phase: "scheduled", startedAt: iso(created + schedAfterS * S), endedAt: null },
+  ];
+  const podPhases = [
+    // First attempt's pod created 30 min before the requeue's last claim.
+    ...pod("build-4-attempt-1", lastClaim - 30 * M, 5),
+    // Requeued attempt's pod created 20 s after last claim and scheduled 10 s later (30 s after last claim).
+    ...pod("build-4-attempt-2", lastClaim + 20 * S, 10),
+  ];
+  const facts: EvalFacts = {
+    queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [],
+    builds: [build(1, 10, 30), build(2, 11, 50), build(3, 12, 70), slow],
+    taskRuns: [], firstCalls: [], podPhases,
+  };
+  const groups = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "ci-slow");
+  assert.equal(groups.length, 1);
+  const note = groups[0]!.evidence[0]!.note;
+  assert.match(note, /queued → last claim 35 min/);
+  assert.match(note, /last claim → first pod scheduled 30 s/);
+  assert.doesNotMatch(note, /queued → claimed/);
 });
 
 test("the eval facts carry the planned step names of every build in the window, and step times only of the recent ones", async () => {
