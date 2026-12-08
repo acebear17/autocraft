@@ -18,7 +18,7 @@ process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", i
 const { connect } = await import("../src/db.ts");
 const { enqueue, getJob, jobDetail, requestCancel } = await import("../src/runner/jobs.ts");
 const { computeChecks } = await import("../src/health-checks.ts");
-const { DEFAULT_MAX_JOBS, Runner, deadlineError } = await import("../src/runner/runner.ts");
+const { DEFAULT_MAX_JOBS, HEARTBEAT_MARK, Runner, deadlineError } = await import("../src/runner/runner.ts");
 const { STEPS } = await import("../src/runner/steps.ts");
 const { FAKE_TOKEN } = await import("./runner-steps.ts");
 const { inputHash } = await import("../src/runner/classify.ts");
@@ -378,7 +378,8 @@ describe("runner", () => {
     const run = db.run.bind(db);
     let refused = 0;
     t.mock.method(db, "run", async (q: Parameters<typeof db.run>[0]) => {
-      if (!refused && q.compile().sql.includes("lane_state")) { refused++; throw new Error("lock timeout"); }
+      const c = q.compile();
+      if (!refused && c.sql.includes("lane_state") && c.parameters.includes(HEARTBEAT_MARK)) { refused++; throw new Error("lock timeout"); }
       return await run(q);
     });
     try { await r.tick(); } finally { t.mock.restoreAll(); }
