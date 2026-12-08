@@ -51,7 +51,7 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
-import { movedFrom, movedOnTop, pausedMembers, rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
+import { movedFrom, movedOnTop, pausedMembers, pausedOnStart, rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
 import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
@@ -425,7 +425,7 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
     // Held for its repin: the pass's start step starts it once the repin commit is written.
     const r = held.has(i) ? null : await ctx.ci.start(car);
     if (r?.ok) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
-    else if (r) {
+    else if (r && !await pausedOnStart(ctx, car, r.error)) {
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: `${input.why}; its CI did not start: ${r.error.replace(/\s+/g, " ").slice(0, 200)}` }, onlyIf: ACTIVE_BATCH }]);
       ctx.log(`  ${car.branch}: its CI did not start: ${r.error.slice(0, 200)}`);
     }

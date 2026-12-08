@@ -24,7 +24,7 @@ import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { isRateLimited } from "../../github/unsent.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { handleOutside, isOutsidePush, pausedMembers, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { handleOutside, isOutsidePush, pausedOnStart, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -378,10 +378,7 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
     };
     let r = await ctx.ci.start(car);
     // A pause that started during the pass refuses the start (carGrant): it counts no start try either.
-    if (!r.ok && r.error === NOT_GRANTED && (await pausedMembers(ctx, car.members)).length) {
-      ctx.log(`  ${car.branch}: its CI starts once its PRs are back in the merge queue after the merge pause`);
-      continue;
-    }
+    if (!r.ok && await pausedOnStart(ctx, car, r.error)) continue;
     if (r.ok) {
       await opened(r);
       continue;
@@ -403,6 +400,7 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
             await opened(r);
             continue;
           }
+          if (await pausedOnStart(ctx, car, r.error)) continue;
         }
         if (r.error === TIP_MISSING) return await rebuildUnder(ctx, train, idx, car.base, { text: TIP_MISSING, cause: "silent" }, rebuild);
         why = fixedWhy(r.error);
@@ -652,6 +650,9 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
     if (r.ok) {
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
       cars.push({ ...car, state: "open", pr: r.pr, fork: r.fork, prAt: r.at });
+    } else if (await pausedOnStart(ctx, car, r.error)) {
+      // A pause that started during the pass refuses the start (carGrant): no start try is counted, and startPending starts it once the pause lifts.
+      cars.push(car);
     } else {
       // A tip missing from the cache counts no try: the next pass builds the car again at once.
       const summary = (r.error === TIP_MISSING ? `CI not started: ${TIP_MISSING}` : `CI not started (start try 1): ${fixedWhy(r.error)}`).slice(0, 400);

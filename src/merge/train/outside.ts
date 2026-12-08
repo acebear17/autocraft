@@ -11,7 +11,7 @@ import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
-import { CAR_FIX_NOTE } from "./ci.ts";
+import { CAR_FIX_NOTE, NOT_GRANTED } from "./ci.ts";
 import { orderLayers } from "./order.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
@@ -197,6 +197,13 @@ export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[])
   return members.filter((m) => ctx.paused?.get(m.number) === m.head || now.get(m.number) === m.head);
 }
 
+/** Whether a refused car start (`NOT_GRANTED`) is due to a merge pause that started during the pass; logs the wait if so. */
+export async function pausedOnStart(ctx: PassCtx, car: Pick<Car, "branch" | "members">, error: string): Promise<boolean> {
+  if (error !== NOT_GRANTED || !(await pausedMembers(ctx, car.members)).length) return false;
+  ctx.log(`  ${car.branch}: its CI starts once its PRs are back in the merge queue after the merge pause`);
+  return true;
+}
+
 /**
  * Ends the stack's cars from index `from` up (their integration PRs closed with `why.text`, which cancels their runs, and the rows
  * superseded) and rebuilds their PRs that are still queued at the same head on `base`, one layer per old car, as one layered batch
@@ -328,8 +335,9 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
 }
 
 /**
- * Starts each car's CI (its branch and integration PR); a car whose start failed stays `checking` with the error as its summary. The
- * summary a car carries (RebuildOptions.onTop) stays when it starts.
+ * Starts each car's CI (its branch and integration PR); a car whose start failed stays `checking` with the error as its summary,
+ * unless a merge pause started during the pass (`pausedOnStart`), which leaves its summary intact for `startPending`. The summary a
+ * car carries (RebuildOptions.onTop) stays when it starts.
  */
 async function startCars(ctx: PassCtx, cars: readonly Car[]): Promise<Car[]> {
   const out: Car[] = [];
@@ -339,6 +347,8 @@ async function startCars(ctx: PassCtx, cars: readonly Car[]): Promise<Car[]> {
     if (r.ok) {
       await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: c.summary }, onlyIf: ACTIVE_BATCH }]);
       out.push({ ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at });
+    } else if (await pausedOnStart(ctx, c, r.error)) {
+      out.push(c);
     } else {
       const summary = `CI not started: ${r.error}`.slice(0, 400);
       ctx.log(`  ${c.branch}: ${summary}`);
