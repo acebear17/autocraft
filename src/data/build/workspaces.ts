@@ -31,7 +31,7 @@ const REPO = /^[A-Za-z0-9._-]{1,100}$/;
 const COLUMNS = [
   "id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits",
   "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id",
-  "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "toolchain",
+  "volume_fresh", "resume_tries", "resume_wanted_at", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "toolchain",
 ] as const;
 
 /** Workspace rows by ids, environment and states, remote call ids or an id subquery; `checkpoint` adds the checkpoint blob (and reads `alone`). 1 statement. */
@@ -166,7 +166,7 @@ export async function moveWorkspaces(db: Db, moves: WorkspaceMove[], now: string
   const leaving = new Set(moves.filter((m) => !STARTING.includes(m.to)).map((m) => m.id));
   return await patchRows(db, "workspaces", moves.map((m) => ({
     id: m.id, from: m.from,
-    set: { ...m.set, state: m.to, state_at: now, updated_at: now, ...(m.to === "ended" || m.to === "failed" ? { ended_at: now } : {}) },
+    set: { resume_wanted_at: null, ...m.set, state: m.to, state_at: now, updated_at: now, ...(m.to === "ended" || m.to === "failed" ? { ended_at: now } : {}) },
   })), NUMERIC, leaving.size ? async (moved) => await wakeJobs(db, [...moved].filter((id) => leaving.has(id)).map((id) => wakeKey.workspace(id))) : undefined);
 }
 

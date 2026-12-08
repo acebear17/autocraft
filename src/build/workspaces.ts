@@ -10,10 +10,12 @@ import {
   DEFAULT_WORKSPACE_DEADLINE_SEC, LIVE_STATES, POD_STATES, WORKSPACE_STATES,
 } from "../data/build/index.ts";
 import type { WorkspaceRow, WorkspaceStateName } from "../data/build/index.ts";
+import { loadSlotUse } from "../data/task/index.ts";
 import { workspaceFreed } from "./core-events.ts";
-import { BuildError, envSettings } from "./envs.ts";
+import { BuildError, envSettings, workspaceSlotsOf } from "./envs.ts";
 import { KubeError, passingStatus, type ExecOptions, type ExecResult, type KubeApi } from "./kube-api.ts";
 import { ciCheckout } from "./pods.ts";
+import { promisedSlots, sessionEnvs, unplacedRuns } from "./slot-promises.ts";
 import { availableToolchains, isRustToolchain, repoToolchain } from "./toolchain-choice.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { buildReseeds, buildSelector, WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspace-pods.ts";
@@ -83,18 +85,99 @@ export async function moveWorkspace(db: Db, id: number, from: WorkspaceStateName
 export const RESUME_TRIES = 3;
 
 /**
- * Brings a parked workspace back: the launcher starts a new pod when a slot is free, on the kept volume when there is one,
- * else on a new volume rebuilt from the base and the checkpoint. True when the row is coming back or up; false when it is
- * gone, ended or failed, or its resumes failed RESUME_TRIES times (its error says why).
+ * How long a parked workspace whose resume was held back by a full pool holds a slot in the claim check (src/item/facts.ts
+ * resumingParked) without another resume attempt: active waiters poll every few seconds and refresh it; one whose caller
+ * stopped (cancelled, timed out, or wait-parked) lets go after this window so it cannot strand a slot.
  */
-export async function resumeWorkspace(db: Db, id: number, now = Date.now()): Promise<boolean> {
-  const w = await getWorkspace(db, id);
-  if (!w) return false;
-  if (w.state !== "parked") return POD_STATES.includes(w.state as WorkspaceStateName) || w.state === "requested";
-  if (w.resume_tries >= RESUME_TRIES) return false;
-  // `requested` takes a slot: the move is a slot claim, under the workspace slots' domain as every claim of a slot is.
-  if (await domainWrite(db, [WORKSPACE_SLOTS], "the workspace slots", () => moveWorkspace(db, id, ["parked"], "requested", { create_tries: 0, ...(w.pvc ? {} : { node: null }) }, now))) return true;
-  return await resumeWorkspace(db, id, now);
+export const RESUME_WANTED_MS = 30_000;
+
+/** Whether parked workspace `w` has a live held resume request at `nowMs`. */
+export const resumeWanted = (w: Pick<WorkspaceRow, "resume_tries" | "resume_wanted_at">, nowMs: number): boolean =>
+  w.resume_tries < RESUME_TRIES && w.resume_wanted_at !== null && nowMs - Date.parse(w.resume_wanted_at) < RESUME_WANTED_MS;
+
+export type ResumeOptions = {
+  /** Whether a refusal for a full pool records or refreshes `resume_wanted_at` so new claims wait (default true). */
+  recordWait?: boolean;
+};
+
+/** Outcome of trying to resume a parked workspace: moved to `requested` (or already up), still `parked` waiting for a slot, or refused (gone, ended/failed, or out of tries). */
+export type ResumeOutcome = "resumed" | "waiting" | "refused";
+
+const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
+
+/**
+ * Brings a parked workspace back: under the workspace slots' domain, checks the environment's pool (live rows in `requested` or
+ * `POD_STATES`, less idle ready workspaces, plus slots promised to unplaced model runs of the session environment other than
+ * this workspace's own session) and moves the row to `requested` only while a slot is free (`active < slots`). When no slot is
+ * free, leaves the row `parked`, marks `resume_wanted_at` (while `recordWait` is not false) so new claims wait for it instead of
+ * starving it, and returns `"waiting"`; callers poll or retry on `workspaceFreed`. Returns `"resumed"` when moved to `requested`
+ * or already up, and `"refused"` when gone, ended or failed, or its resumes failed RESUME_TRIES times.
+ */
+export async function tryResumeWorkspace(db: Db, id: number, now = Date.now(), opts: ResumeOptions = {}): Promise<ResumeOutcome> {
+  const initial = await getWorkspace(db, id);
+  if (!initial) return "refused";
+  if (initial.state !== "parked") return POD_STATES.includes(initial.state as WorkspaceStateName) || initial.state === "requested" ? "resumed" : "refused";
+  if (initial.resume_tries >= RESUME_TRIES) return "refused";
+  const envs = await loadEnvs(db, { enabled: true, nowMs: now });
+  const env = envs.find((e) => e.id === initial.env_id);
+  if (!env) {
+    return (await loadEnvs(db, { ids: [initial.env_id] })).length > 0 ? "waiting" : "refused";
+  }
+  const slots = workspaceSlotsOf(env);
+  const session = sessionEnvs(envs);
+  const isSessionEnv = session.length === 1 && session[0]!.id === env.id;
+  const recordWait = opts.recordWait !== false;
+  const at = new Date(now).toISOString();
+
+  // `requested` takes a slot: the check and move run under the workspace slots' domain, as every claim of a slot does.
+  return await domainWrite(db, [WORKSPACE_SLOTS], "the workspace slots", async () => {
+    const w = await getWorkspace(db, id);
+    if (!w) return "refused";
+    if (w.state !== "parked") return POD_STATES.includes(w.state as WorkspaceStateName) || w.state === "requested" ? "resumed" : "refused";
+    if (w.resume_tries >= RESUME_TRIES) return "refused";
+    let active: number;
+    let promised = 0;
+    let sessionWaiting = false;
+    if (isSessionEnv) {
+      const { workspaces, runs, sessions, runTasks } = await loadSlotUse(db, env.id, SLOT_STATES);
+      const all = [...workspaces.values()];
+      const unplaced = unplacedRuns(runs);
+      const idle = all.some((r) => r.state === "ready") && all.length + unplaced.length >= slots
+        ? await (await import("./workspace-idle.ts")).idleReady(db, env.id, now) : new Set<number>();
+      const rows = all.filter((r) => !idle.has(r.id));
+      // Include `w` as accounted for in promisedSlots so a claimed run resuming its own session's parked workspace does not block itself.
+      promised = unplaced.length ? promisedSlots([...rows, w], unplaced, sessions, runTasks) : 0;
+      sessionWaiting = rows.some((r) => r.state === "requested" && itemSessionOf(r) !== null);
+      active = rows.length + promised;
+    } else {
+      const all = [...(await loadWorkspaces(db, { env: env.id, states: SLOT_STATES })).values()];
+      const idle = all.some((r) => r.state === "ready") && all.length >= slots
+        ? await (await import("./workspace-idle.ts")).idleReady(db, env.id, now) : new Set<number>();
+      active = all.filter((r) => !idle.has(r.id)).length;
+    }
+    // Move to `requested` when a slot is free, or when an item session's workspace queues behind running pods with no
+    // unplaced claimed run or other requested item session ahead of it (e.g. a wait-parked session resuming on a lease
+    // ahead of non-session requests). Never jump ahead of a promised slot or another requested item session.
+    const canQueue = isSessionEnv && itemSessionOf(w) !== null && promised === 0 && !sessionWaiting;
+    if (active < slots || canQueue) {
+      if (await moveWorkspace(db, id, ["parked"], "requested", { create_tries: 0, ...(w.pvc ? {} : { node: null }) }, now)) return "resumed";
+      const after = await getWorkspace(db, id);
+      return after && (POD_STATES.includes(after.state as WorkspaceStateName) || after.state === "requested") ? "resumed" : "refused";
+    }
+    if (recordWait && (w.resume_wanted_at === null || now - Date.parse(w.resume_wanted_at) >= RESUME_WANTED_MS / 2)) {
+      await patchWorkspaces(db, [{ id, whereState: ["parked"], set: { resume_wanted_at: at, updated_at: at } }]);
+    }
+    return "waiting";
+  });
+}
+
+/**
+ * Brings a parked workspace back: the launcher starts a new pod when a slot is free, on the kept volume when there is one,
+ * else on a new volume rebuilt from the base and the checkpoint. True when the row is coming back (including waiting in
+ * `parked` for a slot) or up; false when it is gone, ended or failed, or its resumes failed RESUME_TRIES times (its error says why).
+ */
+export async function resumeWorkspace(db: Db, id: number, now = Date.now(), opts: ResumeOptions = {}): Promise<boolean> {
+  return (await tryResumeWorkspace(db, id, now, opts)) !== "refused";
 }
 
 /** Ends a live workspace; the launcher's next pass deletes its pod and volume. One that held a slot, or a parked one, sends the capacity re-check. */
