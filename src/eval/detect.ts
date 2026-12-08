@@ -45,7 +45,7 @@ export type Group = {
   key: string; detector: Detector; summary: string; evidence: EvalEvidence[];
   blocked?: { repo: string; number: number }[]; marks?: string[]; causes?: string[];
 };
-export type HealthCheck = { id: string; state: "ok" | "warn" | "fail"; brief: string; since: string | null };
+export type HealthCheck = { id: string; state: "ok" | "warn" | "fail"; brief: string; since: string | null; ack?: boolean };
 /**
  * A queued item task whose item waits for a Task Runner for it, since `since`, with each login's answer for it (src/runner/why-queued.ts
  * runnerWaitsNow): whether routing takes it now, else `why` not (src/runner/core-route.ts RunnerReasonWhy), `text` that answer in
@@ -159,7 +159,7 @@ export function detect(x: DetectInput): Group[] {
   taskRunDetectors(out, f, day, now);
 
   for (const c of x.checks) {
-    if (c.state === "ok" || !c.since || now - Date.parse(c.since) < L.healthOnMs) continue;
+    if (c.state === "ok" || c.ack || !c.since || now - Date.parse(c.since) < L.healthOnMs) continue;
     collect(out, `health:${c.id}`, "health-stays-on", { id: `check:${c.id}:${c.since}`, at: c.since, note: `${c.state} for ${mins(now - Date.parse(c.since))} min: ${c.brief.slice(0, 200)}` });
   }
 

@@ -9,6 +9,7 @@ import { afterEach, test } from "node:test";
 import { writeSetting } from "../src/data/control/index.ts";
 import { loadEvalCauses, loadEvalFacts, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
 import { detect, type RunnerWaitFact } from "../src/eval/detect.ts";
+import { defaultSources } from "../src/eval/monitor.ts";
 import { runEvalFiling } from "../src/eval/file.ts";
 import { checkGroom, loadGroomFacts } from "../src/eval/groom.ts";
 import type { GroomAction } from "../src/eval/groom-prompt.ts";
@@ -555,4 +556,39 @@ test("a detector's issue is not quiet while its causes are misread, a new one ga
   const row = (await loadEvalCauses(db)).get("detector:task-start-gap")!;
   assert.ok(row.evidence.every((e) => e.at > iso(later - 5 * H)), "a create tried again gathers nothing from before the deploy");
   assert.ok(!row.summary.includes("task-start-gap:review"));
+});
+
+test("health-stays-on skips acknowledgement checks and still reports ongoing checks", async () => {
+  const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [] };
+  const groups = detect({
+    facts,
+    checks: [
+      { id: "deadlines", state: "warn", brief: "Duplicates was stopped (job 1: stopped: ran past 15 min)", since: iso(NOW - 2 * H), ack: true },
+      { id: "runner", state: "fail", brief: "The runner has not reported for 2 h", since: iso(NOW - 2 * H) },
+    ],
+    nowMs: NOW,
+    runnerFreshMs: 0,
+  }).filter((g) => g.detector === "health-stays-on");
+  assert.deepEqual(groups.map((g) => g.key), ["health:runner"]);
+
+  // defaultSources carries the acknowledgement flag from computeChecks for both ackStep (deadline stops) and ack (app-foreign-install) warnings.
+  const w = current = await (await world()).repo();
+  const ended = iso(NOW - 2 * H);
+  await w.db.run(w.db.k.insertInto("jobs").values({
+    step: "dupes", params: "{}", repo: "app", requested_by: "pipeline", requested_at: iso(NOW - 3 * H),
+    state: "failed", started_at: iso(NOW - 3 * H), ended_at: ended, error: "stopped: ran past 15 min",
+  }));
+  await w.db.run(w.db.k.insertInto("audit").values({
+    at: ended, login: "system", action: "app-install-removed", target: "stranger-org", details: JSON.stringify({ state: "done" }),
+  }));
+  const checks = await (await defaultSources()).checks(w.db, NOW);
+  const deadline = checks.find((c) => c.id === "deadlines");
+  assert.equal(deadline?.state, "warn");
+  assert.equal(deadline?.ack, true);
+  const foreign = checks.find((c) => c.id === "app-foreign-install");
+  assert.equal(foreign?.state, "warn");
+  assert.equal(foreign?.ack, true);
+  const fromSources = detect({ facts, checks, nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "health-stays-on");
+  assert.equal(fromSources.some((g) => g.key === "health:deadlines"), false);
+  assert.equal(fromSources.some((g) => g.key === "health:app-foreign-install"), false);
 });

@@ -23,7 +23,7 @@ export async function defaultSources(): Promise<MonitorSources> {
     runnerFreshMs: STATUS_FRESH_MS,
     checks: async (db, nowMs) => {
       const { computeChecks } = await import("../health-checks.ts");
-      return (await computeChecks(db, nowMs, true)).map((c) => ({ id: c.group ?? c.id, state: c.state, brief: c.text, since: c.since }));
+      return (await computeChecks(db, nowMs, true)).map((c) => ({ id: c.group ?? c.id, state: c.state, brief: c.text, since: c.since, ack: c.ackStep !== undefined || c.ack !== undefined }));
     },
     runnerWaits: async (db, nowMs) => {
       const [{ runnerWaitsNow }, { reasonText }] = await Promise.all([import("../runner/why-queued.ts"), import("../runner/core-route.ts")]);

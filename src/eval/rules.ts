@@ -15,7 +15,7 @@ export const DETECTOR_RULES: Record<Detector, string> = {
   "comment-churn": "One GitHub comment or status action is written 10 or more times on the same item in 24 hours.",
   "refused-write": "One kind of GitHub write fails 3 or more times in 24 hours with the same error.",
   "retries": "One item task runs 5 or more times in 24 hours (work tries and infrastructure retries together).",
-  "health-stays-on": "A health check stays in warning or failure for an hour or more.",
+  "health-stays-on": "A health check stays in warning or failure for an hour or more; warnings that stay until an operator acknowledges them are left out.",
   "calls-per-merge": "A pull request merged in the last 7 days took at least 15 model calls and 3 times the median of merged pull requests.",
   "ci-slow": "A build task (AutoCraft CI, a push's build check, a merge car's build) takes over 15 minutes from queued to ended and over 1.5 times the 7-day median of the builds of the same repo and step with the same plan (the same step names; at least 3 builds).",
   "pod-start-slow": "A build pod or a workspace's first pod is scheduled or ready more than 3 minutes after its task was claimed, or a resumed workspace pod more than 3 minutes after it was made.",
