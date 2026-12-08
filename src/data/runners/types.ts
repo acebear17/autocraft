@@ -127,6 +127,8 @@ export type LiveLease = {
   leaseTimeoutMs: number | null; startedAt: number | null;
   /** The call's own time limit (`timeout_ms`, the bundle's cap). */
   timeoutMs: number;
+  /** Whether the call is a workspace session call (workspace_id set or referenced by workspaces.remote_call_id). */
+  workspace: boolean;
 };
 export type HelperInfo = {
   tokenId: number; label: string | null; readiness: Readiness | null; until: string | null; reason: string | null; fresh: boolean; lastSeen: string | null;

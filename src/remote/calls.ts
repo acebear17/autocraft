@@ -985,7 +985,7 @@ const loadViewFor = async (db: Db, nowMs: number): Promise<RemoteView> => {
  */
 function refusalRetry(v: RemoteView, l: LiveLease): RefusalRetry {
   if (l.refusals > 0 || l.parentId !== null) return null;
-  const c = { prompt_id: l.promptId, repos: l.repos, step: l.step, refs: l.items, forLogin: l.forLogin };
+  const c = { prompt_id: l.promptId, repos: l.repos, step: l.step, refs: l.items, forLogin: l.forLogin, workspace: l.workspace };
   if (l.tokenId !== null && tierTaker(v, { ...c, tier: l.tier }, l.tokenId)) return { token: l.tokenId };
   // A call that judges (gates a merge or a security finding) is never answered by a lower tier: without another runner it fails as refused.
   const lower: Tier | null = l.tier === "top" && !judges(l.promptId) && !l.promptId.startsWith("security.") ? "mid" : null;

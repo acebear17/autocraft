@@ -757,7 +757,7 @@ test("calls domains: a submit and a withdrawal of one leased call end it once, a
       await check.prepare("UPDATE remote_calls SET lease_secret_hash = ? WHERE id = ?").run(sha256hex(secret), id);
       const lease: LiveLease = {
         id, jobId: null, runId: null, login: "u0", promptId: "classify.item", items: [], repo: null, repos: [], root: null, secretHash: sha256hex(secret), tokenId: tokenId!, tier: "small",
-        model: "m", askedModel: "haiku", step: "classify", attempt: 1, maxAttempts: 3, leasedAt: CALL_NOW - 5000, parentId: null, forLogin: null, refusals: 0, setupRetries: 0, leaseTimeoutMs: null, startedAt: null, timeoutMs: 60_000,
+        model: "m", askedModel: "haiku", step: "classify", attempt: 1, maxAttempts: 3, leasedAt: CALL_NOW - 5000, parentId: null, forLogin: null, refusals: 0, setupRetries: 0, leaseTimeoutMs: null, startedAt: null, timeoutMs: 60_000, workspace: false,
       };
       const [a, b] = [workers[round % WORKERS]!, workers[(round + 1) % WORKERS]!];
       const submit = submitLease(a, lease, { reply: "ok", model: "m", usage: null, turns: 1, sessionId: null, tools: [], durationMs: 10 }, CALL_NOW);

@@ -91,7 +91,8 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
   const r = await q.get(q.k.selectFrom("main.remote_calls as c")
     .leftJoin("main.mcp_tokens as t", (j) => j.onRef("t.id", "=", "c.token_id").on("t.kind", "=", "runner").on("t.expires_at", ">", new Date(now).toISOString()))
     .leftJoin("main.access as a", (j) => j.onRef("a.login", "=", "t.login").on("a.role", "in", ["maintainer", "operator"]))
-    .select([...LEASE_COLS, "a.login as ok", (eb) => eb.case().when(lostLeaseExpr(db, eb, now, "c")).then(1).else(0).end().as("lost")])
+    .select([...LEASE_COLS, "a.login as ok", (eb) => eb.case().when(lostLeaseExpr(db, eb, now, "c")).then(1).else(0).end().as("lost"),
+      (eb) => eb.case().when(eb.or([eb("c.workspace_id", "is not", null), eb.exists(eb.selectFrom("main.workspaces as w").select(eb.lit(1).as("one")).whereRef("w.remote_call_id", "=", "c.id"))])).then(1).else(0).end().as("workspace")])
     .$if(!!o.bundle, (b) => b.select(["c.bundle", "c.harness", "c.harness_version", "c.reference_repo", "c.steer"]))
     .where("c.lease_secret_hash", "=", hash).where("c.state", "=", "leased"));
   if (!r) return null;
@@ -112,6 +113,7 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
     attempt: Number(r.attempt), maxAttempts: Number(r.max_attempts), leasedAt: r.leased_at === null ? null : Number(r.leased_at), parentId: r.parent_id, forLogin: r.for_login, refusals: Number(r.refusals), setupRetries: Number(r.setup_retries),
     leaseTimeoutMs: r.lease_timeout_ms === null ? null : Number(r.lease_timeout_ms), startedAt: r.started_at === null ? null : Number(r.started_at),
     timeoutMs: Number(r.timeout_ms),
+    workspace: Number(r.workspace) === 1,
   };
   return { lease, bundle: r.bundle ?? null, harness: r.harness ?? null, harnessVersion: r.harness_version ?? null, referenceRepo: r.reference_repo ?? null, steer: Number(r.steer ?? 0) === 1 };
 }

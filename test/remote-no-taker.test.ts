@@ -21,7 +21,8 @@ import { claimCall } from "../src/remote/calls.ts";
 import { pickCall } from "../src/remote/picks.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { OWNER_GONE_MS } from "../src/remote/started.ts";
-import { NO_TAKER_MS, sweepTakers, takerTest } from "../src/remote/takers.ts";
+import { freeTakerTestIn, NO_TAKER_MS, sweepTakers, takerTest, tierTaker } from "../src/remote/takers.ts";
+import { loadView } from "../src/remote/view.ts";
 import { leaseSkips } from "../src/runner/leases.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -288,6 +289,59 @@ test("an item session's turn is kept for a hold's end only when a runner of the 
     assert.equal((await marked()).state, other.kept ? "queued" : "failed");
     await db.close();
   }
+});
+
+test("a ready non-claude runner is no taker for a bound workspace call, so the sweep marks and withdraws it", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-bound-workspace-")), "t.db"));
+  await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
+  await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  const t0 = Date.now();
+  const codex = (await createToken(db, "dave", "codex", { kind: "runner" })).row.id;
+  const ready = (at: number) => storeStatus(db, codex, "dave", parseStatus({ slots: 2, busy: 0, readiness: "ready", harness: "codex", models: { top: "gpt-6-astra" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
+  await ready(t0);
+  await db.run(db.k.updateTable("remote_helpers").set({ idle_claim_at: t0 }).where("token_id", "=", codex));
+
+  const wsTakerCall = { prompt_id: "review.opus", repos: ["photocraft"], forLogin: "dave", tier: "top" as const, workspace: true };
+  const plainTakerCall = { prompt_id: "review.opus", repos: ["photocraft"], forLogin: "dave", tier: "top" as const, workspace: false };
+  const takes = takerTest(db, t0);
+  assert.equal(await takes(wsTakerCall), false, "codex cannot take a bound workspace call");
+  assert.equal(await takes(plainTakerCall), true, "codex still takes a bound call without workspace tools");
+  const v0 = await loadView(db, t0);
+  assert.equal(freeTakerTestIn(v0)(wsTakerCall), false, "freeTakerTestIn excludes codex for a bound workspace call");
+  assert.equal(freeTakerTestIn(v0)(plainTakerCall), true, "freeTakerTestIn still counts codex for a non-workspace bound call");
+  assert.equal(tierTaker(v0, wsTakerCall, null), false, "tierTaker excludes codex for a bound workspace call");
+  assert.equal(tierTaker(v0, plainTakerCall, null), true, "tierTaker still counts codex for a non-workspace bound call");
+
+  const wsCall = await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 7 }], level: 0, maxAttempts: 1, forLogin: "dave", boundSlot: true, workspaceId: 1,
+    bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [WORKSPACE_SERVER], keepSession: true, itemSession: true, hints: {} } }, t0);
+  const plainCall = await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 7 }], level: 0, maxAttempts: 1, forLogin: "dave", boundSlot: true,
+    bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } }, t0);
+  const sweep = async (at: number): Promise<number> => {
+    await ready(at);
+    await db.run(db.k.updateTable("remote_calls").set({ seen_at: at }).where("id", "in", [wsCall, plainCall]));
+    return await sweepTakers(db, at);
+  };
+  const row = async (id: number) => (await db.get(db.k.selectFrom("remote_calls").select(["state", "error", "no_taker_since"]).where("id", "=", id)))!;
+
+  assert.equal(await sweep(t0), 0);
+  assert.notEqual((await row(wsCall)).no_taker_since, null, "the bound workspace call has no taker");
+  assert.equal((await row(plainCall)).no_taker_since, null, "the non-workspace bound call still has codex");
+  assert.equal(await sweep(t0 + NO_TAKER_MS), 1);
+  const gone = await row(wsCall);
+  assert.equal(gone.state, "failed");
+  assert.match(gone.error ?? "", /for dave: none of their ready Task Runners runs the claude harness/);
+  assert.equal((await row(plainCall)).state, "queued");
+
+  // A ready claude runner of dave's offering the tier is a taker for the bound workspace call.
+  const t1 = t0 + NO_TAKER_MS + 1000;
+  const claude = (await createToken(db, "dave", "claude", { kind: "runner" })).row.id;
+  await storeStatus(db, claude, "dave", parseStatus({ slots: 2, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), t1);
+  await db.run(db.k.updateTable("remote_helpers").set({ idle_claim_at: t1 }).where("token_id", "=", claude));
+  assert.equal(await takerTest(db, t1)(wsTakerCall), true, "claude takes the bound workspace call");
+  const v1 = await loadView(db, t1);
+  assert.equal(freeTakerTestIn(v1)(wsTakerCall), true, "freeTakerTestIn counts claude for a bound workspace call");
+  assert.equal(tierTaker(v1, wsTakerCall, null), true, "tierTaker counts claude for a bound workspace call");
+  await db.close();
 });
 
 test("approved work goes to a shared runner first, to the approver's Manual only runner when no shared runner has room, and to any runner that allows it once the approver's is silent", async () => {
