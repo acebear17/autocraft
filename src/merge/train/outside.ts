@@ -188,13 +188,27 @@ export async function rebuildUnder(ctx: PassCtx, train: Train, from: number, bas
   return await rebuildFrom(ctx, train, from, base, why, o);
 }
 
+const isMemberPaused = (ctx: PassCtx, now: ReadonlyMap<number, string>, m: CarMember): boolean =>
+  ctx.paused?.get(m.number) === m.head || now.get(m.number) === m.head;
+
 /**
  * The members held out of the queue only by a merge pause or unread pins at their car heads, in the pass's snapshot (PassCtx.paused)
  * or as read now: a pause may start during the pass.
  */
 export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[]): Promise<CarMember[]> {
   const now = await mergePausedRows(ctx.db, ctx.repo);
-  return members.filter((m) => ctx.paused?.get(m.number) === m.head || now.get(m.number) === m.head);
+  return members.filter((m) => isMemberPaused(ctx, now, m));
+}
+
+/**
+ * The cars of `train` holding a member paused out of the queue only by a merge pause or unread pins at its car head, in the
+ * pass's snapshot (PassCtx.paused) or as read now: one read covers the whole stack.
+ */
+export async function pausedCars(ctx: PassCtx, train: Train): Promise<Set<number>> {
+  const stack = stackOf(train);
+  if (!stack.length) return new Set();
+  const now = await mergePausedRows(ctx.db, ctx.repo);
+  return new Set(stack.filter((c) => c.members.some((m) => isMemberPaused(ctx, now, m))).map((c) => c.id));
 }
 
 /**

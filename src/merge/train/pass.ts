@@ -24,7 +24,7 @@ import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { isRateLimited } from "../../github/unsent.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { handleOutside, isOutsidePush, pausedMembers, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { handleOutside, isOutsidePush, pausedCars, pausedMembers, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -145,7 +145,8 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     const green = await greenCars(ctx, train, stillRead(readTrain, train, read.readings), mainHead);
     // A car whose own CI failed this pass is not carried under a green car above it, also when the failure step reran it.
     const failed = new Set([...read.readings].filter(([, r]) => r.state === "failed").map(([id]) => id));
-    let plan = planLanding(train, green, mainHead, failed);
+    const paused = green.size ? await pausedCars(ctx, train) : new Set<number>();
+    let plan = planLanding(train, green, mainHead, failed, paused);
     if (plan.kind === "none" && !train.cars.length) {
       // PRs ejected or landed in this pass are still in the queue snapshot: none of them lands as a car of one.
       const first = ctx.queue.find((w) => !gone.has(`${w.item.number}@${w.head}`));
@@ -153,7 +154,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     }
     if (plan.kind !== "none") {
       const from = events.length;
-      train = await land(ctx, train, plan);
+      train = await land(ctx, train, plan, green);
       // A PR that left a car while it landed (pushed to meanwhile, or refused by the guard) stays out of new cars in this pass.
       const heads = new Map(queue.map((w) => [w.item.number, w.head]));
       for (const e of events.slice(from)) if (e.kind === "left-car" && heads.has(e.item.number)) gone.add(`${e.item.number}@${heads.get(e.item.number)}`);

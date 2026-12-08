@@ -47,17 +47,38 @@ function landable(train: Train, mainHead: string): Car[] {
 
 /**
  * The next landing: the highest car in `green` (ids whose run counts green) with no car in `failed` (ids whose own latest reading
- * failed and does not count green) below it, or none. A failed car is ejected or rebuilt, never carried in under a green car. Pure.
+ * failed and does not count green) below it and no car in `paused` (ids with a member held by a merge pause or unread pins) at or
+ * below it, or none. A failed car is ejected or rebuilt, never carried in under a green car; a paused car stays in the train while
+ * green cars below it still land. Pure.
  */
-export function planLanding(train: Train, green: ReadonlySet<number>, mainHead: string, failed: ReadonlySet<number> = new Set()): LandPlan {
+export function planLanding(
+  train: Train,
+  green: ReadonlySet<number>,
+  mainHead: string,
+  failed: ReadonlySet<number> = new Set(),
+  paused: ReadonlySet<number> = new Set(),
+): LandPlan {
   const stack = landable(train, mainHead);
   let top = -1;
   for (const [i, c] of stack.entries()) {
+    if (paused.has(c.id)) break;
     if (failed.has(c.id) && !green.has(c.id)) break;
     if (c.state === "open" && green.has(c.id) && c.tip !== c.base) top = i;
   }
   if (top < 0) return { kind: "none" };
   return { kind: "car", car: stack[top]!.id, tip: stack[top]!.tip, expected: mainHead, carried: stack.slice(0, top).map((c) => c.id) };
+}
+
+/**
+ * The highest open green car strictly below index `from` in `cars`, or -1 when none can land.
+ * Does not check `failed` because `cars` is the landing prefix already vetted by `planLanding`, which never includes a failed car.
+ */
+function lowerGreen(cars: readonly Car[], from: number, green: ReadonlySet<number>): number {
+  for (let i = from - 1; i >= 0; i--) {
+    const c = cars[i]!;
+    if (c.state === "open" && green.has(c.id) && c.tip !== c.base) return i;
+  }
+  return -1;
 }
 
 /**
@@ -144,7 +165,7 @@ async function reopenUnlanded(ctx: PassCtx, mainHead: string): Promise<void> {
 }
 
 /** Carries out the plan: the fast-forward, the cars below cancelled and recorded merged, the member events. Returns the train after. */
-export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<Train> {
+export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: ReadonlySet<number>): Promise<Train> {
   if (plan.kind === "none") return train;
   const repo = ctx.repo;
   const stack = stackOf(train);
@@ -176,11 +197,18 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     // moved car waiting for its triage they are repacked and the moved car is rebuilt on top, its triage going on (rebuildUnder),
     // as when the next pass finds the member gone (pass.ts leftQueue). Under any other car above the landing that waits for its
     // triage, or is paused for one, its car is left as it is until the triage ends (keptForTriage).
-    // One held out of the queue only by a merge pause or unread pins at its car head (pausedMembers) stays: the landing waits for it.
+    // One held out of the queue only by a merge pause or unread pins at its car head (pausedMembers) stays: its car waits for it,
+    // and any green car below it lands instead (when `green` is given).
     // `cars` is the bottom of the stack: `from` indexes both.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
     if (from < 0) return train;
     if ((await pausedMembers(ctx, cars[from]!.members)).some((m) => m.number === g.number)) {
+      const lower = green ? lowerGreen(cars, from, green) : -1;
+      if (lower >= 0) {
+        const c = cars[lower]!;
+        ctx.log(`  ${cars[from]!.branch}: #${g.number} is held by a merge pause; landing ${c.branch} below it while it waits`);
+        return await land(ctx, train, { kind: "car", car: c.id, tip: c.tip, expected: plan.expected, carried: cars.slice(0, lower).map((x) => x.id) }, green);
+      }
       ctx.log(`  ${cars[from]!.branch}: #${g.number} is held by a merge pause; the landing waits until it is back in the merge queue`);
       return train;
     }
