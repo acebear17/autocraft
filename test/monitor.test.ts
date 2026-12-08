@@ -252,7 +252,7 @@ const noFacts = (): EvalFacts => ({ queuedCalls: [], runners: [], liveJobs: [], 
 const noMonitor = (): MonitorFacts => ({ items: [], prChecks: [], cars: [], carRuns: [], carChecks: [], landed: [], ejections: [], questions: [], calls: [], leasedCalls: [], liveTasks: [], jobRuns: [] });
 const keys = (monitor: MonitorFacts, facts = noFacts()) => detectMonitor({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0, monitor }).map((g) => g.key);
 const item = (n: number, o: Partial<MonitorFacts["items"][number]> = {}): MonitorFacts["items"][number] => ({
-  repo: "app", number: n, kind: "pr", state: "waiting", waitKind: "ci", waitRef: "head:abc1234", waitSince: iso(NOW - H), waitUntil: null, updatedAt: iso(NOW - H), mergeQueuedAt: null, approvedAt: null, ...o,
+  repo: "app", number: n, kind: "pr", state: "waiting", waitKind: "ci", waitRef: "head:abc1234", waitSince: iso(NOW - H), waitUntil: null, waitDetail: null, updatedAt: iso(NOW - H), mergeQueuedAt: null, approvedAt: null, ...o,
 });
 
 test("a CI wait whose stored checks at the head are complete is stale; one whose checks still run is not", () => {
@@ -291,6 +291,33 @@ test("a timed limit well past its end is a stalled item; one not yet due is not"
   const paused = (until: number) => item(5, { waitKind: "paused", waitRef: "limit:merge", waitUntil: iso(until) });
   assert.deepEqual(keys({ ...noMonitor(), items: [paused(NOW - 2 * H)] }), ["stalled:item:limit"]);
   assert.deepEqual(keys({ ...noMonitor(), items: [paused(NOW + H)] }), []);
+});
+
+test("stalled-item skips unbounded github waits (changes-requested, upstream, dep-default) and reports other github waits with their detail", async () => {
+  const w = await newWorld();
+  const put = (number: number, detail: Record<string, unknown>) => w.db.run(w.db.k.insertInto("item_state").values({
+    repo: "app", number, kind: "pr", state: "waiting", wait_kind: "github", wait_ref: `item:app#${number}`,
+    wait_since: iso(NOW - 3 * H), wait_detail: JSON.stringify(detail), updated_at: iso(NOW - 3 * H),
+  }));
+  await put(1, { what: "changes-requested", reviewer: "dana", takeoverAt: iso(NOW + 21 * H) });
+  await put(2, { what: "upstream", item: { repo: "lib", number: 7 } });
+  await put(3, { what: "dep-default", pin: { repo: "lib", commit: "abc" } });
+  await put(4, { what: "mirror" });
+  const finding = flat((await find(w)).findings).find((f) => f.key === "stalled:item:github");
+  assert.ok(finding, "the mirror wait is reported");
+  assert.deepEqual(finding.evidence.map((e) => e.id), ["item:app#4"], "changes-requested, upstream and dep-default are skipped");
+  assert.match(finding.evidence[0]!.note, /waiting on github\/mirror/);
+});
+
+test("stalled-item bounds a github wait with detail.until by its until time instead of the 2 h floor", () => {
+  const ciRead = (until: number) => item(5, {
+    waitKind: "github", waitRef: "item:app#5", waitSince: iso(NOW - 3 * H), updatedAt: iso(NOW - 3 * H),
+    waitDetail: { what: "ci-read", head: "abc1234", until: iso(until) },
+  });
+  assert.deepEqual(keys({ ...noMonitor(), items: [ciRead(NOW + H)] }), [], "future until is not stalled even past 2 h");
+  const groups = detectMonitor({ facts: noFacts(), checks: [], nowMs: NOW, runnerFreshMs: 0, monitor: { ...noMonitor(), items: [ciRead(NOW - 45 * M)] } });
+  assert.deepEqual(groups.map((g) => g.key), ["stalled:item:github"]);
+  assert.match(groups[0]!.evidence[0]!.note, /waiting on github\/ci-read/);
 });
 
 test("a car failed through its build is red: reported once nothing follows it", () => {
