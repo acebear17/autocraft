@@ -33,11 +33,11 @@ import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead 
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem, workspaceSlotsOf } from "../build/envs.ts";
-import { idleReady, jobKeepsWorkspace, resumePending } from "../build/workspace-idle.ts";
+import { countEnvSlots, jobKeepsWorkspace, resumePending } from "../build/workspace-idle.ts";
 import { itemSessionOf, RESUME_TRIES, resumeWanted } from "../build/workspaces.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import type { JobRow } from "../data/jobs/types.ts";
-import { promisedSlots, sessionEnvs, unplacedRuns } from "../build/slot-promises.ts";
+import { sessionEnvs } from "../build/slot-promises.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksFrom, optionalChecksOf } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
@@ -1376,21 +1376,15 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
   const resuming = await resumingParked(db, [...workspaces.values()].filter((w) => w.state === "parked"), all.some((w) => w.state === "requested"), new Set(sessions.map((s) => s.id)), nowMs);
   const readyAt = new Map<string, string>();
   for (const w of all) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
-  const unplaced = unplacedRuns(runs);
-  // Leaving idle ready workspaces out matters only once the count could reach the slots: below that, skip the idle check.
-  const idle = all.some((w) => w.state === "ready") && all.length + resuming.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
-  const rows = [...all.filter((w) => !idle.has(w.id)), ...resuming];
+  const { rows, active } = await countEnvSlots(db, env.id, slots, nowMs, all, {
+    extra: resuming,
+    session: { runs, sessions, runTasks },
+  });
   // The items whose live pushing session holds a ready workspace among the counted rows: their next task reuses it. An idle one
   // is not counted, so it gave its slot up: its item claims only while a slot is free, like any other.
-  const holders = (): Set<string> => {
-    const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
-    return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
-  };
-  const active = rows.length;
-  const held = { holders: holders(), readyAt };
-  if (active >= slots) return { active, ...held };
-  if (active + unplaced.length < slots) return { active: active + unplaced.length, ...held };
-  return { active: active + promisedSlots(rows, unplaced, sessions, runTasks), ...held };
+  const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
+  const holders = new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
+  return { active, holders, readyAt };
 }
 
 /**

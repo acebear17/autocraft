@@ -15,7 +15,7 @@ import { workspaceFreed } from "./core-events.ts";
 import { BuildError, envSettings, workspaceSlotsOf } from "./envs.ts";
 import { KubeError, passingStatus, type ExecOptions, type ExecResult, type KubeApi } from "./kube-api.ts";
 import { ciCheckout } from "./pods.ts";
-import { promisedSlots, sessionEnvs, unplacedRuns } from "./slot-promises.ts";
+import { sessionEnvs } from "./slot-promises.ts";
 import { availableToolchains, isRustToolchain, repoToolchain } from "./toolchain-choice.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { buildReseeds, buildSelector, WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspace-pods.ts";
@@ -128,6 +128,9 @@ export async function tryResumeWorkspace(db: Db, id: number, now = Date.now(), o
   const isSessionEnv = session.length === 1 && session[0]!.id === env.id;
   const recordWait = opts.recordWait !== false;
   const at = new Date(now).toISOString();
+  // Dynamic import outside the slot lock avoids a top-level ESM init cycle:
+  // workspaces.ts -> workspace-idle.ts -> workspace-tools.ts -> workspace-fetch.ts (reads CALL_GRACE_MS at load).
+  const { countEnvSlots } = await import("./workspace-idle.ts");
 
   // `requested` takes a slot: the check and move run under the workspace slots' domain, as every claim of a slot does.
   return await domainWrite(db, [WORKSPACE_SLOTS], "the workspace slots", async () => {
@@ -135,31 +138,23 @@ export async function tryResumeWorkspace(db: Db, id: number, now = Date.now(), o
     if (!w) return "refused";
     if (w.state !== "parked") return POD_STATES.includes(w.state as WorkspaceStateName) || w.state === "requested" ? "resumed" : "refused";
     if (w.resume_tries >= RESUME_TRIES) return "refused";
-    let active: number;
-    let promised = 0;
-    let sessionWaiting = false;
+    let pool: { rows: WorkspaceRow[]; active: number; promised: number };
     if (isSessionEnv) {
       const { workspaces, runs, sessions, runTasks } = await loadSlotUse(db, env.id, SLOT_STATES);
-      const all = [...workspaces.values()];
-      const unplaced = unplacedRuns(runs);
-      const idle = all.some((r) => r.state === "ready") && all.length + unplaced.length >= slots
-        ? await (await import("./workspace-idle.ts")).idleReady(db, env.id, now) : new Set<number>();
-      const rows = all.filter((r) => !idle.has(r.id));
       // Include `w` as accounted for in promisedSlots so a claimed run resuming its own session's parked workspace does not block itself.
-      promised = unplaced.length ? promisedSlots([...rows, w], unplaced, sessions, runTasks) : 0;
-      sessionWaiting = rows.some((r) => r.state === "requested" && itemSessionOf(r) !== null);
-      active = rows.length + promised;
+      pool = await countEnvSlots(db, env.id, slots, now, [...workspaces.values()], {
+        session: { runs, sessions, runTasks, accounted: [w], exactPromised: true },
+      });
     } else {
       const all = [...(await loadWorkspaces(db, { env: env.id, states: SLOT_STATES })).values()];
-      const idle = all.some((r) => r.state === "ready") && all.length >= slots
-        ? await (await import("./workspace-idle.ts")).idleReady(db, env.id, now) : new Set<number>();
-      active = all.filter((r) => !idle.has(r.id)).length;
+      pool = await countEnvSlots(db, env.id, slots, now, all);
     }
+    const sessionWaiting = isSessionEnv && pool.rows.some((r) => r.state === "requested" && itemSessionOf(r) !== null);
     // Move to `requested` when a slot is free, or when an item session's workspace queues behind running pods with no
     // unplaced claimed run or other requested item session ahead of it (e.g. a wait-parked session resuming on a lease
     // ahead of non-session requests). Never jump ahead of a promised slot or another requested item session.
-    const canQueue = isSessionEnv && itemSessionOf(w) !== null && promised === 0 && !sessionWaiting;
-    if (active < slots || canQueue) {
+    const canQueue = isSessionEnv && itemSessionOf(w) !== null && pool.promised === 0 && !sessionWaiting;
+    if (pool.active < slots || canQueue) {
       if (await moveWorkspace(db, id, ["parked"], "requested", { create_tries: 0, ...(w.pvc ? {} : { node: null }) }, now)) return "resumed";
       const after = await getWorkspace(db, id);
       return after && (POD_STATES.includes(after.state as WorkspaceStateName) || after.state === "requested") ? "resumed" : "refused";
