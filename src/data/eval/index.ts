@@ -96,7 +96,7 @@ export async function loadMonitorFacts(db: Db, o: { nowMs: number }): Promise<Mo
   const q = queryDb(db);
   const day = iso(o.nowMs - 24 * 3_600_000), week = iso(o.nowMs - 7 * 24 * 3_600_000);
   const [items, cars, runs, landed, ejections, questions, calls, leased, tasks, jobs] = await db.together(() => Promise.all([
-    q.all(q.k.selectFrom("item_state").select(["repo", "number", "kind", "state", "wait_kind", "wait_ref", "wait_since", "wait_until", "updated_at", "merge_queued_at", "approved_at"]).where(kx.inList(db, "state", OPEN_ITEM_STATES))),
+    q.all(q.k.selectFrom("item_state").select(["repo", "number", "kind", "state", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "updated_at", "merge_queued_at", "approved_at"]).where(kx.inList(db, "state", OPEN_ITEM_STATES))),
     q.all(q.k.selectFrom("merge_batches").select(["id", "repo", "state", "summary", "created_at", "updated_at", "below_id", "side", "pr_at", "first_failed_at", "failed_job", "ci_rerun_at", "build_state", "fix_at", "fix_task"]).where(kx.inList(db, "state", LIVE_CARS))),
     q.all(q.k.selectFrom("merge_car_runs as r").select(["r.batch_id", "r.repo", "r.created_at", "r.started_at", "r.completed_at", "r.conclusion", "r.cancelled"])
       .where((eb) => eb.or([eb("r.created_at", ">=", week), eb("r.batch_id", "in", eb.selectFrom("merge_batches").select("id").where(kx.inList(db, "state", LIVE_CARS)))]))),
@@ -134,11 +134,18 @@ export async function loadMonitorFacts(db: Db, o: { nowMs: number }): Promise<Mo
       return Array.isArray(v) ? v.filter((c) => c && (c as { state?: unknown }).state === "pending").length : 0;
     } catch { return 0; }
   };
+  const spent = (kind: string | null, s: string | null): boolean => {
+    if (kind !== "ci" || !s) return false;
+    try {
+      const v = JSON.parse(s) as unknown;
+      return !!v && typeof v === "object" && (v as { spent?: unknown }).spent === true;
+    } catch { return false; }
+  };
   const n = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
   return {
     items: items.map((r) => ({
       repo: r.repo, number: Number(r.number), kind: r.kind, state: r.state, waitKind: r.wait_kind, waitRef: r.wait_ref, waitSince: r.wait_since, waitUntil: r.wait_until,
-      updatedAt: r.updated_at, mergeQueuedAt: r.merge_queued_at, approvedAt: r.approved_at,
+      waitSpent: spent(r.wait_kind, r.wait_detail), updatedAt: r.updated_at, mergeQueuedAt: r.merge_queued_at, approvedAt: r.approved_at,
     })),
     prChecks: prChecks.map((r) => ({ repo: r.repo, number: Number(r.number), head: r.head_oid, overall: r.overall, running: running(r.checks), mergeable: r.mergeable, fetchedAt: r.fetched_at })),
     cars: cars.map((c) => ({

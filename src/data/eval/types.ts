@@ -70,10 +70,10 @@ export type EvalFacts = {
  * the column holds epoch ms (the leased calls).
  */
 export type MonitorFacts = {
-  /** Items in an open state (working, waiting, asking, parked). `mergeQueuedAt`: in the merge queue since then. */
+  /** Items in an open state (working, waiting, asking, parked). `mergeQueuedAt`: in the merge queue since then. `waitSpent`: a `ci` wait whose restart found no run or reran none and whose question was answered. */
   items: {
     repo: string; number: number; kind: string; state: string; waitKind: string | null; waitRef: string | null; waitSince: string | null; waitUntil: string | null;
-    updatedAt: string; mergeQueuedAt: string | null; approvedAt: string | null;
+    waitSpent: boolean; updatedAt: string; mergeQueuedAt: string | null; approvedAt: string | null;
   }[];
   /** The stored checks of the PRs that wait on CI at a head: their overall state, how many checks run, the mergeable state and when they were read. */
   prChecks: { repo: string; number: number; head: string; overall: string; running: number; mergeable: string | null; fetchedAt: string }[];

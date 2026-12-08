@@ -246,13 +246,45 @@ test("the investigation of a cause keyed by a private repo does not get its name
   assert.ok(asked.includes("car-stalled:private-repo-1") && asked.every((k) => !/\bapp\b/.test(k)));
 });
 
+test("loadMonitorFacts carries spent from wait_detail so stale-ci-wait skips answered fruitless CI waits while still reporting normal and settled ones", async () => {
+  const w = await newWorld();
+  const since = iso(NOW - 4 * H);
+  // PR 51: answered fruitless CI wait (`spent: true`), no check reported yet — deliberately unbounded.
+  await w.db.run(w.db.k.insertInto("item_state").values({
+    repo: "app", number: 51, kind: "pr", state: "waiting", wait_kind: "ci", wait_ref: "head:aaa1111", wait_since: since, updated_at: since,
+    wait_detail: JSON.stringify({ head: "aaa1111", running: 0, total: 0, spent: true }),
+  }));
+  await w.db.run(w.db.k.insertInto("pr_checks").values({
+    repo: "app", number: 51, head_oid: "aaa1111", overall: "none", checks: "[]", mergeable: "MERGEABLE", fetched_at: iso(NOW - 10 * M),
+  }));
+  // PR 52: ordinary CI wait past the 2-hour floor with no check running — still reported.
+  await w.db.run(w.db.k.insertInto("item_state").values({
+    repo: "app", number: 52, kind: "pr", state: "waiting", wait_kind: "ci", wait_ref: "head:bbb2222", wait_since: since, updated_at: since,
+    wait_detail: JSON.stringify({ head: "bbb2222", running: 0, total: 0 }),
+  }));
+  await w.db.run(w.db.k.insertInto("pr_checks").values({
+    repo: "app", number: 52, head_oid: "bbb2222", overall: "none", checks: "[]", mergeable: "MERGEABLE", fetched_at: iso(NOW - 10 * M),
+  }));
+  // PR 53: spent CI wait whose stored checks later completed — still reported as stale.
+  await w.db.run(w.db.k.insertInto("item_state").values({
+    repo: "app", number: 53, kind: "pr", state: "waiting", wait_kind: "ci", wait_ref: "head:ccc3333", wait_since: since, updated_at: since,
+    wait_detail: JSON.stringify({ head: "ccc3333", running: 0, total: 0, spent: true }),
+  }));
+  await w.db.run(w.db.k.insertInto("pr_checks").values({
+    repo: "app", number: 53, head_oid: "ccc3333", overall: "success", checks: "[]", mergeable: "MERGEABLE", fetched_at: iso(NOW - 10 * M),
+  }));
+  const stale = flat((await find(w)).findings).find((f) => f.detector === "stale-ci-wait");
+  assert.ok(stale, "normal and completed CI waits are reported");
+  assert.deepEqual(stale.evidence.map((e) => e.ref?.number).sort((a, b) => (a ?? 0) - (b ?? 0)), [52, 53]);
+});
+
 // ---- the rules on facts ---------------------------------------------------------------------------------------------------------
 
 const noFacts = (): EvalFacts => ({ queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [] });
 const noMonitor = (): MonitorFacts => ({ items: [], prChecks: [], cars: [], carRuns: [], carChecks: [], landed: [], ejections: [], questions: [], calls: [], leasedCalls: [], liveTasks: [], jobRuns: [] });
 const keys = (monitor: MonitorFacts, facts = noFacts()) => detectMonitor({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0, monitor }).map((g) => g.key);
 const item = (n: number, o: Partial<MonitorFacts["items"][number]> = {}): MonitorFacts["items"][number] => ({
-  repo: "app", number: n, kind: "pr", state: "waiting", waitKind: "ci", waitRef: "head:abc1234", waitSince: iso(NOW - H), waitUntil: null, updatedAt: iso(NOW - H), mergeQueuedAt: null, approvedAt: null, ...o,
+  repo: "app", number: n, kind: "pr", state: "waiting", waitKind: "ci", waitRef: "head:abc1234", waitSince: iso(NOW - H), waitUntil: null, waitSpent: false, updatedAt: iso(NOW - H), mergeQueuedAt: null, approvedAt: null, ...o,
 });
 
 test("a CI wait whose stored checks at the head are complete is stale; one whose checks still run is not", () => {
@@ -260,6 +292,16 @@ test("a CI wait whose stored checks at the head are complete is stale; one whose
   assert.deepEqual(keys({ ...noMonitor(), items: [item(5)], prChecks: [checks("success", 0)] }), ["ci-wait:app"]);
   assert.deepEqual(keys({ ...noMonitor(), items: [item(5)], prChecks: [checks("pending", 2)] }), []);
   assert.deepEqual(keys({ ...noMonitor(), items: [item(5)], prChecks: [checks("none", 0)] }), [], "no check reported yet is not complete CI");
+});
+
+test("an answered fruitless CI wait (spent) is exempt from the age bound, while a normal wait or a completed or conflicting head is still stale", () => {
+  const checks = (overall: string, mergeable = "MERGEABLE"): MonitorFacts["prChecks"][number] => ({ repo: "app", number: 5, head: "abc1234", overall, running: 0, mergeable, fetchedAt: iso(NOW - 30 * M) });
+  const aged = (waitSpent: boolean) => item(5, { waitSince: iso(NOW - 4 * H), updatedAt: iso(NOW - 4 * H), waitSpent });
+  assert.deepEqual(keys({ ...noMonitor(), items: [aged(true)] }), [], "spent wait past the floor with no stored checks is not stale");
+  assert.deepEqual(keys({ ...noMonitor(), items: [aged(true)], prChecks: [checks("none")] }), [], "spent wait past the floor with overall none is not stale");
+  assert.deepEqual(keys({ ...noMonitor(), items: [aged(false)], prChecks: [checks("none")] }), ["ci-wait:app"], "ordinary wait past the floor with no check running is stale");
+  assert.deepEqual(keys({ ...noMonitor(), items: [aged(true)], prChecks: [checks("success")] }), ["ci-wait:app"], "spent wait whose stored checks completed is stale");
+  assert.deepEqual(keys({ ...noMonitor(), items: [aged(true)], prChecks: [checks("none", "CONFLICTING")] }), ["ci-wait:app"], "spent wait whose PR conflicts is stale");
 });
 
 test("questions of one kind asked again and again on one item flip-flop; one asked twice does not", () => {
