@@ -912,10 +912,10 @@ describe("next() on a pull request", () => {
     assert.ok(!conflict(moved), JSON.stringify(moved));
   });
 
-  test("the failed-twice question on the update a not-ours CI fix asked for is asked unchanged while it holds, and ends once next() moves on", () => {
-    // A CI fix found the failure not the PR's; both updates to the default branch failed (the second could not merge it
-    // cleanly) while GitHub does not call the PR conflicting. next() asks failed-twice on every pass, so the ask must stay the
-    // same question (the reducer keeps the open one, reduce.ts sameQuestion); once next() goes elsewhere it is withdrawn.
+  test("the failed-twice question on the update a not-ours CI fix asked for holds open at the same head until the head moves or tries reset", () => {
+    // A CI fix found the failure not the PR's; both updates to the default branch failed while GitHub does not call the PR
+    // conflicting. Once failed-twice is open, causeHolds keeps it open at the same head (triggerGone("update") is false) so it
+    // never withdraws and re-asks, ending only on an answer, a new head or reset tries.
     const red = { ...pr().ci, state: "red" as const, failing: [{ id: "suite::slow", check: "test" }], failingChecks: ["test"], failingRunIds: ["r1"], noNewFailures: false as const };
     const facts = (over: Partial<PrFacts> = {}) => pr({
       row: approved(), review: { ...pr().review, finalCovered: true }, github: { ...pr().github, defaultHead: "fff0000" }, ci: red,
@@ -928,14 +928,86 @@ describe("next() on a pull request", () => {
     const asked = decide(facts());
     assert.ok(asked.type === "ask" && asked.ask.cause.kind === "failed-twice" && asked.ask.cause.task === "update", JSON.stringify(asked));
     const q: Question = JSON.parse(JSON.stringify({ id: 9, item: { repo: REPO, number: 7 }, ...asked.ask, options: asked.ask.options ?? [], taskId: 61, askedAt: NOW, inbox: ["mira"], state: "open" }));
-    const again = decide(facts({ question: q }));
-    assert.ok(again.type === "ask" && sameQuestion(q, again.ask), JSON.stringify(again));
-    // CI stays red, but next() no longer wants the update: the default branch's own failures, fixed there since or still red there,
-    // or no new failures at all.
-    for (const ci of [{ ...red, fromDefault: "eee9999" }, { ...red, noNewFailures: true as const }, { ...red, onDefault: { sha: "fff0000", checks: ["test"] } }]) {
-      const moved = decide(facts({ question: q, ci }));
-      assert.notEqual(moved.type, "ask", JSON.stringify(moved));
+    const held = decide(facts({ question: q }));
+    assert.ok(held.type === "done" && held.state === "asking", JSON.stringify(held));
+    const reset = decide(facts({ question: q, tries: { "ci-fix": { head: "aaa1111", since: null, work: 0, infra: 0, notOurs: [{ taskId: 50, tests: ["suite::slow"] }] } } }));
+    assert.notEqual(reset.type, "done", JSON.stringify(reset));
+    assert.equal(causeHolds(q, facts({ question: q, github: { ...pr().github, head: "bbb2222", defaultHead: "fff0000" }, review: { ...pr().review, finalCovered: true, headAccepted: false } })), false);
+  });
+
+  test("a failed-twice ci-fix question holds across pending, unread and unreported CI until CI is settled green", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const red = { ...pr().ci, state: "red" as const, failing: [], failingChecks: [], failingRunIds: [], noNewFailures: false as const };
+    const ciFacts = (ci: PrFacts["ci"], question: Question | null = null) => pr({
+      row: approved(), review: covered, ci, question,
+      tries: { "ci-fix": { head: "aaa1111", since: null, work: 2, infra: 0, lastTaskId: 70 } },
+    });
+    const ciAsked = decide(ciFacts(red));
+    assert.ok(ciAsked.type === "ask" && ciAsked.ask.kind === "failed-twice" && ciAsked.ask.cause.kind === "failed-twice" && ciAsked.ask.cause.task === "ci-fix", JSON.stringify(ciAsked));
+    const ciQ: Question = { id: 11, item: { repo: REPO, number: 7 }, ...ciAsked.ask, options: ciAsked.ask.options ?? [], taskId: 70, askedAt: NOW, inbox: ["mira"], state: "open" };
+    for (const ci of [
+      { ...red, state: "pending" as const, total: 1, running: 1 },
+      { ...red, state: "unread" as const },
+      { ...red, state: "unreported" as const, total: 0, running: 0 },
+      red,
+    ]) {
+      assert.equal(causeHolds(ciQ, ciFacts(ci, ciQ)), true, `ci-fix question holds while CI is ${ci.state}`);
+      const held = decide(ciFacts(ci, ciQ));
+      assert.ok(held.type === "done" && held.state === "asking", `${ci.state}: ${JSON.stringify(held)}`);
     }
+    const green = pr().ci;
+    assert.equal(causeHolds(ciQ, ciFacts(green, ciQ)), false, "green CI ends the ci-fix failed-twice question");
+    assert.equal(decide(ciFacts(green, ciQ)).type, "merge");
+  });
+
+  test("a failed-twice conflict question holds across unknown mergeability until the PR is settled mergeable", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const conflictFacts = (mergeable: PrFacts["merge"]["mergeable"], question: Question | null = null) => pr({
+      row: approved(), review: covered, merge: { ...pr().merge, mergeable }, question,
+      tries: {
+        update: { head: "aaa1111", since: null, work: 1, infra: 0, lastTaskId: 71 },
+        conflict: { head: "aaa1111", since: null, work: 2, infra: 0, lastTaskId: 72 },
+      },
+    });
+    const conflictAsked = decide(conflictFacts("conflicting"));
+    assert.ok(conflictAsked.type === "ask" && conflictAsked.ask.kind === "failed-twice" && conflictAsked.ask.cause.kind === "failed-twice" && conflictAsked.ask.cause.task === "conflict", JSON.stringify(conflictAsked));
+    const conflictQ: Question = { id: 12, item: { repo: REPO, number: 7 }, ...conflictAsked.ask, options: conflictAsked.ask.options ?? [], taskId: 72, askedAt: NOW, inbox: ["mira"], state: "open" };
+    for (const mergeable of ["unknown", "conflicting"] as const) {
+      assert.equal(causeHolds(conflictQ, conflictFacts(mergeable, conflictQ)), true, `conflict question holds while mergeable is ${mergeable}`);
+      const held = decide(conflictFacts(mergeable, conflictQ));
+      assert.ok(held.type === "done" && held.state === "asking", `${mergeable}: ${JSON.stringify(held)}`);
+    }
+    assert.equal(causeHolds(conflictQ, conflictFacts("mergeable", conflictQ)), false, "mergeable ends the conflict failed-twice question");
+    assert.equal(decide(conflictFacts("mergeable", conflictQ)).type, "merge");
+  });
+
+  test("a failed-twice update question holds on a mergeable PR with settled CI at the same head until the head moves", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const notOursRed = { ...pr().ci, state: "red" as const, failing: [{ id: "suite::slow", check: "test" }], failingChecks: ["test"], failingRunIds: ["r1"], noNewFailures: false as const };
+    const updateFacts = (over: Partial<PrFacts> = {}) => pr({
+      row: approved(), review: covered, github: { ...pr().github, defaultHead: "fff0000" }, ci: notOursRed,
+      tries: {
+        "ci-fix": { head: "aaa1111", since: null, work: 0, infra: 0, notOurs: [{ taskId: 50, tests: ["suite::slow"] }] },
+        update: { head: "aaa1111", since: null, work: 2, infra: 0, lastTaskId: 73, updatedFor: [] },
+      },
+      ...over,
+    });
+    const updateAsked = decide(updateFacts());
+    assert.ok(updateAsked.type === "ask" && updateAsked.ask.kind === "failed-twice" && updateAsked.ask.cause.kind === "failed-twice" && updateAsked.ask.cause.task === "update", JSON.stringify(updateAsked));
+    // Reducer asks failed-twice with the try's failure reason in text, which differs from start()'s text without it.
+    const updateQ: Question = { id: 13, item: { repo: REPO, number: 7 }, ...updateAsked.ask, text: `${updateAsked.ask.text} Last failure: pnpm run check failed.`, options: updateAsked.ask.options ?? [], taskId: 73, askedAt: NOW, inbox: ["mira"], state: "open" };
+    for (const state of [
+      { ci: notOursRed, merge: { ...pr().merge, mergeable: "mergeable" as const } },
+      { ci: pr().ci, merge: { ...pr().merge, mergeable: "mergeable" as const } },
+      { ci: { ...notOursRed, state: "pending" as const, total: 1, running: 1 } },
+      { merge: { ...pr().merge, mergeable: "unknown" as const } },
+    ]) {
+      assert.equal(causeHolds(updateQ, updateFacts({ question: updateQ, ...state })), true, JSON.stringify(state));
+      const held = decide(updateFacts({ question: updateQ, ...state }));
+      assert.ok(held.type === "done" && held.state === "asking", `stays open with no second ask: ${JSON.stringify(held)}`);
+    }
+    const moved = updateFacts({ question: updateQ, github: { ...pr().github, head: "bbb2222", defaultHead: "fff0000" }, review: { ...covered, headAccepted: false } });
+    assert.equal(causeHolds(updateQ, moved), false, "a new head ends the update failed-twice question");
   });
 
   test("a PR that depends on another PR, through the stored links: waits, is repinned once, asks on a cycle, and goes on past failed reads", async () => {

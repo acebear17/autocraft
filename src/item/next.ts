@@ -1051,7 +1051,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       // A fix whose fix-up checks found a part not made twice (Part.checkFailed): its tries never failed, so the question holds
       // while such a part stays planned. Only the question asked for that: another fix question goes by its tries and the release.
       if (c.task === "fix" && c.checked === true && f.row.parts.some((p) => p.state === "planned" && (p.checkFailed ?? 0) >= 2)) return true;
-      return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
+      return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && !triggerGone(f, c.task);
     }
     case "cannot":
       if (f.kind === "issue") return c.rule === "protected-file" || (c.rule === "package-sources" && f.github.defaultHead === c.head)
@@ -1363,15 +1363,19 @@ function uncleanAtDefault(f: PrFacts): boolean {
   return !!u && (at === null || at === u.base || (!!u.from && at === u.from));
 }
 
-/** Whether what starts a task of this kind still holds: a failed-twice question is gone once it does not. */
-function triggerHolds(f: Facts, kind: TaskKind): boolean {
-  if (f.kind === "issue") return kind === "implement" ? f.implementationPr === null : true;
+/**
+ * Whether what starts a task of this kind is settled as gone: a failed-twice question is withdrawn only once it is, not while
+ * a reading is in flight (pending, unread or unreported CI, or unknown mergeability). `update` is never gone by trigger: a
+ * not-ours or takeover update has no conflict to clear, so its question ends on an answer, a new head, or new code.
+ */
+function triggerGone(f: Facts, kind: TaskKind): boolean {
+  if (f.kind === "issue") return kind === "implement" ? f.implementationPr !== null : false;
   switch (kind) {
-    case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null || !!f.merge.carFix;
-    case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict || (f.kind === "pr" && uncleanAtDefault(f));
-    case "update": return f.merge.mergeable === "conflicting";
-    case "fix": return f.row.parts.some((p) => p.state === "planned");
-    default: return true;
+    case "ci-fix": return f.ci.state === "green" && f.merge.ejected === null && !f.merge.carFix;
+    case "conflict": return f.merge.mergeable === "mergeable" && !f.merge.refused?.conflict && !uncleanAtDefault(f);
+    case "update": return false;
+    case "fix": return !f.row.parts.some((p) => p.state === "planned");
+    default: return false;
   }
 }
 
