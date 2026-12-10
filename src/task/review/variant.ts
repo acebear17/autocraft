@@ -269,7 +269,7 @@ export function candidatesOf(v: unknown): Candidate[] {
     const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
     const cls = o.class === null ? null : text(o.class, 40) || undefined;
     out.push({
-      title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, 2000) : "", ...(file && { file }), ...(file && line && { line }),
+      title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, 20_000) : "", ...(file && { file }), ...(file && line && { line }),
       ...(evidence && { evidence }), ...(trigger && { trigger }), ...(lens && { lens }), ...(typeof o.introduced === "boolean" && { introduced: o.introduced }), ...(cls !== undefined && { class: cls }),
       ...(o.minor === true && { minor: true as const }),
     });
@@ -520,13 +520,27 @@ type PassDone = { call: PassCall; got?: Candidate[]; cleared?: Cleared[]; unread
  * in turn, of `clearedTotal` given; a state saved before it was kept has none), the calls so far and the files each reporting pass did not read, with its area in a large change,
  * and under the minor floor the candidates it dropped (`floored`, with their titles and places in `flooredList`).
  * A try a restart cut off or a run going on from a stop rebuilds the plan from it: passes not done run (or take back their calls),
- * and with `merged` the integrator goes on with the same candidates.
+ * and with `merged` the integrator goes on with the same candidates. A fresh try after an infrastructure end rebuilds it from
+ * what carriedReview keeps.
  */
 type SavedReview = {
   run: Omit<RunSpec, "files" | "passes">; done: Record<string, PassDone>;
   merged?: { listed: Merged[]; total: number; cleared?: Cleared[]; clearedTotal?: number; calls: PassCall[]; unread: { area?: number; files: string[] }[]; floored?: number; flooredList?: NonNullable<ReviewPasses["flooredCandidates"]> };
 };
 const savedReview = (v: unknown): SavedReview | null => (obj(v) && obj((v as SavedReview).run) ? v as SavedReview : null);
+
+/**
+ * What a fresh try after an infrastructure end goes on from (KindModule.carryPasses): the merged candidates of specialist passes,
+ * or else the passes that reported, so one that was stopped, gave no report or failed is asked again. Null when the state holds
+ * neither: the try reads review_variant again.
+ */
+export function carriedReview(v: unknown): SavedReview | null {
+  const s = savedReview(v);
+  if (!s) return null;
+  if (s.merged) return s.merged.calls.some((c) => c.step === "specialist") ? s : null;
+  const done = Object.fromEntries(Object.entries(s.done).filter(([, d]) => d.got));
+  return Object.keys(done).length ? { ...s, done } : null;
+}
 
 /**
  * A full review's passes under the variant review_variant names, with `base` the review kind whose end reads the integrator's

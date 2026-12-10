@@ -6,6 +6,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { atomically } from "../../db/rows.ts";
 import { ciEq, indexedBy, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
 import { setRunProgress } from "../inference/index.ts";
+import { notifyWakes, wakeKey } from "../jobs/index.ts";
 import { NOT_STARTED_STATES } from "../control/index.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { DEFAULT_MAX_CALLS, callRepos, onInteractiveLane, TAKEABLE_BOUND_PROMPTS, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
@@ -62,11 +63,15 @@ export function itemsGoneExpr(eb: Eb, callIdRef: string, cols: { lane: string; p
   ]);
 }
 
-/** The Task Runner credential is live (a runner token not expired) and its login may run tasks (maintainer or operator). */
+/**
+ * The Task Runner credential is live (a runner token not expired) and its login may run tasks (maintainer or operator), or it is a
+ * restricted Task Runner's (src/remote/restricted.ts), which holds only the leases its own claim checked.
+ */
 export function credentialLive(eb: Eb, tokenIdRef: string, nowIso: string): Expression<SqlBool> {
   const w = schemaEb(eb) as any;
-  return w.exists(schemaEb(w).selectFrom("main.mcp_tokens as lt").innerJoin("main.access as la", "la.login", "lt.login").select(w.lit(1).as("one"))
-    .where("lt.id", "=", ref<number>(tokenIdRef)).where("lt.kind", "=", "runner").where("lt.expires_at", ">", nowIso).where("la.role", "in", ["maintainer", "operator"]));
+  return w.exists(schemaEb(w).selectFrom("main.mcp_tokens as lt").leftJoin("main.access as la", "la.login", "lt.login").select(w.lit(1).as("one"))
+    .where("lt.id", "=", ref<number>(tokenIdRef)).where("lt.kind", "=", "runner").where("lt.expires_at", ">", nowIso)
+    .where((x: any) => x.or([x("lt.restricted", "=", 1), x("la.role", "in", ["maintainer", "operator"])])));
 }
 
 /** The role of a live Task Runner credential's user and whether its helper marked itself idle; null when the credential is gone or expired. */
@@ -91,7 +96,7 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
   const r = await q.get(q.k.selectFrom("main.remote_calls as c")
     .leftJoin("main.mcp_tokens as t", (j) => j.onRef("t.id", "=", "c.token_id").on("t.kind", "=", "runner").on("t.expires_at", ">", new Date(now).toISOString()))
     .leftJoin("main.access as a", (j) => j.onRef("a.login", "=", "t.login").on("a.role", "in", ["maintainer", "operator"]))
-    .select([...LEASE_COLS, "a.login as ok", (eb) => eb.case().when(lostLeaseExpr(db, eb, now, "c")).then(1).else(0).end().as("lost")])
+    .select([...LEASE_COLS, "a.login as ok", "t.restricted as restricted_token", (eb) => eb.case().when(lostLeaseExpr(db, eb, now, "c")).then(1).else(0).end().as("lost")])
     .$if(!!o.bundle, (b) => b.select(["c.bundle", "c.harness", "c.harness_version", "c.reference_repo", "c.steer"]))
     .where("c.lease_secret_hash", "=", hash).where("c.state", "=", "leased"));
   if (!r) return null;
@@ -99,7 +104,8 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
     await expireLeases(db, { now, ids: [Number(r.id)] });
     return null;
   }
-  if (r.ok === null) {
+  // A restricted Task Runner's credential holds its lease while it lives (its login has no role to read).
+  if (r.ok === null && Number(r.restricted_token ?? 0) !== 1) {
     await unlease(db, { id: Number(r.id), runId: r.run_id, hash }, "returned to the queue: the Task Runner that claimed it was removed or may no longer run tasks", now);
     return null;
   }
@@ -114,6 +120,23 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
     timeoutMs: Number(r.timeout_ms),
   };
   return { lease, bundle: r.bundle ?? null, harness: r.harness ?? null, harnessVersion: r.harness_version ?? null, referenceRepo: r.reference_repo ?? null, steer: Number(r.steer ?? 0) === 1 };
+}
+
+/**
+ * Whether the lease with `secret` is call `callId`'s and live as loadLiveLease finds it without a write of its own (not lost, its
+ * credential still a runner's of a maintainer or a restricted one, its login recorded), for a statement that reads it beside its
+ * own. False also where loadLiveLease would end the lease first, so a caller that reads false asks loadLiveLease.
+ */
+export function leaseHeldExpr(db: Db, eb: Eb, secret: string, callId: number, now: number): Expression<SqlBool> {
+  const w = schemaEb(eb) as any;
+  if (!validSecret(secret)) return w.lit(false);
+  return w.exists(w.selectFrom("main.remote_calls as hc")
+    .leftJoin("main.mcp_tokens as ht", (j: any) => j.onRef("ht.id", "=", "hc.token_id").on("ht.kind", "=", "runner").on("ht.expires_at", ">", new Date(now).toISOString()))
+    .leftJoin("main.access as ha", (j: any) => j.onRef("ha.login", "=", "ht.login").on("ha.role", "in", ["maintainer", "operator"]))
+    .select(w.lit(1).as("one"))
+    .where("hc.lease_secret_hash", "=", sha256hex(secret)).where("hc.state", "=", "leased").where("hc.id", "=", callId).where("hc.user_login", "is not", null)
+    .where((x: any) => x.not(lostLeaseExpr(db, x, now, "hc")))
+    .where((x: any) => x.or([x("ha.login", "is not", null), x(x.fn.coalesce("ht.restricted", x.lit(0)), "=", 1)])));
 }
 
 const validSecret = (secret: string | undefined): secret is string => !!secret && secret.length <= 200 && secret.startsWith("aclease_");
@@ -139,6 +162,8 @@ export async function heartbeatLease(db: Db, secret: string, h: { progress: stri
   if (!validSecret(secret)) return null;
   const q = queryDb(db);
   const hash = sha256hex(secret);
+  // The line the call showed before, to wake its waiter only for a new one (a heartbeat repeats its last line).
+  const before = h.progress === null ? null : await q.get(q.k.selectFrom("main.remote_calls").select("progress").where("lease_secret_hash", "=", hash).where("state", "=", "leased"));
   const r = await atomically(db, 1, () => q.get(q.k.updateTable("main.remote_calls").set((eb) => ({
     heartbeat_at: now, ...(h.progress !== null && { progress: h.progress }),
     ...(h.phase === "running" && { started_at: eb.case().when("started_at", "is", null).then(now).else(eb.ref("started_at")).end() }),
@@ -151,6 +176,9 @@ export async function heartbeatLease(db: Db, secret: string, h: { progress: stri
     return null;
   }
   if (h.progress !== null && r.run_id !== null) await setRunProgress(db, [{ id: r.run_id, line: h.progress }]);
+  // A waiting caller reads a call's progress when it reads the call, which on its wakes is at a wake or its fallback: a new line sends
+  // its wake. Only the notification: a job parked on the call stays parked (wakeJobs would queue it).
+  if (h.progress !== null && h.progress !== before?.progress) await notifyWakes(db, [wakeKey.call(Number(r.id))]);
   return { id: Number(r.id), runId: r.run_id, steer: Number(r.steer) === 1, hash };
 }
 

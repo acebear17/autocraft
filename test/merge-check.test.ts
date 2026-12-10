@@ -11,12 +11,13 @@ import { next } from "../src/item/next.ts";
 import { postMergeSuccess, queueMergeCheckEffects, SUCCESS_GRACE_MS, wantedCheck, writeMergeCheck } from "../src/merge/check.ts";
 import type { EffectRow } from "../src/effects/contract.ts";
 import { claimEffects, dueEffects } from "../src/data/effects/index.ts";
+import { installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
 import { loadMergeCheck, saveMergeCheck, type MergeCheckRow } from "../src/data/merge/index.ts";
 import { guardRepo } from "../src/github/guard.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
-afterEach(() => { current?.close(); current = null; installFactsDeps({}); });
+afterEach(() => { current?.close(); current = null; installFactsDeps({}); installEffectWriters({}); });
 
 const HEAD = "c0ffee".padEnd(40, "1");
 type Call = { what: "check" | "merge"; args: string[]; body?: { name?: string; head_sha?: string; status?: string; conclusion?: string; external_id?: string } };
@@ -391,4 +392,27 @@ test("a success on a commit that landed is not taken back, and a PR queued at a 
     else assert.equal((await loadMergeCheck(w.db, "app", 901))?.status, "success", how);
     current?.close(); current = null;
   }
+});
+
+test("an outbox run whose check row another run claims before its write makes no write and leaves the row to that run", async () => {
+  const w = await setup();
+  // As the service writes times: the outbox moves its `now` on as it runs and compares times as text, milliseconds included.
+  const at = new Date(T1).toISOString();
+  assert.equal(await queueMergeCheckEffects(w.db, at), 1);
+  const calls: Call[] = [];
+  const exec: Exec = async (_cmd, args, opts) => { calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] }); return created(80); };
+  const theirs = "2026-01-02T00:30:00.000Z";
+  let wrote = 0;
+  // The row is claimed with the run's first GitHub write: another run takes it after this one read it, before that write.
+  installEffectWriters({ "merge-check": async (db, e, row, batch) => {
+    wrote++;
+    assert.equal((await claimEffects(db, [row.id], at, theirs)).size, 1, "the other run claims the row");
+    return await writeMergeCheck(db, e, row, { exec, mint: async () => "installation-token", ...(batch && { batch }) });
+  } });
+  const out = await runOutbox(w.db, at);
+  assert.equal(wrote, 1, "the run reached the row");
+  assert.equal(calls.length, 0, "GitHub gets no call");
+  assert.equal(out.sent + out.failed + out.retried, 0, "the row is not settled");
+  assert.deepEqual(await w.rows("SELECT state, leased_until FROM effects"), [{ state: "pending", leased_until: theirs }], "the row keeps the other run's lease");
+  assert.deepEqual(await w.rows("SELECT action FROM audit WHERE action LIKE 'merge-check%'"), [], "no write was begun");
 });

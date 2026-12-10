@@ -6,9 +6,9 @@ import { cargoReader } from "./cargo.ts";
  * One pin on a GitHub repository (`repo`: `owner/name`, lower case). `how`: what the manifest pins by (`default`: the
  * repository's default branch); `ref`: the rev, branch or tag as written (null for `default`); `commit`: the commit the
  * lockfile resolved it to, when it has one. `crates`: the dependency names that use the pin. `patch`: a [patch] entry
- * (it replaces a source for the whole build).
+ * (it replaces a source for the whole build). `patched`: the crates a [patch] entry on the pin names, when there are any.
  */
-export type DepPin = { repo: string; how: "rev" | "branch" | "tag" | "default"; ref: string | null; commit: string | null; crates: string[]; patch: boolean; onDefault?: OnDefault };
+export type DepPin = { repo: string; how: "rev" | "branch" | "tag" | "default"; ref: string | null; commit: string | null; crates: string[]; patch: boolean; patched?: string[]; onDefault?: OnDefault };
 
 /**
  * Whether a tracked repo's pinned commit (src/deps/on-default.ts pinCommit) is on one of that repo's integration branches, as read when its

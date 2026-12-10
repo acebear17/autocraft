@@ -1,8 +1,10 @@
 // Kubernetes build environments: settings, the stages of a task and the pod and volume specs.
 //
 // A task runs as a sequence of pods that share one volume (PVC) on a build node:
-//   stage 0  task     AutoCraft image, network `api`: fetches the task with the pod key, writes /work/task.json
-//   stage 1  source   AutoCraft image, network `fetch`: source tarball, patch, CI gate inputs; reports them in its termination message
+//   stage 0  task     AutoCraft image, network `api`: fetches the task with the pod key, writes /work/task.json; for a repo that is
+//                     not public also the tar of its commit from AutoCraft's clone (src/build/clone-source.ts), with the same key
+//   stage 1  source   AutoCraft image, network `fetch`: source (the public tarball, or unpacks the clone's tar), patch, CI gate
+//                     inputs; reports them in its termination message
 //   stage 2+ steps    toolchain image, one pod per run of consecutive plan steps with the same network mode (`fetch`, `mirror` or `none`);
 //                     each step is a container (ordered init containers, the last one the pod's container), so the runner
 //                     reads exit codes, OOM kills and times from pod status and output from the pod log. A parallel run (offline
@@ -265,8 +267,13 @@ export const uploadStage = (plan: TaskStep[]): number => FIRST_GROUP + groupsOf(
 
 /** The toolchain image of a task: the first of its toolchains that has one, or the only image when it names none. */
 export function toolchainImage(s: KubeSettings, toolchains: string[] | undefined): string | null {
+  return toolchainOf(s, toolchains)?.image ?? null;
+}
+
+/** The toolchain toolchainImage picks for a task, by its name, with its image; null when none has one. */
+export function toolchainOf(s: KubeSettings, toolchains: string[] | undefined): { name: string; image: string } | null {
   const names = toolchains?.length ? toolchains : Object.keys(s.toolchainImages).sort();
-  for (const t of names) if (s.toolchainImages[t]) return s.toolchainImages[t]!;
+  for (const t of names) if (s.toolchainImages[t]) return { name: t, image: s.toolchainImages[t]! };
   return null;
 }
 
@@ -435,10 +442,60 @@ export const WARM_STEP_WRAPPER = [
   'if [ -n "${RUSTC_WRAPPER:-}" ]; then echo "compile cache (sccache, read-write):"; timeout 60 sccache --show-stats; fi',
   "exit $s",
 ].join("\n");
+/**
+ * What the packages check's message and a task's summary begin with when the toolchain image lacks packages the repo's CI gate
+ * installs: the check writes `<prefix> <name>…`, and the launcher makes the task's summary (packagesMissingText), which the gate's
+ * readers parse back (parsePackagesMissing) to hold the item until the toolchain's image changes.
+ */
+export const PACKAGES_MISSING = "packages missing:";
 /** Fails before any step when the toolchain image lacks a package the repo's CI gate installs: pod mode cannot add packages. */
 export const PACKAGES_CHECK = "missing=''; for p in \"$@\"; do dpkg-query -W -f='${Status}' \"$p\" 2>/dev/null | grep -q 'install ok installed' || missing=\"$missing $p\"; done; " +
-  "if [ -n \"$missing\" ]; then echo \"the toolchain image lacks packages the CI gate installs:$missing (build pods cannot install packages)\" | tee /dev/termination-log >&2; exit 3; fi";
+  `if [ -n "$missing" ]; then echo "${PACKAGES_MISSING}$missing" | tee /dev/termination-log >&2; exit 3; fi`;
 export const PACKAGES_CONTAINER = "packages";
+/**
+ * The toolchain (its name in toolchainImages), the image reference a task's pods ran and the packages that image lacks; `more` is
+ * how many further packages the summary counted but did not name (packagesMissingText).
+ */
+export type PackagesMissing = { toolchain: string; image: string; packages: string[]; more?: number };
+/**
+ * The most characters of a task summary that names missing packages: the build layer keeps 500 (finishTask). packagesMissingText
+ * keeps to it except that it always names the first package, so a summary whose toolchain, image and first name are long
+ * enough alone can pass it; the cut then drops the tail, and the head and the names before the cut still parse.
+ */
+const PACKAGES_TEXT_MAX = 500;
+const PACKAGE_NAME = /^[a-z0-9][a-z0-9+.-]{0,99}(?::[a-z0-9]+)?$/;
+const PACKAGES_TAIL = "; build pods cannot install packages";
+/**
+ * A task's summary for packages its toolchain image lacks. Each field is one word, so parsePackagesMissing reads it back; names
+ * that do not fit the summary's length are counted, not named.
+ */
+export function packagesMissingText(p: PackagesMissing): string {
+  const head = `${PACKAGES_MISSING} toolchain ${p.toolchain}, image ${p.image}, packages`;
+  const named: string[] = [];
+  for (const [i, name] of p.packages.entries()) {
+    const more = p.packages.length - i - 1;
+    const rest = more ? ` (and ${more} more)` : "";
+    if (`${head} ${[...named, name].join(" ")}${rest}${PACKAGES_TAIL}`.length > PACKAGES_TEXT_MAX && named.length) break;
+    named.push(name);
+  }
+  const more = p.packages.length - named.length;
+  return `${head} ${named.join(" ")}${more ? ` (and ${more} more)` : ""}${PACKAGES_TAIL}`;
+}
+/** The fields of a summary packagesMissingText wrote; null for any other text. */
+export function parsePackagesMissing(summary: string | null | undefined): PackagesMissing | null {
+  const m = /^packages missing: toolchain ([A-Za-z0-9][A-Za-z0-9._+-]{0,39}), image ([A-Za-z0-9][A-Za-z0-9._\-/:@]{0,299}), packages ([^;(]+)(?:\(and (\d+) more\))?/.exec(summary ?? "");
+  if (!m || !summary!.startsWith(PACKAGES_MISSING)) return null;
+  const packages = m[3]!.trim().split(" ").filter((n) => PACKAGE_NAME.test(n));
+  const more = m[4] ? Number(m[4]) : 0;
+  return packages.length ? { toolchain: m[1]!, image: m[2]!, packages, ...(more > 0 && { more }) } : null;
+}
+/** The package names the packages check's message names (after PACKAGES_MISSING); null for a message without the prefix. */
+export function missingNamesOf(message: string | undefined): string[] | null {
+  const s = (message ?? "").trim();
+  if (!s.startsWith(PACKAGES_MISSING)) return null;
+  const names = s.slice(PACKAGES_MISSING.length).split(/\s+/).filter((n) => PACKAGE_NAME.test(n));
+  return names.length ? [...new Set(names)] : null;
+}
 /** First in every step pod: the AutoCraft image measures the task's volume, which local-path does not cap (`worker pod disk`). */
 export const DISK_CONTAINER = "disk";
 /** After `disk` in a mirror pod: waits until the crate mirror accepts connections (`worker pod mirror-wait`). */
@@ -1067,7 +1124,9 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
   const steps = group.steps.map((i) => {
     const step = plan[i]!;
     const ci = atCi(step);
-    volumes.push({ name: `src-${i}`, emptyDir: { sizeLimit: c.s.ephemeralLimit } }, { name: `tmp-${i}`, emptyDir: { sizeLimit: "2Gi" } });
+    // /tmp gets the step's ephemeral limit, as /src does: compilers and build scripts write large temporary
+    // files there (a clippy run of artcraft-services passed 2Gi), and the pod's total limit still bounds both.
+    volumes.push({ name: `src-${i}`, emptyDir: { sizeLimit: c.s.ephemeralLimit } }, { name: `tmp-${i}`, emptyDir: { sizeLimit: c.s.ephemeralLimit } });
     // A step at the CI paths works in the runner's checkout path; /src is the same directory, for scripts that name it.
     const mounts: object[] = [
       { name: "work", mountPath: "/pristine", subPath: "src", readOnly: true },

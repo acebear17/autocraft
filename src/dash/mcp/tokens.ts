@@ -25,7 +25,7 @@ export const RUNNER_TOKEN_PREFIX = "acrun_";
 const LABEL_MAX = 60;
 
 export type TokenKind = "connector" | "runner";
-export type McpTokenRow = { id: number; label: string | null; kind: TokenKind; canAnswer: boolean; /** A runner credential may also use /mcp; true for every connector. */ canAgent: boolean; /** Equal to `kind === "runner"`: the credential may claim model calls in the user-local inference mode (src/remote/). */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
+export type McpTokenRow = { id: number; label: string | null; kind: TokenKind; /** A restricted Task Runner (src/remote/restricted.ts): connected from Discord, with no scope. */ restricted: boolean; canAnswer: boolean; /** A runner credential may also use /mcp; true for every connector. */ canAgent: boolean; /** Equal to `kind === "runner"`: the credential may claim model calls in the user-local inference mode (src/remote/). */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
 /**
  * The login's workspaces permission (the MCP Connector's workspace tools): `granted` by an operator, `default` for operators and
  * maintainers whose permission no operator turned off, `off` when one did, null for a viewer without a grant.
@@ -41,9 +41,18 @@ export function workspacesPermission(r: { role: Role | null; workspaces: number 
  */
 export type McpCaller = { tokenId: number; login: string; role: Role; canAnswer: boolean; canAgent: boolean; mayUseWorkspaces: boolean; kind: TokenKind; expiresAt: string };
 
-type Raw = Pick<access.McpTokenRow, "id" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at">;
+/**
+ * A restricted Task Runner's credential (src/remote/restricted.ts): its own caller type, with no role and no scope. Only the Task
+ * Runner's claim and status routes take it; the dashboard API, MCP and the command routes refuse it.
+ */
+export type RestrictedCaller = { kind: "restricted"; tokenId: number; login: string; discordUser: string; expiresAt: string };
+
+/** Whether a caller is a restricted Task Runner's. */
+export const isRestricted = (c: McpCaller | RestrictedCaller): c is RestrictedCaller => c.kind === "restricted";
+
+type Raw = Pick<access.McpTokenRow, "id" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at" | "restricted">;
 const toRow = (r: Raw): McpTokenRow =>
-  ({ id: Number(r.id), label: r.label, kind: r.kind as TokenKind, canAnswer: Number(r.can_answer) === 1, canAgent: r.kind === "connector" || Number(r.can_agent) === 1, canRun: Number(r.can_run) === 1, createdAt: r.created_at, lastUsedAt: r.last_used_at, expiresAt: r.expires_at });
+  ({ id: Number(r.id), label: r.label, kind: r.kind as TokenKind, restricted: Number(r.restricted) === 1, canAnswer: Number(r.can_answer) === 1, canAgent: r.kind === "connector" || Number(r.can_agent) === 1, canRun: Number(r.can_run) === 1, createdAt: r.created_at, lastUsedAt: r.last_used_at, expiresAt: r.expires_at });
 
 /** A label as shown: control characters become spaces, trimmed, at most LABEL_MAX characters; null when empty. */
 export function cleanLabel(raw: unknown): string | null {
@@ -118,31 +127,45 @@ export async function listAllTokens(db: Db): Promise<(McpTokenRow & { login: str
   return (await access.listAllTokens(db)).map((r) => ({ ...toRow(r), login: r.login }));
 }
 
-/** Revokes any login's credential by id (an operator's action); its login and kind, or null when there is none. */
-export async function revokeAnyToken(db: Db, id: number): Promise<{ login: string; kind: TokenKind } | null> {
+/**
+ * Revokes any login's credential by id (an operator's action); its login and kind, or null when there is none. A restricted Task
+ * Runner's goes with its user's stored posting authorization (src/remote/restricted.ts dropPostingAuthorization), which the caller
+ * removes once this returns `restricted`.
+ */
+export async function revokeAnyToken(db: Db, id: number): Promise<{ login: string; kind: TokenKind; restricted: boolean } | null> {
   return await db.write(async () => {
     const gone = await access.revokeAnyToken(db, id);
     if (gone) await runners.removeHelpers(db, [id]);
-    return gone as { login: string; kind: TokenKind } | null;
+    return gone as { login: string; kind: TokenKind; restricted: boolean } | null;
   });
 }
 
 /**
  * The caller a bearer credential stands for, or null when it is unknown, expired, its prefix does not fit its kind, or its
- * login is off the access list. A runner credential's expiry moves on with each use.
+ * login is off the access list. A runner credential's expiry moves on with each use. A restricted Task Runner's credential is a
+ * RestrictedCaller (with no role, whatever the access list says of its login) while the Discord account that connected it stays
+ * linked; every route but the Task Runner's claim and status refuses it.
  */
-export async function loadToken(db: Db, token: string | undefined): Promise<McpCaller | null> {
+export async function loadToken(db: Db, token: string | undefined): Promise<McpCaller | RestrictedCaller | null> {
   if (!token || token.length > 200) return null;
   const prefix = token.startsWith(RUNNER_TOKEN_PREFIX) ? "runner" : token.startsWith(MCP_TOKEN_PREFIX) ? "connector" : null;
   if (!prefix) return null;
-  const row = await access.loadCaller(db, sha256hex(token));
+  const hash = sha256hex(token);
+  if (prefix === "runner") {
+    const restricted = await access.loadRestrictedCaller(db, hash);
+    if (restricted) return { kind: "restricted", tokenId: restricted.id, login: restricted.login, discordUser: restricted.discordUser, expiresAt: restricted.expiresAt };
+  }
+  const row = await access.loadCaller(db, hash);
   if (!row || !row.role) return null;
   // Runner credentials from before the split carry the connector prefix.
   if (prefix === "runner" && row.kind !== "runner") return null;
   return { tokenId: Number(row.id), login: row.login, role: row.role, canAnswer: Number(row.can_answer) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, mayUseWorkspaces: ["granted", "default"].includes(workspacesPermission(row) ?? ""), kind: row.kind as TokenKind, expiresAt: row.expires_at };
 }
 
-/** Ended credentials, and device logins an hour past their expiry, which their runner has had time to poll for the outcome. */
-export async function pruneTokens(db: Db): Promise<void> {
-  await access.pruneTokens(db, Date.now());
+/**
+ * Ended credentials, and device logins an hour past their expiry, which their runner has had time to poll for the outcome. Returns the
+ * logins of the restricted Task Runner credentials that went (their posting authorization goes with them: dropPostingAuthorization).
+ */
+export async function pruneTokens(db: Db): Promise<string[]> {
+  return await access.pruneTokens(db, Date.now());
 }

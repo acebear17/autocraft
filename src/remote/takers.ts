@@ -334,13 +334,14 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
   const plan = { insertRepos: untaken, deleteRepos: [...st.noTakerRepos.keys()].filter((r) => !untaken.includes(r)), mark: [] as number[], clear: [] as number[], withdraw: [] as { id: number; reason: string }[] };
   for (const c of orderedOf(st.queue, nowMs).all) {
     const since = st.marked.get(c.id);
-    // Only an item session's turn bound to a login whose runners that would take it (offering its tier; claude for a workspace session)
-    // reported when they are back (a login refresh, a usage hold) waits for that end, and only while it comes before the turn has waited
-    // TURN_QUEUE_WAIT_MS in the queue: its give-back check keeps it until then and gives it back at that limit (core-route.ts giveBackCheck).
+    // Only an item session's turn bound to a login whose runners that would take it (offering its tier, not its refused credential,
+    // and claude on a helper recent enough for workspaces for a workspace session) reported when they are back (a login refresh, a
+    // usage hold) waits for that end, and only while it comes before the turn has waited TURN_QUEUE_WAIT_MS in the queue: its
+    // give-back check keeps it until then and gives it back at that limit (core-route.ts giveBackCheck).
     // Any other bound call, or a later end, gets the usual wait.
     const own = c.parent_id !== null || c.seen_at < nowMs - CALLER_STALE_MS || pickCounts(c, nowMs, (who) => pickers.has(who))
       || (c.forLogin !== null && c.itemSession === true
-        && keepsForHold(heldUntil(st.snapshot, c.forLogin, nowMs, { tier: c.tier, accepted, workspace: c.workspace === true }), nowMs, inQueueMs(c, nowMs), TURN_QUEUE_WAIT_MS));
+        && keepsForHold(heldUntil(st.snapshot, c.forLogin, nowMs, { tier: c.tier, accepted, workspace: c.workspace === true, refusedToken: c.refusedToken }), nowMs, inQueueMs(c, nowMs), TURN_QUEUE_WAIT_MS));
     if (own || takes(c)) {
       if (since !== undefined) plan.clear.push(c.id);
     } else if (since === undefined) plan.mark.push(c.id);

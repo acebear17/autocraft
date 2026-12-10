@@ -149,6 +149,43 @@ test("a standalone worker whose maxSourceMb is below the task's limit names its 
   assert.ok(named.setting.includes("maxSourceMb") && !named.setting.includes("source_max_mib"), r.summary);
 });
 
+test("a standalone worker's clone source over the repo's limit is refused as a download is, naming the task's setting", async () => {
+  const setting = `source_max_mib:${REPO}`;
+  const download = await workerSource(8, 1024 ** 2, setting);
+  const workDir = join(dir, "worker-clone");
+  mkdirSync(workDir, { recursive: true });
+  const cfg = parseWorkerConfig({ coordinatorUrl: "http://x.internal", keyFile: "/k", workDir, images: { "rust-stable": "img" }, maxSourceMb: 8 });
+  const task: WorkerTask = { id: 3, repo: REPO, headSha: "a".repeat(40), baseSha: null, requires: {}, plan: [], sourceUrl: "https://codeload.github.com/acme/big-app/tar.gz/x", source: "clone", sourceMaxBytes: 1024 ** 2, sourceSetting: setting };
+  const fetchImpl = (async () => assert.fail("a clone source is not downloaded")) as unknown as typeof fetch;
+  // The coordinator's answer for a source its measure put over the limit (src/build/clone-source.ts).
+  const source = async () => ({ ok: false as const, status: 413, error: "too large", refused: "size" as const, bytes: 1.5 * 1024 ** 2 + 4096, limitBytes: 1024 ** 2 });
+  const r = await executeTask(cfg, task, { log: async () => {}, artifact: async () => {} }, new AbortController().signal, { fetchImpl, source });
+  assert.ok(r.summary.startsWith("source refused:"), r.summary);
+  const [clone, tarball] = [overLimit(r.summary), overLimit(download.summary)];
+  assert.ok(clone.size > clone.limit, r.summary);
+  assert.equal(clone.setting, setting);
+  assert.deepEqual({ limit: clone.limit, setting: clone.setting }, { limit: tarball.limit, setting: tarball.setting }, "worded as the download's refusal");
+});
+
+test("a standalone worker unpacks a clone source's tar at the tree's root and applies the task's patch to it", async () => {
+  const repo = join(dir, "clone-src");
+  mkdirSync(join(repo, "sub"), { recursive: true });
+  git(repo, "init", "-q");
+  writeFileSync(join(repo, "sub", "a.txt"), "one\n");
+  git(repo, "add", "-A");
+  git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "c");
+  const tar = execFileSync("git", ["archive", "--format=tar", "HEAD"], { cwd: repo });
+  const patch = "diff --git a/sub/a.txt b/sub/a.txt\n--- a/sub/a.txt\n+++ b/sub/a.txt\n@@ -1 +1 @@\n-one\n+two\n";
+  const cfg = parseWorkerConfig({ coordinatorUrl: "http://x.internal", keyFile: "/k", workDir: join(dir, "worker-unpack"), images: { plain: "img" } });
+  const task: WorkerTask = { id: 4, repo: REPO, headSha: "a".repeat(40), baseSha: null, requires: { toolchains: ["plain"] }, plan: [], sourceUrl: "https://codeload.github.com/acme/big-app/tar.gz/x", source: "clone", sourceMaxBytes: 1024 ** 2, patch };
+  const logged: string[] = [];
+  const source = async () => ({ ok: true as const, body: new Response(tar).body! });
+  const fetchImpl = (async () => assert.fail("a clone source is not downloaded")) as unknown as typeof fetch;
+  const r = await executeTask(cfg, task, { log: async (_s, c) => void logged.push(c), artifact: async () => {} }, new AbortController().signal, { fetchImpl, source });
+  assert.ok(!r.summary.startsWith("source"), `${r.summary}\n${logged.join("")}`);
+  assert.ok(logged.includes("patch applied\n"), logged.join(""));
+});
+
 test("a gate build task refused under the repo's setting ends on the source's size; one under a worker's own cap is infra", async () => {
   const head = "bbb2222bbb2222bbb2222bbb2222bbb2222bbb22";
   const task = { item: { repo: REPO, number: 9 }, headAtStart: head };
@@ -171,6 +208,15 @@ test("a gate build task refused under the repo's setting ends on the source's si
   assert.equal(other.end, "infra");
   const worker = await workerSource(1, 4 * 1024 ** 2, `source_max_mib:${REPO}`);
   assert.equal(endOf(worker.summary).end, "infra");
+});
+
+test("a gate build task whose toolchain image lacks packages ends on the packages hold; the same failure without them is infra", () => {
+  const task = { item: { repo: REPO, number: 9 }, headAtStart: "b".repeat(40) };
+  const packages = { toolchain: "rust-stable", image: "rust:1", packages: ["ffmpeg"] };
+  const error = "lint task 1: the lint task failed before any step ran: packages missing: toolchain rust-stable, image rust:1, packages ffmpeg; build pods cannot install packages";
+  const held = gateInfraEnd(task, false, { layer: "lint", error, packages });
+  assert.deepEqual(held, { end: "packages-missing", ...packages, error });
+  assert.equal(gateInfraEnd(task, false, { layer: "lint", error }).end, "infra");
 });
 
 test("a standalone worker's refusal under its own maxSourceMb names the setting; one under the task's limit does not", async () => {

@@ -155,7 +155,7 @@ export function planInputsWith(o: { permReadTtlMs: number }): PlanInput[] {
     },
     { table: "review_gates", class: "item", why: "The changes-requested gate of one PR." },
     { table: "review_posts", class: "item", why: "Our posted review on one PR." },
-    { table: "stages", class: "item", why: "One item's labeled note.", when: "r.stage = 'labeled'" },
+    { table: "stages", class: "item", why: "Every labeled note of one item.", when: "r.stage = 'labeled'" },
     { table: "verifications", class: "item", why: "Verification runs of one PR." },
     {
       table: "workflow_actions", class: "item", why: "A merge that waits for its approver's sign-in or access, and a person's close to carry out.",

@@ -1,8 +1,9 @@
-// What the bot's threads and command replies follow (`discord_follows`).
+// What the bot's threads and command replies follow (`discord_follows`), and what the bot showed there (`discord_follow_posts`,
+// `discord_follow_status`).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
-import type { FollowPost, FollowRow, Ref } from "./types.ts";
+import type { FollowPost, FollowRow, FollowStatus, Ref } from "./types.ts";
 
 const COLS = ["target_hash", "repo", "number", "kind", "channel_hash", "sealed", "command", "login", "at"] as const;
 type Row = { target_hash: string; repo: string; number: number; kind: string; channel_hash: string; sealed: string; command: string; login: string; at: string };
@@ -135,10 +136,30 @@ export async function saveFollowPosts(db: Db, rows: FollowPost[]): Promise<void>
   });
 }
 
-/** Deletes the rows whose (target, item) nobody follows any more. */
+/** Deletes the post rows whose (target, item) nobody follows any more, and the status message rows of targets that follow nothing. */
 export async function pruneFollowPosts(db: Db): Promise<number> {
   const q = queryDb(db);
-  const r = await q.run(q.k.deleteFrom("main.discord_follow_posts").where((eb) => eb.not(eb.exists(eb.selectFrom("main.discord_follows as f").select(eb.lit(1).as("one"))
-    .whereRef("f.target_hash", "=", "main.discord_follow_posts.target_hash").whereRef("f.repo", "=", "main.discord_follow_posts.repo").whereRef("f.number", "=", "main.discord_follow_posts.number")))));
-  return Number(r.changes);
+  return await db.write(async () => {
+    const r = await q.run(q.k.deleteFrom("main.discord_follow_posts").where((eb) => eb.not(eb.exists(eb.selectFrom("main.discord_follows as f").select(eb.lit(1).as("one"))
+      .whereRef("f.target_hash", "=", "main.discord_follow_posts.target_hash").whereRef("f.repo", "=", "main.discord_follow_posts.repo").whereRef("f.number", "=", "main.discord_follow_posts.number")))));
+    const s = await q.run(q.k.deleteFrom("main.discord_follow_status").where((eb) => eb.not(eb.exists(eb.selectFrom("main.discord_follows as f").select(eb.lit(1).as("one"))
+      .whereRef("f.target_hash", "=", "main.discord_follow_status.target_hash")))));
+    return Number(r.changes) + Number(s.changes);
+  });
+}
+
+/** Each target's status message, by target. */
+export async function loadFollowStatus(db: Db): Promise<Map<string, FollowStatus>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.discord_follow_status").select(["target_hash", "sealed", "content_hash", "at"]), { label: "discord.loadFollowStatus" });
+  return new Map(rows.map((r) => [r.target_hash, { targetHash: r.target_hash, sealed: r.sealed, contentHash: r.content_hash, at: r.at }]));
+}
+
+/** Upserts a target's status message row. */
+export async function saveFollowStatus(db: Db, s: FollowStatus): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => {
+    await q.run(q.k.insertInto("main.discord_follow_status").values({ target_hash: s.targetHash, sealed: s.sealed, content_hash: s.contentHash, at: s.at })
+      .onConflict((oc) => oc.column("target_hash").doUpdateSet(kx.excluded(["sealed", "content_hash", "at"]))));
+  });
 }

@@ -1,7 +1,7 @@
 // What the simulator reports at the end of a scenario (design 10.2): where each item ended, and invariants I1–I5 and I10
 // (design 2.5) checked on the tables. It reads the rows itself, not through the core's loaders, so a loader fault cannot hide
 // a state fault; I8 is checked by the fake GitHub when a push or merge is made.
-import { itemId, STATES, WAIT_KINDS, type ItemId, type ItemKey, type State, type Wait, type WaitKind } from "../../src/item/contract.ts";
+import { AUTO_RULE, itemId, STATES, WAIT_KINDS, type ItemId, type ItemKey, type State, type Wait, type WaitKind } from "../../src/item/contract.ts";
 import type { Violation } from "../../src/item/sweep.ts";
 import type { SimReport } from "./contract.ts";
 import type { SimState, TrainFinding, Write } from "./world.ts";
@@ -46,7 +46,7 @@ export async function report(state: SimState, o: { maxStepMs: number }): Promise
   const repos = [...new Set(keys.map((k) => k.repo))];
   const rows = repos.length ? await q.all(q.k.selectFrom("main.item_state").selectAll().where("repo", "in", repos)) : [];
   const byId = new Map(rows.map((r) => [itemId({ repo: r.repo, number: r.number }) as ItemId, r]));
-  const live = repos.length ? await q.all(q.k.selectFrom("main.tasks").select(["repo", "number", "pushes", "state", "id"]).where("repo", "in", repos).where("state", "in", ["queued", "running"])) : [];
+  const live = repos.length ? await q.all(q.k.selectFrom("main.tasks").select(["repo", "number", "pushes", "state", "id", "requested_by"]).where("repo", "in", repos).where("state", "in", ["queued", "running"])) : [];
   const runs = live.length ? await q.all(q.k.selectFrom("main.task_runs").select(["task_id"]).where("ended_at", "is", null).where("task_id", "in", live.map((t) => t.id))) : [];
   const running = new Set(runs.map((r) => r.task_id));
   // A proposal is an offer beside the workflow: I4 and I5 count only the questions that hold the item.
@@ -60,6 +60,8 @@ export async function report(state: SimState, o: { maxStepMs: number }): Promise
   };
   const liveBy = count(live);
   const pushingBy = count(live, (t) => t.pushes === 1);
+  // A pushing task a person asked for runs beside the item's open question: the item works or waits with it (I4).
+  const askedBy = count(live, (t) => t.pushes === 1 && t.requested_by !== null && t.requested_by !== AUTO_RULE);
   const claimedBy = count(live, (t) => running.has(t.id));
   const openBy = count(open);
   const lastLine = new Map<ItemId, string>();
@@ -93,7 +95,8 @@ export async function report(state: SimState, o: { maxStepMs: number }): Promise
       if ((st === "working") !== (claimed > 0 || r.merge_started_head !== null)) v("I2", st === "working" ? "working with no claimed run and no merge call" : `${st} with a claimed run or a merge call`);
       const waitOk = wait !== null && (WAIT_KINDS as readonly string[]).includes(wait.kind) && REF_FORMS[wait.kind].test(wait.ref);
       if ((st === "waiting") !== waitOk) v("I3", st === "waiting" ? `waiting on ${r.wait_kind ?? "nothing"} ${r.wait_ref ?? ""}`.trim() : `${st} with a wait`);
-      if ((st === "asking") !== (questions === 1)) v("I4", `${st} with ${questions} open questions`);
+      const beside = (st === "working" || st === "waiting") && questions === 1 && (askedBy.get(id) ?? 0) > 0;
+      if ((st === "asking") !== (questions === 1) && !beside) v("I4", `${st} with ${questions} open questions`);
       if ((st === "parked") !== (r.parked_kind !== null && r.parked_by !== null && r.parked_at !== null)) v("I5", `${st} with parked ${r.parked_kind ?? "none"}`);
       if (st === "idle" && (r.goal !== null || (liveBy.get(id) ?? 0) > 0 || questions > 0)) v("I5", "idle with a goal, a live task or an open question");
     }

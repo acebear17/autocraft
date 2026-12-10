@@ -3,9 +3,11 @@
 // question is the quoted message, or the ping's own text without mentions. The question is searched and dropped; the
 // only record of a reply is a keyed hash of the ping and of the quoted message with the sealed id of our reply, kept so
 // the reply can be deleted when either message is deleted. A message addressed to the bot whose text is a command goes to the
-// command handler instead (at-commands.ts). See docs/pipeline.md.
+// command handler instead (at-commands.ts). In a review channel a person's message goes to review-channel.ts first, which takes every
+// message of a sender who may not send commands. See docs/pipeline.md.
 import type { AtCommands } from "./at-commands.ts";
 import type { DiscordKeys } from "./keys.ts";
+import type { ReviewChannel } from "./review-channel.ts";
 import { deleteRepliesOf } from "./replies.ts";
 import { deliver, renderMatches } from "./reply.ts";
 import type { DiscordRest } from "./rest.ts";
@@ -29,7 +31,14 @@ const PING_MATCHES = 3;
 const MENTION = /<@[!&]?\d+>/g;
 const strip = (s: string): string => s.replace(MENTION, " ").replace(/\s+/g, " ").trim();
 
-export type PingDeps = { db: Db; keys: DiscordKeys; rest: DiscordRest; search: Search; log: (line: string) => void; commands?: AtCommands };
+export type PingDeps = { db: Db; keys: DiscordKeys; rest: DiscordRest; search: Search; log: (line: string) => void; commands?: AtCommands; review?: ReviewChannel };
+
+/** A person's new message: not a bot's, a webhook's, an edit or a system message. */
+function person(m: PingMessage): m is PingMessage & { author: { id: string } } {
+  if (typeof m.id !== "string" || typeof m.channel_id !== "string") return false;
+  if (!m.author?.id || m.author.bot || m.webhook_id) return false;
+  return m.type === undefined || m.type === 0 || m.type === 19;
+}
 
 export class Pings {
   #d: PingDeps;
@@ -59,6 +68,15 @@ export class Pings {
       if (x.role) this.#role(x.role as Role);
     } else if (type === "MESSAGE_CREATE") {
       const m = d as PingMessage;
+      if (this.#d.review && person(m)) {
+        let job: (() => Promise<void>) | null = null;
+        try {
+          job = await this.#d.review.take(m);
+        } catch (e) {
+          this.#d.log(`discord: reading a message in a review channel failed: ${(e as Error).message}`);
+        }
+        if (job) return this.#run(job);
+      }
       const to = await this.#addressed(m);
       if (!to) return;
       let command: (() => Promise<void>) | null = null;
@@ -92,9 +110,7 @@ export class Pings {
    * and system messages are neither.
    */
   async #addressed(m: PingMessage): Promise<{ mentioned: boolean; ping: boolean } | null> {
-    if (!this.#botId || typeof m.id !== "string" || typeof m.channel_id !== "string") return null;
-    if (!m.author?.id || m.author.bot || m.webhook_id) return null;
-    if (m.type !== undefined && m.type !== 0 && m.type !== 19) return null;
+    if (!this.#botId || !person(m)) return null;
     const toBot = m.referenced_message?.author?.id === this.#botId;
     const text = m.content ?? "";
     const mentioned = text.includes(`<@${this.#botId}>`) || text.includes(`<@!${this.#botId}>`) || [...this.#roles].some((r) => text.includes(`<@&${r}>`));

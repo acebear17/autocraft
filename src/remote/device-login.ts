@@ -10,8 +10,9 @@ import { sha256hex } from "../dash/server/crypto.ts";
 import { HttpError } from "../dash/server/util.ts";
 import type { LoginPollReply, LoginStart, LoginStartReply, LoginState, Machine, PendingRunnerLogin } from "./protocol.ts";
 import type { Db } from "../db/index.ts";
-import { addRunnerLogin, approveRunnerLogin, credentialInUse, denyRunnerLogin, listPendingLoginIps, loadPendingLogin, pollRunnerLogin, TokenLimitError } from "../data/access/index.ts";
+import { addRunnerLogin, approveRunnerLogin, approveRunnerLoginRestricted, credentialInUse, denyRunnerLogin, listPendingLoginIps, loadPendingLogin, LoginNotPendingError, pollRunnerLogin, TokenLimitError, type RestrictedHeld } from "../data/access/index.ts";
 import { addHelper } from "../data/runners/index.ts";
+import { runnerConnectConfigured } from "../data/discord/index.ts";
 
 export const CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ";
 export const LOGIN_TTL_MS = 600_000;
@@ -71,7 +72,10 @@ export function normalizeCode(raw: unknown): string | null {
 
 export const showCode = (code: string): string => `${code.slice(0, 4)}-${code.slice(4)}`;
 
-/** Stores a new login and returns what the runner shows; `baseUrl` is the dashboard's origin. */
+/**
+ * Stores a new login and returns what the runner shows; `baseUrl` is the dashboard's origin. While an operator allows connecting
+ * restricted Task Runners from Discord (a runner channel and an allowed role), the reply also names that way (`discordConnect`).
+ */
 export async function startLogin(db: Db, start: LoginStart, ip: string, baseUrl: string, nowMs: number = Date.now()): Promise<LoginStartReply> {
   const [pending, used] = await db.together(() => Promise.all([listPendingLoginIps(db, nowMs), credentialInUse(db, start.credentialHash)]));
   if (pending.length >= MAX_PENDING) throw new HttpError(429, "too many Task Runner logins are waiting; try again in a few minutes");
@@ -89,7 +93,11 @@ export async function startLogin(db: Db, start: LoginStart, ip: string, baseUrl:
       user_code: code, secret_hash: start.credentialHash, label, machine: JSON.stringify(start.machine), ip, helper_version: start.helperVersion, created_at: nowMs,
       expires_at: nowMs + LOGIN_TTL_MS, want_agent: start.scopes?.agent === false ? 0 : 1, want_answer: start.scopes?.answer === true ? 1 : 0,
     }) === "added") {
-      return { userCode: showCode(code), verifyUrl: `${baseUrl}/connect?runner=${showCode(code)}`, interval: POLL_INTERVAL_S, expiresIn: LOGIN_TTL_MS / 1000 };
+      const discord = await runnerConnectConfigured(db);
+      return {
+        userCode: showCode(code), verifyUrl: `${baseUrl}/connect?runner=${showCode(code)}`, interval: POLL_INTERVAL_S, expiresIn: LOGIN_TTL_MS / 1000,
+        ...(discord && { discordConnect: `/autocraft runner connect ${showCode(code)}` }),
+      };
     }
   }
   throw new HttpError(503, "could not make a user code; try again");
@@ -149,6 +157,28 @@ export async function approveLogin(db: Db, login: string, code: string, rawLabel
     await addHelper(db, { tokenId: Number(res.token.id), login, machine, helperVersion });
     return { row: res.token as unknown as McpTokenRow, machine, ip: res.ip };
   });
+}
+
+/**
+ * Approves a waiting login as `login`'s restricted Task Runner (src/remote/restricted.ts), from a Discord member who pressed Approve
+ * under the login's machine details (src/discord/runner-connect.ts): with no agent, answering or command scope whatever the runner asked
+ * for, bound to the Discord user (keyed hash) and the server and roles they hold (`held`). "taken" when the login already has a
+ * restricted Task Runner (one per verified login); null when no login waits under the code, or it stopped waiting meanwhile. The helper
+ * row is written with it.
+ */
+export async function approveRestrictedLogin(db: Db, login: string, discordUser: string, held: RestrictedHeld, code: string, nowMs: number = Date.now()): Promise<{ row: McpTokenRow; machine: Machine | null } | "taken" | null> {
+  try {
+    return await db.write(async () => {
+      const res = await approveRunnerLoginRestricted(db, login, discordUser, held, code, nowMs);
+      if (res === null || res === "taken") return res;
+      const machine = res.machine ? JSON.parse(res.machine) as Machine : null;
+      await addHelper(db, { tokenId: Number(res.token.id), login, machine, helperVersion: res.helperVersion });
+      return { row: res.token as unknown as McpTokenRow, machine };
+    });
+  } catch (e) {
+    if (e instanceof LoginNotPendingError) return null;
+    throw e;
+  }
 }
 
 /** Denies a waiting login; what it asked for, or null when no login waits under the code. */

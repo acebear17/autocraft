@@ -2,8 +2,8 @@
 // result is one of the five variants, and a wait always names its kind, ref and start.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { AUTO_RULE, INFRA_RECHECK_MS, itemId, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
-import { causeHolds, next, queuedHold } from "../src/item/next.ts";
+import { AUTO_RULE, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
+import { causeHolds, keptBeside, next, queuedHold } from "../src/item/next.ts";
 import { sameQuestion } from "../src/item/questions.ts";
 import { CI_CHECK_NAME } from "../src/autoci/report.ts";
 import { pausesOf, podsOf, poolTakes, pushesBetween, reviewFacts, unseenBase } from "../src/item/facts.ts";
@@ -167,6 +167,16 @@ describe("next() on a pull request", () => {
     assert.ok(infra.type === "wait" && infra.wait.kind === "infra" && reruns(infra) === 0, JSON.stringify(infra));
     assert.ok(infra.wait.detail.until !== undefined && infra.wait.detail.until > NOW && infra.wait.detail.until <= late, "the wait names the end of the hour");
     assert.ok(reruns(noEnv(late)) === 1);
+    // A build whose toolchain image lacks packages the CI gate installs waits on the packages wait while that image stands, past
+    // its reruns too, and runs exactly once more when the image changes.
+    const packages = { toolchain: "rust-stable", image: "rust:1", packages: ["ffmpeg"] };
+    const lacking = (tries: number, image: string) => decide({ ...at({ ...ownFailing, rerunsAtHead: tries, ownCiUnrun: { reason: "The build could not run", at: ended, tries, layer: "pod", layerHealthy: true, packages } }), now: late, toolchainImages: { "rust-stable": [image] } });
+    for (const tries of [0, OWN_CI_RERUNS + OWN_CI_BACKOFF_MS.length + 1]) {
+      const held = lacking(tries, "rust:1");
+      assert.ok(held.type === "wait" && held.wait.kind === "paused" && held.wait.ref === `packages:${REPO}` && reruns(held) === 0, JSON.stringify(held));
+    }
+    const changed = lacking(OWN_CI_RERUNS + OWN_CI_BACKOFF_MS.length + 1, "rust:2");
+    assert.ok(changed.type === "wait" && changed.wait.kind === "ci" && reruns(changed) === 1, JSON.stringify(changed));
     // Another check's real failure beside it gets its CI fix, which leaves AutoCraft CI out.
     const withReal = unrun(0, NOW, {
       transient: false, failingRunIds: ["r1", "autocraft-ci"], failingChecks: ["AutoCraft CI", "test"], failing: [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }, { id: "check:test", check: "test" }],
@@ -182,7 +192,8 @@ describe("next() on a pull request", () => {
     assert.ok(unknown.type === "merge");
     const quiet = { kind: "quiet" as const, until: "2026-11-29T10:02:00.000Z" };
     const queued = decide(at({}, { place: { in: "queue", wait: quiet } }));
-    assert.ok(queued.type === "merge" && queued.hold.kind === "ci" && queued.hold.ref === `queue:${REPO}` && queued.hold.detail.close?.until === quiet.until, "the queue wait names the close rule's wait");
+    assert.ok(queued.type === "merge" && queued.hold.kind === "ci" && queued.hold.ref === `queue:${REPO}`);
+    assert.deepEqual(queued.hold.detail.close, quiet, "the queue wait names the close rule's wait");
     // In a car: it waits on that car's CI, as car n of m.
     const inCar = decide(at({}, { batch: { id: 3, ref: "batch-3" }, place: { in: "car", car: 3, index: 2, of: 3, minutesLeft: 20 } }));
     assert.ok(inCar.type === "merge" && inCar.hold.kind === "ci" && inCar.hold.ref === "batch:3" && inCar.hold.detail.car?.index === 2 && inCar.hold.detail.car.of === 3);
@@ -276,17 +287,33 @@ describe("next() on a pull request", () => {
     assert.equal(causeHolds(q, at(found, { defaultHead: "m2" })), false, "the default branch moved");
   });
 
-  test("a PR's package-sources question, the default branch's sources, ends when the default branch's head moves", () => {
-    const at = (defaultHead: string) => pr({ row: approved(), github: { ...pr().github, defaultHead } });
+  for (const cannot of [
+    { rule: "package-sources" as const, detail: "the default branch already names package sources AutoCraft does not fetch with" },
+    { rule: "stale-lock" as const, detail: "Cargo.lock at aaaaaaaa does not match its manifests under --locked" },
+  ]) test(`a PR's ${cannot.rule} question, which the default branch may hold, ends when the head or the default branch's head moves`, () => {
+    const at = (defaultHead: string, head = pr().github.head) => pr({ row: approved(), github: { ...pr().github, defaultHead, head } });
     const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
-    const cannot = { rule: "package-sources" as const, detail: "the default branch already names package sources AutoCraft does not fetch with" };
     const end = { end: "outcome" as const, outcome: "failed" as const, why: cannot.detail, cannot };
     const it = applyIntent(approved(), ended, { facts: at("m1"), task: task("ci-fix", { state: "running", headAtStart: pr().github.head }), end, startAccepted: true });
+    assert.equal(it.asks.length, 1, JSON.stringify(it.asks));
     const ask = it.asks[0];
-    assert.ok(ask?.cause.kind === "cannot" && ask.cause.rule === "package-sources", JSON.stringify(it.asks));
+    assert.ok(ask?.cause.kind === "cannot" && ask.cause.rule === cannot.rule && ask.cause.defaultHead === "m1", JSON.stringify(it.asks));
     const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...ask } as unknown as Question;
     assert.equal(causeHolds(q, at("m1")), true, "it holds while both heads stay");
     assert.equal(causeHolds(q, at("m2")), false, "a new default-branch head ends it");
+    assert.equal(causeHolds(q, at("m1", "f".repeat(40))), false, "a new head ends it");
+  });
+
+  test("a stale-lock question records the default head its lint ran on, not the one at the run's end", () => {
+    const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
+    const cannot = { rule: "stale-lock" as const, detail: "Cargo.lock at aaaaaaaa is missing or does not match its manifests under --locked", defaultHead: "m0" };
+    const end = { end: "outcome" as const, outcome: "failed" as const, why: cannot.detail, cannot };
+    const facts = pr({ row: approved(), github: { ...pr().github, defaultHead: "m1" } });
+    const it = applyIntent(approved(), ended, { facts, task: task("update", { state: "running", headAtStart: pr().github.head }), end, startAccepted: true });
+    const ask = it.asks[0];
+    assert.ok(ask?.cause.kind === "cannot" && ask.cause.defaultHead === "m0", JSON.stringify(it.asks));
+    const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...ask } as unknown as Question;
+    assert.equal(causeHolds(q, facts), false, "the default branch already moved past the base the lint ran on");
   });
 
   test("a fork's branch that cannot take the default branch leaves its own red CI to a car, whose failure gets the CI fix", () => {
@@ -375,6 +402,53 @@ describe("next() on a pull request", () => {
     // With no goal the chat is all there is: the item waits for that runner.
     const quiet = decide(pr({ live: { pushing: null, readOnly: [chat] }, ownRunners: { mira: offline } }));
     assert.ok(quiet.type === "wait" && quiet.wait.kind === "runner" && quiet.wait.ref === "login:mira");
+  });
+
+  test("a review's recommendation that leaves out its blocking findings asks to fix them too", () => {
+    const part = (n: number, blocking: boolean, over: object = {}) => ({ n, title: `Finding ${n}`, source: "review" as const, blocking, taskId: 40, state: "listed" as const, ...over });
+    const parts = [part(1, false), part(2, false), part(3, true), part(4, true), part(5, true, { placement: { upstream: "craft-libs", issueIn: "upstream" as const } })];
+    const ask = (commands: Command[], ps = parts) => {
+      const text = "Fix part 1 and 2, then merge.";
+      const review = { ...pr().review, fullCovered: true, finalCovered: true, reviewDone: true, lastReviewTaskId: 40, recommendation: { text, commands }, recommendationTaskId: 40 };
+      const n = decide(pr({ row: row({ goal: "review", started: MIRA, parts: ps }), review }));
+      assert.ok(n.type === "ask" && n.ask.kind === "recommendation");
+      return n.ask;
+    };
+    const fixed = (a: ReturnType<typeof ask>) => a.recommendation.flatMap((c) => (c.word === "fix" ? c.parts ?? [] : []));
+    // The fix the review gave leaves out parts 3 and 4: they are added, and the question names them after the review's own words.
+    const left = ask([{ word: "fix", parts: [1, 2] }, { word: "merge", fullReview: false }]);
+    assert.ok([1, 2, 3, 4].every((n) => fixed(left).includes(n)));
+    assert.ok(!fixed(left).includes(5), "a placement finding is filed upstream, not fixed here");
+    assert.ok(left.recommendation.some((c) => c.word === "merge"));
+    assert.ok(left.text.startsWith("Fix part 1 and 2, then merge.") && /3, 4/.test(left.text));
+    // A bare merge past a blocking finding becomes a fix of it.
+    const merge = ask([{ word: "merge", fullReview: false }], [part(3, true)]);
+    assert.deepEqual(merge.recommendation, [{ word: "fix", parts: [3] }]);
+    assert.match(merge.text, /part 3/);
+    // A fix that names every blocking finding, and blocking parts of an older review, are asked as the review gave them.
+    const whole: Command[] = [{ word: "fix", parts: [3, 4] }, { word: "merge", fullReview: false }];
+    const kept = ask(whole);
+    assert.deepEqual(kept.recommendation, whole);
+    assert.equal(kept.text, "Fix part 1 and 2, then merge.");
+    assert.deepEqual(ask(whole, [...parts, part(6, true, { taskId: 30 })]).recommendation, whole);
+    // A drop beside the merge, by number or by title words, and a written-out fix: the blocking findings are fixed before the merge.
+    const only = [part(2, false), part(3, true), part(4, true)];
+    const mergeLast = (a: ReturnType<typeof ask>) => a.recommendation.at(-1)?.word === "merge";
+    const dropNumber = ask([{ word: "drop", part: 3 }, { word: "merge", fullReview: false }], only);
+    assert.deepEqual(fixed(dropNumber), [4]);
+    assert.ok(mergeLast(dropNumber));
+    const dropWords = ask([{ word: "drop", part: "Finding 3" }, { word: "merge", fullReview: false }], only);
+    assert.deepEqual(fixed(dropWords), [4], "a part dropped by its title words is not added to the fix");
+    const written = ask([{ word: "do", instructions: "fix the nil check", form: "push" }, { word: "merge", fullReview: false }], only);
+    assert.deepEqual(fixed(written), [3, 4]);
+    assert.ok(written.recommendation.findIndex((c) => c.word === "fix") < written.recommendation.findIndex((c) => c.word === "merge"));
+    // A merge that asks for a full review keeps it; a fix-up beside a numbered fix covers the parts already.
+    const reviewed = ask([{ word: "merge", fullReview: true }], only);
+    assert.deepEqual(reviewed.recommendation, [{ word: "fix", parts: [3, 4] }, { word: "merge", fullReview: true }]);
+    const fixUp: Command[] = [{ word: "fix", parts: null }, { word: "fix", parts: [3] }, { word: "merge", fullReview: false }];
+    const fixUpAsk = ask(fixUp, only);
+    assert.deepEqual(fixUpAsk.recommendation, fixUp);
+    assert.equal(fixUpAsk.text, "Fix part 1 and 2, then merge.");
   });
 
   test("a red-main PR's target failures count as red until fixed", () => {
@@ -1995,6 +2069,31 @@ describe("a task whose seed AutoCraft's clone could not complete", () => {
   });
 });
 
+describe("a task whose toolchain image lacked packages the CI gate installs", () => {
+  const lacked = { head: "aaa1111", since: null, work: 0, infra: 0, lastPackages: { toolchain: "rust-stable", image: "rust:1", packages: ["ffmpeg"] } };
+  const held = (images?: Record<string, string[]>) => queuedHold(task("review"), pr({ tries: { review: lacked }, ...(images && { toolchainImages: images }) }));
+
+  test("holds on the packages wait while the toolchain's image is the one the run saw, naming the packages, with no time", () => {
+    const h = held({ "rust-stable": ["rust:1"] });
+    assert.ok(h !== "harness" && h.kind === "paused" && h.ref === `packages:${REPO}`, JSON.stringify(h));
+    assert.ok(h.detail.by === "packages" && h.detail.image === "rust:1" && h.detail.packages.includes("ffmpeg"), JSON.stringify(h.detail));
+    assert.equal(h.until, undefined, "no time ends it");
+  });
+
+  test("keeps holding while any environment still gives the toolchain the image the run saw", () => {
+    const h = held({ "rust-stable": ["rust:1", "rust:2"] });
+    assert.ok(h !== "harness" && h.kind === "paused" && h.ref === `packages:${REPO}`, JSON.stringify(h));
+  });
+
+  test("goes on once no environment gives the toolchain that image, or when no image of the toolchain is known", () => {
+    const cases: (Record<string, string[]> | undefined)[] = [{ "rust-stable": ["rust:2"] }, { "rust-stable": ["rust:2", "rust:3"] }, { "node-24": ["node:24"] }, undefined];
+    for (const images of cases) {
+      const h = held(images);
+      assert.ok(h === "harness" || h.ref !== `packages:${REPO}`, JSON.stringify({ images, h }));
+    }
+  });
+});
+
 describe("next(): the pre-merge review and the check of AutoCraft's fix-up", () => {
   const covered = { ...pr().review, finalCovered: true };
   const due = { ...covered, preMerge: { due: true, covered: false } };
@@ -2033,5 +2132,148 @@ describe("next(): the pre-merge review and the check of AutoCraft's fix-up", () 
     const tries = { ...question, cause: { kind: "failed-twice" as const, head: "aaa1111", task: "fix" as const, taskId: 50 } };
     assert.equal(causeHolds(tries, pr({ row: approved({ parts }), review: covered, question: tries })), false);
     assert.equal(causeHolds(question, pr({ row: approved({ parts: [{ ...parts[0]!, state: "fixed" as const }] }), review: covered, question })), false);
+  });
+});
+
+describe("next() beside an open question", () => {
+  const ASKED = "2026-11-29T09:30:00.000Z";
+  const parts = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const }];
+  const covered = { ...pr().review, finalCovered: true };
+  const question = (over: Partial<Question> = {}): Question => ({
+    id: 3, item: { repo: REPO, number: 7 }, kind: "decision", text: "Keep the second change?", recommendation: [], options: [],
+    cause: { kind: "decision", head: "aaa1111", taskId: 40 }, taskId: 40, askedAt: ASKED, inbox: ["mira"], state: "open", ...over,
+  });
+  const update = (over: Partial<Task> = {}): Task => task("conflict", { id: 60, requestedBy: MIRA, trigger: { update: "github:mira:1" }, ...over });
+  const asking = (n: Next) => n.type === "done" && n.state === "asking";
+
+  test("AutoCraft's own work waits for the answer; a person's pushing work goes on", () => {
+    const q = question();
+    const at = (over: Partial<PrFacts> = {}) => pr({ row: approved({ parts }), review: covered, question: q, ...over });
+    assert.ok(causeHolds(q, at()));
+    // Goal work (the planned part's fix) and AutoCraft's own queued pushing task wait.
+    assert.ok(asking(decide(at())));
+    assert.ok(asking(decide(at({ live: { pushing: { task: update({ requestedBy: null, trigger: {} }), claimed: false }, readOnly: [] } }))));
+    // A person's request starts now, and the reducer keeps the question beside it.
+    const { id: _id, state: _s, outcome: _o, result: _r, pushedHead: _p, tries: _t, infraFailures: _i, notBefore: _n, sessionId: _se, createdAt: _c, endedAt: _e, ...spec } = update();
+    const asked = at({ row: approved({ parts, requests: [spec] }) });
+    const started = decide(asked);
+    assert.ok(started.type === "start-task" && started.task.kind === "conflict" && started.task.requestedBy?.login === "mira", JSON.stringify(started));
+    assert.ok(keptBeside(asked, started));
+    // The automatic rule's request waits.
+    assert.ok(asking(decide(at({ row: approved({ parts, requests: [{ ...spec, requestedBy: { ...MIRA, login: AUTO_RULE } }] }) }))));
+    // A person's read-only request does not start beside the question, and neither does a pushing one while a read-only task
+    // of the item is claimed or queued.
+    assert.ok(asking(decide(at({ row: approved({ parts, requests: [{ ...spec, kind: "plan", pushes: false }] }) }))));
+    for (const claimed of [true, false]) {
+      const live = { pushing: null, readOnly: [{ task: task("review", { id: 50 }), claimed }] };
+      assert.ok(asking(decide(at({ row: approved({ parts, requests: [spec] }), live }))), `read-only task claimed ${claimed}`);
+    }
+    // A person's live task goes on as any live task: queued, it waits for its runner; claimed, the item works.
+    const queued = at({ live: { pushing: { task: update(), claimed: false }, readOnly: [] } });
+    const waits = decide(queued);
+    assert.ok(waits.type === "wait" && waits.wait.kind === "runner", JSON.stringify(waits));
+    assert.ok(keptBeside(queued, waits));
+    const claimed = at({ live: { pushing: { task: update({ state: "running" }), claimed: true }, readOnly: [] } });
+    const works = decide(claimed);
+    assert.ok(works.type === "done" && works.state === "working");
+    assert.ok(keptBeside(claimed, works));
+    // A person's request held by the update it was asked after still waits for the answer.
+    const after = at({ row: approved({ parts, requests: [{ ...spec, kind: "do", trigger: { afterUpdate: "github:mira:1" } }] }), afterUpdate: { "github:mira:1": { state: "running" } } });
+    assert.ok(asking(decide(after)));
+  });
+
+  test("a person's push since the question withdraws one asked at the old head and asks the others again at the new head", () => {
+    const moved = { ...pr().github, head: "bbb2222" };
+    const pushed = (at: string) => ({ ...covered, personPush: { taskId: 60, login: "mira", kind: "conflict" as const, from: "aaa1111", to: "bbb2222", at } });
+    // Asked at the old head: AutoCraft's own push keeps it, a person's push after it was asked ends it.
+    const q = question();
+    assert.ok(causeHolds(q, pr({ row: approved(), github: moved, review: covered, question: q })));
+    assert.ok(causeHolds(q, pr({ row: approved(), github: moved, review: pushed("2026-11-29T09:00:00.000Z"), question: q })));
+    assert.equal(causeHolds(q, pr({ row: approved(), github: moved, review: pushed("2026-11-29T09:45:00.000Z"), question: q })), false);
+    // A cause with no head that still holds is asked again, its text naming the push and the new head.
+    const free = question({ cause: { kind: "decision", head: null, taskId: 40 } });
+    const facts = (q: Question, at: string) => pr({ row: approved(), github: moved, review: pushed(at), question: q });
+    assert.ok(asking(decide(facts(free, "2026-11-29T09:00:00.000Z"))));
+    const again = decide(facts(free, "2026-11-29T09:45:00.000Z"));
+    assert.ok(again.type === "ask", JSON.stringify(again));
+    assert.match(again.ask.text, /mira's conflict task pushed bbb2222.*the head is now bbb2222/);
+    assert.ok(again.ask.text.endsWith(free.text));
+    assert.deepEqual(again.ask.cause, free.cause);
+    // Asked again after a later push, the earlier sentence is replaced, not stacked.
+    const second = question({ ...free, text: again.ask.text, askedAt: "2026-11-29T09:46:00.000Z" });
+    const third = decide(facts(second, "2026-11-29T09:55:00.000Z"));
+    assert.ok(third.type === "ask");
+    assert.equal(third.ask.text.match(/Since this was asked/g)?.length, 1);
+    assert.ok(third.ask.text.endsWith(free.text));
+    // The question asked again after the push is not asked a third time for it.
+    assert.ok(asking(decide(facts(question({ ...second, askedAt: "2026-11-29T09:56:00.000Z" }), "2026-11-29T09:55:00.000Z"))));
+  });
+});
+
+describe("next(): AutoCraft's change for a person's answer to the review's recommendation", () => {
+  // A full review (task 10) at aaa1111 listed parts 1, 3 (blocking) and 4 and recommended fixing them, then merging. MIRA answered
+  // that question with her own instruction: push `do` task 11 made it at bbb2222.
+  const head = "bbb2222";
+  const listed = (): ItemRow["parts"] => [
+    { n: 1, title: "The flag is misnamed", source: "review", blocking: false, taskId: 10, state: "listed" },
+    { n: 3, title: "Drops the last row", source: "review", blocking: true, class: "regression", taskId: 10, state: "listed" },
+    { n: 4, title: "No test for the empty table", source: "review", blocking: false, taskId: 10, state: "listed" },
+  ];
+  const rec = { text: "Recommends fix 1, 3, 4, then merge.", commands: [{ word: "fix" as const, parts: [1, 3, 4] }, { word: "merge" as const, fullReview: false }] };
+  const full = task("review", { id: 10, scope: "full", state: "done", outcome: "replied", result: { summary: "Three findings.", recommendation: rec }, createdAt: "2026-11-29T09:10:00.000Z", endedAt: "2026-11-29T09:20:00.000Z" });
+  const answered = task("do", {
+    id: 11, scope: "push", state: "done", outcome: "pushed", pushedHead: head, requestedBy: MIRA, instruction: "Rename the flag, keep the last row and add the test.",
+    trigger: { questionId: 5, parts: [1, 3, 4] }, createdAt: "2026-11-29T09:40:00.000Z", endedAt: "2026-11-29T09:45:00.000Z",
+  });
+  const edges = [{ from: "aaa1111", to: head }];
+  const at = (r: ItemRow, tasks: Task[], live: PrFacts["live"] = { pushing: null, readOnly: [] }) =>
+    pr({ row: r, live, review: reviewFacts(r, head, tasks, edges), github: { ...pr().github, head }, ci: { ...pr().ci, head } });
+  /** The fix-check next() starts for the `do`, ended with these findings: the row after it and the done check. */
+  const checked = (r: ItemRow, findings: NonNullable<TaskResult["findings"]>): { row: ItemRow; check: Task } => {
+    const n = decide(at(r, [full, answered]));
+    assert.ok(n.type === "start-task" && n.task.kind === "review" && n.task.scope === "fix-check", JSON.stringify(n));
+    const check = task("review", { id: 12, scope: "fix-check", state: "running", headAtStart: head, trigger: n.task.trigger, createdAt: "2026-11-29T09:50:00.000Z" });
+    const result: TaskResult = { summary: "Checked.", ...(findings.length && { findings }) };
+    const it = applyIntent(r, { item: r.item, at: NOW, kind: "run-ended", taskId: check.id, runId: 1 },
+      { facts: at(r, [full, answered], { pushing: null, readOnly: [{ task: check, claimed: true }] }), task: check, end: { end: "outcome", outcome: "replied", result } });
+    return { row: it.row, check: { ...check, state: "done", outcome: "replied", result, endedAt: NOW } };
+  };
+
+  test("on goal review, the change is checked and the question asks only what is still open, not the review's words again", () => {
+    const r = row({ goal: "review", started: MIRA, acceptedHead: head, parts: listed() });
+    const first = decide(at(r, [full, answered]));
+    assert.ok(!(first.type === "ask" && first.ask.text === rec.text), "the review's recommendation is not asked again after the change it answered");
+    assert.ok(first.type === "start-task" && first.task.kind === "review" && first.task.scope === "fix-check" && !first.task.pushes, JSON.stringify(first));
+    assert.deepEqual(first.task.trigger, { fixTask: 11, parts: [1, 3, 4], doHead: head });
+
+    // The check finds part 3 not made: 1 and 4 are fixed at the push, 3 stays as it was, and the question asks to fix only 3.
+    const missed = checked(r, [{ title: "Still drops the last row", detail: "the guard is not there", blocking: true, part: 3 }]);
+    const state = (n: number) => missed.row.parts.find((p) => p.n === n);
+    assert.deepEqual([state(1)?.state, state(1)?.fixedAt, state(4)?.state, state(4)?.fixedAt], ["fixed", head, "fixed", head]);
+    assert.equal(state(3)?.state, "listed", "a part the person's change left out is not planned again on its own");
+    assert.equal(state(3)?.checkFailed, undefined);
+    assert.match(state(3)?.notMade ?? "", /guard/);
+    const asked = decide(at(missed.row, [full, answered, missed.check]));
+    assert.ok(asked.type === "ask" && asked.ask.kind === "recommendation", JSON.stringify(asked));
+    assert.notEqual(asked.ask.text, rec.text);
+    assert.match(asked.ask.text, /Fixed: part 1, 4/);
+    assert.deepEqual(asked.ask.recommendation, [{ word: "fix", parts: [3] }]);
+
+    // A check that finds every part made asks to merge.
+    const clean = checked(r, []);
+    assert.ok(clean.row.parts.every((p) => p.state === "fixed" && p.fixedAt === head));
+    const merge = decide(at(clean.row, [full, answered, clean.check]));
+    assert.ok(merge.type === "ask" && merge.ask.kind === "recommendation", JSON.stringify(merge));
+    assert.deepEqual(merge.ask.recommendation.map((c) => c.word), ["merge"]);
+  });
+
+  test("on an approved merge, the change is checked and the merge steps go on with no question", () => {
+    const r = row({ goal: "merge", started: MIRA, approved: { ...MIRA, at: "2026-11-29T09:30:00.000Z" }, acceptedHead: head, parts: listed() });
+    const first = decide(at(r, [full, answered]));
+    assert.ok(first.type === "start-task" && first.task.scope === "fix-check", JSON.stringify(first));
+    const clean = checked(r, []);
+    const after = decide(at(clean.row, [full, answered, clean.check]));
+    assert.notEqual(after.type, "ask", JSON.stringify(after));
+    assert.ok(after.type === "start-task" && after.task.kind === "review" && after.task.scope === "pre-merge", JSON.stringify(after));
   });
 });

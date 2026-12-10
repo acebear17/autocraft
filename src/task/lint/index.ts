@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import type { TaskStep } from "../../../web/src/api/types.ts";
 import { absolute } from "../../build/artifacts.ts";
 import { sourceRefusalOf, type SourceRefusal } from "../../build/tasks.ts";
+import { parsePackagesMissing, type PackagesMissing } from "../../build/pods.ts";
 import { SOURCE_SUMMARY_MAX } from "../../worker/tarball.ts";
 import { loadArtifactFiles, loadLogTails, loadTasks, type TaskRecord } from "../../data/build/index.ts";
 import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "./format.ts";
@@ -53,11 +54,14 @@ export type LintTimeout = { step: string; timeoutSec: number };
  * `infra-failed`: the task could not run its steps (gone, cancelled, lost, stopped outside a step, a step killed for time or
  * memory, neither clippy's output nor its stderr returned, or no clippy output although cargo finished); `infra` "workspace"
  * when no step ran at all (its pod was lost or never ran), "network" when the dependency fetch failed for a reason the change did not cause (registry, crate mirror or a git dependency unreachable).
- * `source`: no step ran because the build layer refused the task's source commit for good (sourceRefusalOf). `timedOut`: a step
+ * `source`: no step ran because the build layer refused the task's source commit for good (sourceRefusalOf). `packages`: no
+ * step ran because the toolchain image lacks packages the repo's CI gate installs (parsePackagesMissing). `timedOut`: a step
  * ran to its time cap and was stopped (lintTimeoutOf), apart from a memory kill, a lost pod and the dependency fetch (a
- * network failure): another try on the same tree may stop the same way.
+ * network failure): another try on the same tree may stop the same way. `staleLock`: cargo refused the dependency fetch under
+ * `--locked` because the lock file is missing or does not match its manifests, and the change touches neither, so the lock is
+ * stale at the pod's base: another try on the same base is refused the same way, so the gate asks a person instead of retrying.
  */
-export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal; timedOut?: LintTimeout } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
+export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal; packages?: PackagesMissing; timedOut?: LintTimeout; staleLock?: true } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
 
 /**
  * The step a lint task was stopped on for time, with the cap its plan gave that step; null when none was. Not counted: a step
@@ -179,7 +183,9 @@ export function touchesCargoFiles(patch: string): boolean {
  * The lint task's state, and once it ended the formatter diff (git format) and the findings on the change's own lines. A step
  * that exited non-zero is the change's failure (one finding with the step's log tail, which goes back to the model), except
  * the dependency fetch: it fails on the change only when cargo refused a stale lock file and the patch changed a manifest or
- * the lock file; any other fetch failure is infra on the network layer, which the session cannot fix.
+ * the lock file. A stale lock file the patch did not touch is already stale at the pod's base: infra marked `staleLock`, not
+ * network, as no retry fetches it differently. Any other fetch failure (no lock-file refusal in its log) is infra on the
+ * network layer, which the session cannot fix.
  */
 export async function readLint(db: Db, taskId: number, o: { /** A diff whose added lines count; default: the task's own patch. */ against?: string } = {}): Promise<LintRead> {
   const t = (await loadTasks(db, [taskId])).get(taskId);
@@ -187,8 +193,9 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
   if (t.state === "queued" || t.state === "claimed" || t.state === "running") return { kind: "pending" };
   if (t.results.length === 0) {
     const source = sourceRefusalOf(t);
-    // A refused source keeps its whole summary, which ends with the setting that raises the limit.
-    return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, source ? SOURCE_SUMMARY_MAX : 200)}` : ""}`, infra: "workspace", ...(source && { source }) };
+    const packages = parsePackagesMissing(t.summary);
+    // A refused source keeps its whole summary, which ends with the setting that raises the limit; so do missing packages.
+    return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, source || packages ? SOURCE_SUMMARY_MAX : 200)}` : ""}`, infra: "workspace", ...(source && { source }), ...(packages && { packages }) };
   }
   const oom = t.results.find((r) => r.oomKilled);
   if (oom) return { kind: "infra-failed", reason: `the lint task's ${oom.step} step ran out of memory` };
@@ -203,9 +210,12 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
     const tail = ((await loadLogTails(db, [{ id: taskId, step: failedStep.step }], { maxBytes: STEP_TAIL_BYTES })).get(taskId)?.text ?? "").slice(-STEP_TAIL_BYTES).trim();
     if (failedStep.step === FETCH_STEP) {
       const patch = (await loadTasks(db, [taskId], { patch: true })).get(taskId)?.patch ?? "";
-      if (!(LOCKED_REFUSAL.test(tail) && touchesCargoFiles(patch))) {
+      const locked = LOCKED_REFUSAL.test(tail);
+      if (!(locked && touchesCargoFiles(patch))) {
         const last = tail.split("\n").filter((l) => l.trim()).slice(-3).join(" / ").slice(0, 300);
-        return { kind: "infra-failed", reason: `the dependency fetch failed (exit ${failedStep.exitCode ?? "unknown"})${last ? `: ${last}` : ""}`, infra: "network" };
+        const exit = failedStep.exitCode ?? "unknown";
+        if (locked) return { kind: "infra-failed", reason: `the dependency fetch refused a lock file that is missing or does not match its manifests (exit ${exit})${last ? `: ${last}` : ""}`, staleLock: true };
+        return { kind: "infra-failed", reason: `the dependency fetch failed (exit ${exit})${last ? `: ${last}` : ""}`, infra: "network" };
       }
     }
     const message = `the ${failedStep.step} step failed (exit ${failedStep.exitCode ?? "unknown"})`;

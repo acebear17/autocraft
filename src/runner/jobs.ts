@@ -9,7 +9,7 @@ import { knownStep, loadSteps, modelsOf, ParamError, validateParams, type StepDe
 import { cancelJob, JobError } from "./lifecycle.ts";
 import { scrub } from "./scrub.ts";
 import { parkedLine } from "./park.ts";
-import { storedLogTail } from "./job-log.ts";
+import { copiedPath, storedLogTail } from "./job-log.ts";
 import { blankIfHidden } from "../dash/api/visible.ts";
 import type { Db } from "../db/index.ts";
 
@@ -128,9 +128,9 @@ export async function pruneJobs(db: Db, nowMs: number = Date.now()): Promise<num
     const rows = await loadPrunable(db, before, 1000);
     if (!rows.length) return n;
     for (const r of rows) {
-      if (r.log_path) {
+      for (const path of r.log_path ? [r.log_path, copiedPath(r.log_path)] : []) {
         try {
-          unlinkSync(r.log_path);
+          unlinkSync(path);
         } catch {
           // already gone
         }

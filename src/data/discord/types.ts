@@ -9,8 +9,8 @@ export type ChannelReport = {
   channelId: string; guildId: string; guildName: string | null; name: string | null; parentId?: string | null; position?: number | null;
   categoryId?: string | null; viewable?: boolean;
 };
-export type ChannelRow = { channelId: string; guildId: string; guildName: string | null; name: string | null; watched: boolean; defaultRepo: string | null; category: string | null };
-export type ChannelBrief = { channelId: string; guildName: string | null; name: string | null; watched: boolean };
+export type ChannelRow = { channelId: string; guildId: string; guildName: string | null; name: string | null; watched: boolean; review: boolean; runner: boolean; defaultRepo: string | null; category: string | null };
+export type ChannelBrief = { channelId: string; guildName: string | null; name: string | null; watched: boolean; review: boolean; runner: boolean };
 export type CategoryRow = { categoryId: string; guildId: string; name: string; position: number };
 export type StatusRow = { state: string; detail: string | null; at: string };
 
@@ -27,6 +27,8 @@ export type FollowRow = { targetHash: string; repo: string; number: number; kind
  * thread sends it as the head seen, and commits after it get a delta review.
  */
 export type FollowPost = { targetHash: string; repo: string; number: number; statusHash: string; resultKey: string; resultHash: string; linkHash: string; sealed: string; head: string; at: string };
+/** A target's one status message (src/discord/results.ts): its id sealed with the target, and a hash of what it shows. */
+export type FollowStatus = { targetHash: string; sealed: string; contentHash: string; at: string };
 
 export type Alerter = { userHash: string; sealed: string; createdAt: string; login: string };
 export type SentAlert = { userHash: string; workflowId: number; recAt: string; sentAt: string };

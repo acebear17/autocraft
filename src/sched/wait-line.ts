@@ -30,7 +30,7 @@ export type WaitResource = (typeof WAIT_RESOURCES)[number];
 export type WaitOrder =
   | { kind: "route"; cls: number; weight: number; score?: number }
   | { kind: "call"; cls: number; gating: boolean }
-  | { kind: "build"; priority: number }
+  | { kind: "build"; priority: number | null }
   | { kind: "launch"; leased: boolean | null }
   | { kind: "claim" }
   | { kind: "github"; nextAt: number };
@@ -42,7 +42,14 @@ export type WaitRoom = { busy: number; total: number } | { left: number };
  * One waiting task's record: its `place` (from 1) of `of` in the dispatcher's order, the resource's room, when the next unit frees
  * (`freesAt`, ms; null until scheduler 2's estimates exist), since when it waits (ms) and the order key.
  */
-export type WaitRecord = { resource: WaitResource; place: number; of: number; room: WaitRoom | null; freesAt: number | null; since: number | null; order: WaitOrder };
+export type WaitRecord = {
+  resource: WaitResource; place: number; of: number; room: WaitRoom | null; freesAt: number | null; since: number | null; order: WaitOrder;
+  /**
+   * A running task's own build task it waits on (its gate's lint, licences or build and test), named by id and step. With `refused`,
+   * no environment taking builds would claim it, for that reason (src/build/choose.ts claimRefusal), and `place` is 0: it has none.
+   */
+  task?: { id: number; step: string }; refused?: string;
+};
 
 /** The place of the first entry `mine` picks in `ordered`, the dispatcher's own order: from 1, of all; null when none is the item's. */
 export function placeOf<T>(ordered: readonly T[], mine: (x: T) => boolean): { place: number; of: number; at: T } | null {
@@ -111,6 +118,21 @@ export function buildRecord(tasks: readonly WaitBuildTask[], item: ItemKey, room
   };
 }
 
+/**
+ * A running task's own queued build task `task` in the build claim's order among the queued tasks some environment would take
+ * (`tasks`, claimableBuilds), or, when no environment takes it, its `refused` reason with no place. Null when the claim's reading
+ * does not hold the task (claimed since, or past the candidates the claim reads).
+ */
+export function buildTaskRecord(tasks: readonly WaitBuildTask[], task: { id: number; step: string; queuedAt: string }, refused: { reason: string; priority: number | null } | null, room: BuildRoom | null): WaitRecord | null {
+  const roomOf = room && { busy: room.running, total: room.slots };
+  const named = { id: task.id, step: task.step };
+  if (refused) {
+    return { resource: "build", place: 0, of: tasks.length, room: roomOf, freesAt: null, since: msOf(task.queuedAt), order: { kind: "build", priority: refused.priority }, task: named, refused: refused.reason };
+  }
+  const p = placeOf([...tasks].sort(byClaimOrder), (x) => x.id === task.id);
+  return p && { resource: "build", place: p.place, of: p.of, room: roomOf, freesAt: null, since: msOf(p.at.queuedAt), order: { kind: "build", priority: p.at.priority }, task: named };
+}
+
 /** A live workspace row as the launcher orders it; `session`: it is an item session's workspace (src/build/workspaces.ts itemSessionOf). */
 export type LaunchRow = { id: number; state: string; stateAt: string; session: boolean };
 
@@ -172,7 +194,7 @@ function whatOf(r: WaitRecord): string {
   switch (r.resource) {
     case "runner": return t("Waiting for a Task Runner");
     case "call": return t("Waiting for a Task Runner to take the call");
-    case "build": return t("Waiting for a build pod");
+    case "build": return r.task ? t("Waiting on build task {id} ({step})", { id: r.task.id, step: r.task.step }) : t("Waiting for a build pod");
     case "workspace": return r.order.kind === "launch" ? t("Waiting for a workspace pod to start") : t("Waiting for a workspace slot");
     case "github": return t("Waiting for GitHub's write budget");
   }
@@ -209,7 +231,7 @@ function orderParts(o: WaitOrder): string[] {
   switch (o.kind) {
     case "route": return [ROUTE_CLASS(o.cls), ...(o.score !== undefined ? [t("score {n}", { n: scoreText(o.score) })] : []), t("weight {w}", { w: o.weight })];
     case "call": return [o.gating ? t("a running step waits on it") : t("class {n}", { n: o.cls })];
-    case "build": return [t("priority {n}", { n: o.priority })];
+    case "build": return o.priority === null ? [] : [t("priority {n}", { n: o.priority })];
     case "launch": return [t("item sessions' workspaces start first"), o.leased === null ? t("oldest request first within each group") : o.leased ? t("its call is leased, which starts first within its group") : t("workspaces whose call is leased start first within each group")];
     case "claim": return [t("a freed slot goes to the first item re-checked that may take it")];
     case "github": return [t("next try at {time} UTC", { time: hhmm(o.nextAt) })];
@@ -221,8 +243,37 @@ function orderParts(o: WaitOrder): string[] {
  * staff ("Order: priority -5, waited 40 min."). The next unit's time is said only once the record has one.
  */
 export function waitLineText(r: WaitRecord, nowMs: number): { text: string; order: string } {
+  if (r.refused !== undefined) {
+    const queued = r.since !== null ? t(", queued {d}", { d: waitedText(nowMs - r.since) }) : "";
+    const parts = orderParts(r.order);
+    return { text: t("{what}{queued}: no build environment takes it: {reason}.", { what: whatOf(r), queued, reason: r.refused }), order: parts.length ? t("Order: {parts}.", { parts: parts.join(", ") }) : "" };
+  }
   const details = [placeText(r), roomText(r.room), r.freesAt !== null ? t("the next frees in about {n} min", { n: Math.max(1, Math.round((r.freesAt - nowMs) / 60_000)) }) : null]
     .filter((x): x is string => x !== null);
   const parts = [...orderParts(r.order), ...(r.since !== null ? [t("waited {d}", { d: waitedText(nowMs - r.since) })] : [])];
   return { text: t("{what}: {details}.", { what: whatOf(r), details: details.join(", ") }), order: t("Order: {parts}.", { parts: parts.join(", ") }) };
+}
+
+/**
+ * What a running task's open run does when no queue holds it: its gate's build task runs (`build`), its gate's build task is queued
+ * but the build queue's reading gave no place for it (`build-queued`), a Task Runner runs its model call
+ * (`call`, `since` when it was leased), its own model call bound to no workspace waits to be leased (`call-queued`), or nothing live (`none`, `since` when the run was claimed): no model call, build task or
+ * workspace start, which is a run that does not move unless its job is busy outside them.
+ */
+export type RunNow =
+  | { kind: "build"; id: number; step: string; since: number }
+  | { kind: "build-queued"; id: number; step: string; since: number }
+  | { kind: "call"; since: number | null }
+  | { kind: "call-queued"; since: number }
+  | { kind: "none"; since: number };
+
+/** The run's activity in words, as waitLineText gives a record's: `order` is empty, since nothing is ordered. */
+export function runNowText(a: RunNow, nowMs: number): { text: string; order: string } {
+  switch (a.kind) {
+    case "build": return { text: t("Its build task {id} ({step}) runs, for {d}.", { id: a.id, step: a.step, d: waitedText(nowMs - a.since) }), order: "" };
+    case "build-queued": return { text: t("Its build task {id} ({step}) is queued for a build environment, for {d}; its place in the queue could not be read.", { id: a.id, step: a.step, d: waitedText(nowMs - a.since) }), order: "" };
+    case "call": return { text: a.since === null ? t("A Task Runner runs its model call.") : t("A Task Runner runs its model call, for {d}.", { d: waitedText(nowMs - a.since) }), order: "" };
+    case "call-queued": return { text: t("Its model call waits for a Task Runner to take it, for {d}.", { d: waitedText(nowMs - a.since) }), order: "" };
+    case "none": return { text: t("Nothing runs for it now: no model call, build task or workspace start is live; the run was claimed {d} ago.", { d: waitedText(nowMs - a.since) }), order: "" };
+  }
 }

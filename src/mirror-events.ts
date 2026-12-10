@@ -1,56 +1,71 @@
 // The mirror's events for the item core (design 2.6): what a mirror write changed on an item, as the item events the
-// reducer applies. The sync reads the items it is about to write (`mirrorBefore`) and, in the same write transaction,
-// compares them with what it stored (`emitMirrorChanges`), so the events commit with the write (src/item/events.ts).
-// A PR's dependency links are found again in the same write when its text changes, it opens, a head or commit it shows may be
-// pinned by an open PR, or it closes unmerged, and an issue's when its text changes or it opens (src/deps/links.ts); those send
-// `links-changed`. An item whose state or close reason changed sends it to the items that hold their work behind it
-// (tellDependants), here and in `emitLocal`.
+// reducer applies. The sync's writer (saveItems) reports each page item's stored row, comments and writer opinions before and
+// after the write, and `emitSaved` stores the events of the difference in the same write transaction, so they commit with it
+// (src/item/events.ts): inserts only. The core's own rows of the items and the heads AutoCraft pushed (coreView) are read
+// before that write, so the write reads only the page's mirror rows and the item core's steps never conflict with it. The cost,
+// taken on purpose: a step of the core that commits between that read and the write is not seen by `changes` (`known`, `reopened`
+// and `own` below read the core's rows and pushes as they were).
+// A hand-made mirror write reads what it changes (`mirrorBefore`) and compares it with what it stored (`emitMirrorChanges`).
+// A PR's dependency links are found again when its text changes, it opens, a head or commit it shows may be pinned by an open PR,
+// or it closes unmerged, and an issue's when its text changes or it opens (src/deps/links.ts); those send `links-changed`. An
+// item whose state or close reason changed sends it to the items that hold their work behind it (tellDependants), here and in
+// `emitLocal`. That link work runs once the write committed (relinkAfterMirror), after the write's events are applied: it reads
+// every open item and writes items outside the write's own.
 // The local writes after a GitHub write and the reconcile's gone items send theirs the same way (`emitLocal`). Nothing is
-// read or sent while core_v2 is off. Each event carries a key that names the change, so a change seen twice (a webhook
-// and a poll) applies once.
+// sent while core_v2 is off. `mirrorBefore` and `emitLocal` then read only the switch; `coreView`, called for every sync
+// write, still reads the core's rows and the pushes in one wave with it. Each event carries a key that names the change, so a
+// change seen twice (a webhook and a poll) applies once.
 import type { Db } from "./db/index.ts";
-import { itemId, type ItemEvent, type ItemKey } from "./item/contract.ts";
-import { emit } from "./item/events.ts";
+import { itemId, type ItemEvent, type ItemKey, type ItemRow } from "./item/contract.ts";
+import { emit, emitOn } from "./item/events.ts";
 import { freshConfig, loadMadePushes, SETTINGS } from "./data/control/index.ts";
 import { loadItemRows } from "./data/item/index.ts";
-import { loadComments, loadGates, loadItems } from "./data/mirror/index.ts";
+import { addRelinkRequests } from "./data/deps/index.ts";
+import { loadComments, loadGates, loadItems, type Gate, type SavedItems } from "./data/mirror/index.ts";
 import { REVIEW_READ_FAILURES, REVIEWS_READ } from "./merge/writer-reviews.ts";
 import { namesDependency, statesDependency } from "./deps/text.ts";
+import type { LinkChanges } from "./deps/links.ts";
 
 type ItemSeen = { kind: string; state: string; author: string | null; head: string | null; base: string | null; draft: boolean; mergeable: string | null; ci: string | null; closedAt: string | null; mergedBy: string | null; updatedAt: string | null; reviewDecision: string | null; body: string | null; stateReason: string | null };
 
 type CommentSeen = { id: string; author: string | null; at: string | null };
 /** A PR's stored writer opinions (review_gates): each writer's latest state by login, and whether failed reads hold its merge. */
 type OpinionsSeen = { states: Map<string, string>; unread: boolean };
+type Seen = { items: Map<string, ItemSeen>; comments: Map<string, CommentSeen[]>; opinions: Map<string, OpinionsSeen> };
 /**
  * What the mirror held before a write: each item's row, for items written with their comments the comments, and each PR's writer
  * opinions.
  */
-export type MirrorBefore = { items: Map<string, ItemSeen>; comments: Map<string, CommentSeen[]>; opinions: Map<string, OpinionsSeen>; withComments: ReadonlySet<string> };
+export type MirrorBefore = Seen & { withComments: ReadonlySet<string> };
+/** The core's side of the items a mirror write changes: its rows, and the heads AutoCraft pushed to the PRs among them. */
+export type CoreView = { rows: Map<string, ItemRow>; pushes: Map<string, { to: string }[]> };
 
-async function read(db: Db, keys: ItemKey[], withComments: ReadonlySet<string>): Promise<Omit<MirrorBefore, "withComments">> {
+function seenOf(r: Record<string, unknown>): ItemSeen {
+  const s = (c: string) => (typeof r[c] === "string" ? (r[c] as string) : null);
+  return {
+    kind: String(r.kind), state: String(r.state), author: s("author"), head: s("head_oid"), base: s("base_ref"), draft: Number(r.is_draft ?? 0) === 1,
+    mergeable: s("mergeable"), ci: s("ci_state"), closedAt: s("closed_at"), mergedBy: s("merged_by"), updatedAt: s("updated_at"), reviewDecision: s("review_decision"), body: s("body"), stateReason: s("state_reason"),
+  };
+}
+
+function opinionsOf(g: Pick<Gate, "reviews" | "failures">): OpinionsSeen {
+  let reviews: { login: string; state: string }[] = [];
+  try { reviews = JSON.parse(g.reviews ?? "[]"); } catch { /* an unreadable row reads as none */ }
+  return { states: new Map(reviews.map((r) => [r.login, r.state])), unread: Number(g.failures) >= REVIEW_READ_FAILURES };
+}
+
+async function read(db: Db, keys: ItemKey[], withComments: ReadonlySet<string>): Promise<Seen> {
   const rows = await loadItems(db, keys, "full");
   const items = new Map<string, ItemSeen>();
   for (const k of keys) {
     const r = rows.get(itemId(k)) as Record<string, unknown> | undefined;
-    if (!r) continue;
-    const s = (c: string) => (typeof r[c] === "string" ? (r[c] as string) : null);
-    items.set(itemId(k), {
-      kind: String(r.kind), state: String(r.state), author: s("author"), head: s("head_oid"), base: s("base_ref"), draft: Number(r.is_draft ?? 0) === 1,
-      mergeable: s("mergeable"), ci: s("ci_state"), closedAt: s("closed_at"), mergedBy: s("merged_by"), updatedAt: s("updated_at"), reviewDecision: s("review_decision"), body: s("body"), stateReason: s("state_reason"),
-    });
+    if (r) items.set(itemId(k), seenOf(r));
   }
   const full = keys.filter((k) => withComments.has(itemId(k)));
   const comments = new Map<string, CommentSeen[]>(full.map((k) => [itemId(k), []]));
   if (full.length) for (const [ref, list] of await loadComments(db, full)) comments.set(ref, list.map((c) => ({ id: c.id, author: c.author ?? null, at: c.created_at ?? null })));
   const opinions = new Map<string, OpinionsSeen>();
-  if (full.length) {
-    for (const [ref, g] of await loadGates(db, full)) {
-      let reviews: { login: string; state: string }[] = [];
-      try { reviews = JSON.parse(g.reviews ?? "[]"); } catch { /* an unreadable row reads as none */ }
-      opinions.set(ref, { states: new Map(reviews.map((r) => [r.login, r.state])), unread: Number(g.failures) >= REVIEW_READ_FAILURES });
-    }
-  }
+  if (full.length) for (const [ref, g] of await loadGates(db, full)) opinions.set(ref, opinionsOf(g));
   return { items, comments, opinions };
 }
 
@@ -61,40 +76,84 @@ export async function mirrorBefore(db: Db, keys: ItemKey[], withComments: ItemKe
   return { ...(await read(db, keys, w)), withComments: w };
 }
 
-/** After the write: the item events for what changed since `before`, handed to the reducer. */
+/**
+ * The core's side of a sync write of `items` (CoreView), read before the write; null while the core is off. `prs`: the PRs among
+ * them.
+ */
+export async function coreView(db: Db, items: ItemKey[], prs: ItemKey[]): Promise<CoreView | null> {
+  if (!items.length) return null;
+  // One wave: the rows are read whether the core is on or not.
+  const [config, rows, pushes] = await db.together(() => Promise.all([freshConfig(db, [SETTINGS.coreV2.name]), loadItemRows(db, items),
+    prs.length ? loadMadePushes(db, prs) : Promise.resolve(new Map<string, { to: string }[]>())]));
+  return config.coreV2 ? { rows, pushes } : null;
+}
+
+/** A hand-made mirror write, after it: the item events for what changed since `before`, handed to the reducer. */
 export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorBefore | null): Promise<void> {
   if (!before || !keys.length) return;
   const after = await read(db, keys, before.withComments);
-  const at = new Date().toISOString();
   const prs = keys.filter((k) => after.items.get(itemId(k))?.kind === "pr");
-  const [pushes, core] = await Promise.all([prs.length ? loadMadePushes(db, prs) : Promise.resolve(new Map()), loadItemRows(db, keys)]);
+  const [pushes, rows] = await Promise.all([prs.length ? loadMadePushes(db, prs) : Promise.resolve(new Map()), loadItemRows(db, keys)]);
+  await hand(db, changes(keys, before, after, { rows, pushes }), (events) => emit(db, ...events));
+}
+
+/**
+ * In a sync write, after saveItems: the item events of what it changed (`saved`), stored with the write, and the links it moves,
+ * found again once it committed. `core`: coreView, read before the write.
+ */
+export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core: CoreView): Promise<void> {
+  const side = (pick: "before" | "after"): Seen => {
+    const items = new Map<string, ItemSeen>([...saved[pick]].map(([ref, r]) => [ref, seenOf(r)]));
+    const comments = new Map<string, CommentSeen[]>([...saved.comments].map(([ref, c]) => [ref, pick === "before" ? c.before.map((id) => ({ id, author: null, at: null })) : c.after.map((x) => ({ id: x.id, author: x.author, at: x.created_at }))]));
+    const opinions = new Map<string, OpinionsSeen>();
+    for (const [ref, g] of saved.gates) if (g[pick]) opinions.set(ref, opinionsOf(g[pick]!));
+    return { items, comments, opinions };
+  };
+  await hand(db, changes(keys, { ...side("before"), withComments: new Set(saved.comments.keys()) }, side("after"), core), (events) => emitOn(db, events));
+}
+
+/**
+ * Sends the events, and stores the links they moved as relink requests, which are found again once the write committed, after
+ * the events were applied; a request a stopped process left is found by the relinks chore (drainRelinkRequests).
+ */
+async function hand(db: Db, c: { events: ItemEvent[]; links: LinkChanges; at: string }, send: (events: ItemEvent[]) => Promise<void>): Promise<void> {
+  if (c.events.length) await send(c.events);
+  const links = await import("./deps/links.ts");
+  if (links.noLinkChanges(c.links)) return;
+  const ids = await addRelinkRequests(db, links.relinkRows(c.links, c.at));
+  // In a pipelined write the ids are filled at the commit, before this runs.
+  db.afterCommit(() => links.relinkRequested(db, c.links, c.at, ids));
+}
+
+/** The item events, and the link changes, of what changed on `keys` from `before` to `after`. */
+function changes(keys: ItemKey[], before: MirrorBefore, after: Seen, core: CoreView): { events: ItemEvent[]; links: LinkChanges; at: string } {
+  const at = new Date().toISOString();
   const events: ItemEvent[] = [];
   // The dependency links to find again (src/deps/links.ts): items whose text changed or that opened, heads an open PR may pin,
   // PRs closed without a merge, and the items whose text names an item seen for the first time; and the items whose state or
   // close reason changed, whose dependants hear it.
-  const relinked: ItemKey[] = [], heads: { repo: string; oid: string }[] = [], unmerged: ItemKey[] = [], firstSeen: ItemKey[] = [];
-  const moved: { item: ItemKey; why: string }[] = [];
+  const links: LinkChanges = { relinked: [], heads: [], unmerged: [], firstSeen: [], moved: [] };
   for (const item of keys) {
     const id = itemId(item);
     const now = after.items.get(id);
     if (!now) continue;
     const was = before.items.get(id);
     const names = now.kind === "pr" ? namesDependency : statesDependency;
-    if (now.state === "OPEN" && (!was || was.state !== "OPEN" || was.body !== now.body) && (names(now.body) || names(was?.body ?? null))) relinked.push(item);
-    if (now.kind === "pr" && now.head && was?.head !== now.head) heads.push({ repo: item.repo, oid: now.head });
-    if (now.kind === "pr" && now.state === "CLOSED" && was && was.state !== "CLOSED") unmerged.push(item);
-    if (!was) firstSeen.push(item);
-    if (was && (was.state !== now.state || was.stateReason !== now.stateReason)) moved.push({ item, why: `state:${now.state}:${now.stateReason ?? ""}:${now.closedAt ?? now.updatedAt ?? at}` });
+    if (now.state === "OPEN" && (!was || was.state !== "OPEN" || was.body !== now.body) && (names(now.body) || names(was?.body ?? null))) links.relinked.push(item);
+    if (now.kind === "pr" && now.head && was?.head !== now.head) links.heads.push({ item, oid: now.head });
+    if (now.kind === "pr" && now.state === "CLOSED" && was && was.state !== "CLOSED") links.unmerged.push(item);
+    if (!was) links.firstSeen.push(item);
+    if (was && (was.state !== now.state || was.stateReason !== now.stateReason)) links.moved.push({ item, why: `state:${now.state}:${now.stateReason ?? ""}:${now.closedAt ?? now.updatedAt ?? at}` });
     const add = (e: ItemEvent) => events.push(e);
     // An item seen for the first time opens only while it is open: a repo's history (first tracked, a backfill) makes no rows.
     if (!was && now.state === "OPEN") add({ item, at, kind: "opened", itemKind: now.kind === "pr" ? "pr" : "issue" });
     // An item that ends as it is first seen ends in the core only when the core holds it already.
-    const known = !!was || core.has(id);
+    const known = !!was || core.rows.has(id);
     // An item the core holds as closed that GitHub shows open again.
-    const reopened = now.state === "OPEN" && ((was && was.state !== "OPEN") || core.get(id)?.state === "closed");
+    const reopened = now.state === "OPEN" && ((was && was.state !== "OPEN") || core.rows.get(id)?.state === "closed");
     if (reopened) add({ item, at, key: `reopened:${now.updatedAt ?? at}`, kind: "reopened" });
     if (now.kind === "pr" && now.head && was?.head !== now.head && was) {
-      const own = (pushes.get(id) ?? []).some((p: { to: string }) => p.to === now.head);
+      const own = (core.pushes.get(id) ?? []).some((p) => p.to === now.head);
       // The mirror does not say who pushed: someone other than AutoCraft is taken to be the author.
       add({ item, at, kind: "head-moved", head: now.head, own, pusher: own ? null : now.author });
     }
@@ -125,15 +184,7 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
     if (known && now.state === "MERGED" && was?.state !== "MERGED") add({ item, at, kind: "merged", by: now.mergedBy, sha: null });
     if (known && now.state === "CLOSED" && was?.state !== "CLOSED") add({ item, at: now.closedAt ?? at, kind: "closed", by: null });
   }
-  if (events.length) await emit(db, ...events);
-  if (relinked.length || heads.length || unmerged.length || firstSeen.length || moved.length) {
-    const links = await import("./deps/links.ts");
-    await links.relink(db, relinked, at, `mirror:${at}`);
-    await links.relinkNamers(db, firstSeen, at);
-    await links.relinkPinners(db, heads, at);
-    await links.relinkDependants(db, unmerged, at);
-    await links.tellDependants(db, moved, at);
-  }
+  return { events, links, at };
 }
 
 /**

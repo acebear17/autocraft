@@ -6,8 +6,11 @@ import type { DbSiteStats } from "../../db/index.ts";
 
 export type { JobDbSite };
 
-/** How many sites a job's record keeps by name. */
-export const TOP_SITES = 20;
+/**
+ * How many sites a job's record keeps by name: enough that a task job's run loop, spread over many sites, shows in it by name
+ * rather than in "other".
+ */
+export const TOP_SITES = 60;
 /** The entry the sites past the top ones fold into. */
 export const OTHER_SITE = "other";
 

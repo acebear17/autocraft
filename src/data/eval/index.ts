@@ -44,7 +44,8 @@ export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs:
     q.all(q.k.selectFrom("build_tasks as b").crossJoin(planName.from).select(["b.id", planName.value.as("name")]).where(buildsWhere)),
     q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
       .select(["r.id", "r.task_id", "t.kind", "t.repo", "t.number", "r.try", "r.claimed_at", "r.ended_at", "r.end_kind", "r.outcome", "r.layer", "r.error", "r.workspace_id", "r.first_call_id", "t.state"])
-      .where("r.claimed_at", ">=", since)),
+      // A try on its starter's restricted Task Runner is left out: its error is that runner's own text (src/remote/restricted.ts).
+      .where("r.claimed_at", ">=", since).where("r.restricted", "=", 0)),
   ]));
   const num = (v: string | number | null): number | null => (v === null || !/^\d+$/.test(String(v)) ? null : Number(v));
   const recent = builds.filter((b) => (b.claimed_at ?? "") >= since || (b.ended_at ?? "") >= since).map((b) => Number(b.id));
@@ -100,27 +101,70 @@ export async function loadMonitorFacts(db: Db, o: { nowMs: number }): Promise<Mo
     q.all(q.k.selectFrom("merge_batches").select(["id", "repo", "state", "summary", "created_at", "updated_at", "below_id", "side", "pr_at", "first_failed_at", "failed_job", "ci_rerun_at", "build_state", "fix_at", "fix_task"]).where(kx.inList(db, "state", LIVE_CARS))),
     q.all(q.k.selectFrom("merge_car_runs as r").select(["r.batch_id", "r.repo", "r.created_at", "r.started_at", "r.completed_at", "r.conclusion", "r.cancelled"])
       .where((eb) => eb.or([eb("r.created_at", ">=", week), eb("r.batch_id", "in", eb.selectFrom("merge_batches").select("id").where(kx.inList(db, "state", LIVE_CARS)))]))),
-    q.all(q.k.selectFrom("merge_batches").select(["id", "repo", "created_at", "updated_at"]).where("state", "=", "merged").where("updated_at", ">=", week)),
+    q.all(q.k.selectFrom("merge_batches").select(["id", "repo", "parent_id", "created_at", "updated_at"]).where("state", "=", "merged").where("updated_at", ">=", week)),
     q.all(q.k.selectFrom("merge_ejections").select(["id", "repo", "number", "batch_id", "at", "reason"]).where("at", ">=", day)),
     q.all(q.k.selectFrom("questions as qu").leftJoin("tasks as t", "t.id", "qu.task_id").select(["qu.id", "qu.repo", "qu.number", "qu.kind", "qu.task_id", "t.kind as task_kind", "qu.text", "qu.asked_at", "qu.state", "qu.withdrawn_at"]).where("qu.asked_at", ">=", day)),
-    q.all(q.k.selectFrom("agent_runs").select(["id", "step", "harness", "provider", "prompt_id", "state", "started_at", "ended_at", "error"]).where((eb) => eb.or([eb("started_at", ">=", day), eb("state", "=", "running")]))),
+    q.all(q.k.selectFrom("agent_runs").select(["id", "step", "harness", "provider", "prompt_id", "state", "started_at", "ended_at", "error"]).where((eb) => eb.or([eb("started_at", ">=", day), eb("state", "=", "running")]))
+      // A run of a restricted review's call is left out: its error is that restricted Task Runner's own text (src/remote/restricted.ts). The call
+      // row is still there: calls are kept a day past their end (calls-expiry.ts), and every run read here is running or started within the day.
+      .where((eb) => eb.or([eb("call_id", "is", null), eb.not(eb.exists(eb.selectFrom("remote_calls as c").select(eb.lit(1).as("one")).whereRef("c.id", "=", "agent_runs.call_id").where("c.restricted", "=", 1)))]))),
     q.all(q.k.selectFrom("remote_calls").select(["id", "step", "prompt_id", "repo", "leased_at", "started_at", "timeout_ms", "lease_timeout_ms", "items"]).where("state", "=", "leased")),
     q.all(q.k.selectFrom("tasks as t").leftJoin("task_runs as r", (j) => j.onRef("r.task_id", "=", "t.id").on("r.ended_at", "is", null))
       .select(["t.id", "t.repo", "t.number", "t.kind", "t.state", "t.created_at", "t.infra_failures", "t.head_at_start", "r.id as run_id", "r.claimed_at"]).where(kx.inList(db, "t.state", ["queued", "running"]))),
     q.all(q.k.selectFrom("jobs").select(["step", "started_at", "ended_at"]).where("state", "=", "done").where("ended_at", ">=", day).where("started_at", "is not", null)),
   ]));
+  const n = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
   const activeIds = cars.map((c) => Number(c.id));
   const ciWaits = items.filter((r) => r.state === "waiting" && r.wait_kind === "ci" && r.wait_ref?.startsWith("head:"));
   const ciHeads = new Set(ciWaits.map((r) => `${r.repo}#${r.number}`));
   const ciNumbers = [...new Set(ciWaits.map((r) => Number(r.number)))];
   const taskIds = [...new Set(questions.flatMap((r) => (r.task_id === null ? [] : [Number(r.task_id)])))];
-  const [members, checks, prChecks, lastRuns] = await db.together(() => Promise.all([
+  const parents = new Map<number, { parentId: number | null; createdAt: string }>();
+  for (const c of landed) parents.set(Number(c.id), { parentId: n(c.parent_id), createdAt: c.created_at });
+  const askedParents = new Set<number>();
+  const firstParentIds: number[] = [];
+  for (const c of landed) {
+    const p = n(c.parent_id);
+    if (p !== null && !parents.has(p) && !askedParents.has(p)) {
+      askedParents.add(p);
+      firstParentIds.push(p);
+    }
+  }
+  const [members, checks, prChecks, lastRuns, firstParents] = await db.together(() => Promise.all([
     Promise.all(kx.chunks(activeIds).map((part) => q.all(q.k.selectFrom("merge_batch_prs").select(["batch_id", "number", "position"]).where(kx.inList(db, "batch_id", part, "bigint"))))).then((x) => x.flat()),
     Promise.all(kx.chunks(activeIds).map((part) => q.all(q.k.selectFrom("merge_car_checks").select(["batch_id", "name", "status", "conclusion", "started_at", "completed_at"]).where(kx.inList(db, "batch_id", part, "bigint"))))).then((x) => x.flat()),
     Promise.all(kx.chunks(ciNumbers).map((part) => q.all(q.k.selectFrom("pr_checks").select(["repo", "number", "head_oid", "overall", "checks", "mergeable", "fetched_at"])
       .where(kx.inList(db, "number", part, "bigint"))))).then((x) => x.flat().filter((r) => ciHeads.has(`${r.repo}#${r.number}`))),
     Promise.all(kx.chunks(taskIds).map((part) => q.all(q.k.selectFrom("task_runs").select(["task_id", "id", "error"]).where(kx.inList(db, "task_id", part, "bigint")).where("ended_at", "is not", null)))).then((x) => x.flat()),
+    Promise.all(kx.chunks(firstParentIds).map((part) => q.all(q.k.selectFrom("merge_batches").select(["id", "parent_id", "created_at"]).where(kx.inList(db, "id", part, "bigint"))))).then((x) => x.flat()),
   ]));
+  let fetchedParents = firstParents;
+  while (fetchedParents.length) {
+    const next: number[] = [];
+    for (const r of fetchedParents) {
+      const id = Number(r.id), parentId = n(r.parent_id);
+      parents.set(id, { parentId, createdAt: r.created_at });
+      if (parentId !== null && !parents.has(parentId) && !askedParents.has(parentId)) {
+        askedParents.add(parentId);
+        next.push(parentId);
+      }
+    }
+    if (!next.length) break;
+    fetchedParents = (await Promise.all(kx.chunks(next).map((part) => q.all(q.k.selectFrom("merge_batches").select(["id", "parent_id", "created_at"]).where(kx.inList(db, "id", part, "bigint")))))).flat();
+  }
+  const chainStart = (id: number, fallback: string): string => {
+    let cur = id, first = fallback;
+    const seen = new Set<number>();
+    while (!seen.has(cur)) {
+      seen.add(cur);
+      const row = parents.get(cur);
+      if (!row) break;
+      first = row.createdAt;
+      if (row.parentId === null) break;
+      cur = row.parentId;
+    }
+    return first;
+  };
   const prsOf = new Map<number, { number: number; position: number }[]>();
   for (const m of members) (prsOf.get(Number(m.batch_id)) ?? prsOf.set(Number(m.batch_id), []).get(Number(m.batch_id))!).push({ number: Number(m.number), position: Number(m.position) });
   const lastError = new Map<number, { id: number; error: string | null }>();
@@ -134,7 +178,6 @@ export async function loadMonitorFacts(db: Db, o: { nowMs: number }): Promise<Mo
       return Array.isArray(v) ? v.filter((c) => c && (c as { state?: unknown }).state === "pending").length : 0;
     } catch { return 0; }
   };
-  const n = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
   return {
     items: items.map((r) => ({
       repo: r.repo, number: Number(r.number), kind: r.kind, state: r.state, waitKind: r.wait_kind, waitRef: r.wait_ref, waitSince: r.wait_since, waitUntil: r.wait_until,
@@ -148,7 +191,7 @@ export async function loadMonitorFacts(db: Db, o: { nowMs: number }): Promise<Mo
     })),
     carRuns: runs.map((r) => ({ batchId: Number(r.batch_id), repo: r.repo, createdAt: r.created_at, startedAt: r.started_at, completedAt: r.completed_at, conclusion: r.conclusion, cancelled: Number(r.cancelled) === 1 })),
     carChecks: checks.map((c) => ({ batchId: Number(c.batch_id), name: c.name, status: c.status, conclusion: c.conclusion, startedAt: c.started_at, completedAt: c.completed_at })),
-    landed: landed.map((c) => ({ id: Number(c.id), repo: c.repo, createdAt: c.created_at, at: c.updated_at })),
+    landed: landed.map((c) => ({ id: Number(c.id), repo: c.repo, createdAt: chainStart(Number(c.id), c.created_at), at: c.updated_at })),
     ejections: ejections.map((e) => ({ id: Number(e.id), repo: e.repo, number: Number(e.number), batchId: n(e.batch_id), at: e.at, reason: e.reason })),
     questions: questions.map((r) => ({
       id: Number(r.id), repo: r.repo, number: Number(r.number), kind: r.kind, taskId: n(r.task_id), taskKind: r.task_kind ?? null,

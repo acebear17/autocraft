@@ -201,6 +201,8 @@ test("a car whose tip is missing under a running car is built again in place: th
         world = sim(x);
         await x.runners.connect("mira", { slots: 4 });
         for (let i = 0; i < 2; i++) prs.push(await x.github.openPr({ repo: REPO, author: "contributor" }));
+        // A default branch the PRs are behind: the first does not land alone on its own CI, it goes into a car.
+        await world.github.mainMoves(REPO);
       } },
       { atMs: MIN, act: async (x) => { await x.github.comment(prs[0]!, "mira", `${SIM_MENTION} merge`); } },
     ],

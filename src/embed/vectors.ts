@@ -118,6 +118,11 @@ export class VectorIndex {
     });
   }
 
+  /** Whether the loaded index holds a vector of an item of `repo`. */
+  hasRepo(repo: string): boolean {
+    return this.store?.keys.some((k) => k.repo === repo) ?? false;
+  }
+
   /** Resolves once the first load finished (at once when the index has vectors). */
   async ready(db: Db): Promise<void> {
     await this.refresh(db);
@@ -153,11 +158,12 @@ export class VectorIndex {
     return out;
   }
 
-  // The `limit` items closest to `q`, best first, leaving out `skip` ("repo#n"); with `repo`, only items of that repo.
-  async nearest(db: Db, q: Float32Array, limit: number, skip?: string, repo?: string): Promise<Hit[]> {
+  // The `limit` items closest to `q`, best first, leaving out `skip` ("repo#n"); with `repo`, only items of that repo, or of one of the repos of a set.
+  async nearest(db: Db, q: Float32Array, limit: number, skip?: string, repo?: string | ReadonlySet<string>): Promise<Hit[]> {
     await this.refresh(db);
     const s = this.store;
     if (!s) return [];
+    const only = typeof repo === "string" ? new Set([repo]) : repo;
     const dim = s.dim;
     const v = s.q;
     const skipAt = skip === undefined ? -1 : (s.at.get(skip) ?? -1);
@@ -167,7 +173,7 @@ export class VectorIndex {
     const topS: number[] = [];
     let floor = -Infinity;
     for (let i = 0, off = 0; i < n; i++, off += dim) {
-      if (i === skipAt || (repo !== undefined && s.keys[i]!.repo !== repo)) continue;
+      if (i === skipAt || (only !== undefined && !only.has(s.keys[i]!.repo))) continue;
       let dot = 0;
       for (let d = 0; d < dim; d++) dot += v[off + d]! * q[d]!;
       const sc = dot * s.scale[i]!;

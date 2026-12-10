@@ -9,6 +9,7 @@
 // github.com (the only host the mirror fetches from), belong to the owner of a tracked repo or of a hand-listed one, and be
 // public (the mirror fetches without credentials): a source's visibility is checked when a Cargo.lock first names it, and a
 // tracked repo whose `repos` row is private or internal is left out.
+import { saveHalving } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { normalizeRepo } from "../cratemirror/git.ts";
 import { loadMirrorSources, loadRepoToolchains, saveMirrorSources, saveRepoToolchains, type MirrorSources } from "../data/build/index.ts";
@@ -134,38 +135,56 @@ export async function refreshMirrorSources(db: Db, client: Querier, heads: Head[
   const retry = (s: MirrorSources | undefined): boolean => s?.deps === false && (!s.depsAt || Date.parse(at) - Date.parse(s.depsAt) >= depsBackoffMs(s.depsFails ?? 1));
   const due = heads.filter((h) => { const s = stored.get(h.repo); return (s?.sha !== h.sha || s.deps === undefined || retry(s) || (s.deps === true && toolchains.get(h.repo)?.sha !== h.sha)) && rows.has(h.repo); });
   const tracked = due.length ? [...(await loadTrackedRepos(db)).keys()] : [];
-  for (let i = 0; i < due.length; i += LOCKS_PER_QUERY) {
-    const chunk = due.slice(i, i + LOCKS_PER_QUERY);
-    const answers = await perAlias(client, chunk.map((h) => lockField(rows.get(h.repo)!.owner, h.repo, h.sha)));
-    const read = chunk.map((h, j) => ({ h, was: stored.get(h.repo), got: lockSources(answers[j]!), files: depFiles(answers[j]!) }));
-    // A source already stored was public when it was first named; only new ones are checked.
-    const fresh = [...new Set(read.flatMap(({ was, got }) => ("repos" in got ? got.repos.filter((r) => !was?.repos.includes(r)) : [])))];
-    const open = await publicRepos(db, client, fresh);
-    const save = read.map(({ h, was, got, files }) => {
-      const label = `${h.repo}@${h.sha.slice(0, 8)}`;
-      if ("note" in got) {
-        if (got.note !== was?.note) log(`crate mirror: ${label}: ${got.note}`);
-        const fails = files !== null ? {} : { depsFails: was?.sha === h.sha && was.deps === false ? (was.depsFails ?? 1) + 1 : 1, depsAt: at };
-        return { repo: h.repo, sources: { sha: h.sha, repos: was?.repos ?? [], note: got.note, deps: files !== null, ...fails } };
-      }
-      const keep = got.repos.filter((r) => was?.repos.includes(r) || open.has(r));
-      const added = keep.filter((r) => !was?.repos.includes(r));
-      const closed = got.repos.filter((r) => !keep.includes(r));
-      if (added.length) log(`crate mirror: ${label} names git source${added.length === 1 ? "" : "s"} ${added.join(", ")}`);
-      if (closed.length) log(`crate mirror: ${label} names git source${closed.length === 1 ? "" : "s"} the mirror cannot fetch (not public): ${closed.join(", ")}`);
-      return { repo: h.repo, sources: { sha: h.sha, repos: keep, note: null, deps: true } };
-    });
-    // The tracked repos each default branch depends on, and how (src/deps). A repo that could not be read keeps its last map.
-    const slugs = await slugsOf(tracked);
-    const deps = read.flatMap(({ h, files }) => (files ? [{ repo: h.repo, sha: h.sha, deps: trackedPins(readDeps(files).pins, tracked, (n) => slugs.get(n) ?? null) }] : []));
-    // The toolchain the root files ask for; a repo that could not be read keeps its last read.
-    const reads = read.flatMap(({ h, files }) => (files ? [{ repo: h.repo, read: { sha: h.sha, ...detectToolchain(files) } }] : []));
-    for (const r of reads) if (r.read.toolchain !== toolchains.get(r.repo)?.toolchain) log(`toolchain: ${r.repo}@${r.read.sha.slice(0, 8)}: ${r.read.toolchain ?? "none detected"} (${r.read.why})`);
-    await saveMirrorSources(db, save);
-    await saveRepoDeps(db, deps, at);
-    await saveRepoToolchains(db, reads);
+  // What the reads found, stored once after the last of them (also when a read fails, for those before it).
+  const saves: Parameters<typeof saveMirrorSources>[1] = [], depRows: Parameters<typeof saveRepoDeps>[1] = [], toolchainRows: Parameters<typeof saveRepoToolchains>[1] = [];
+  try {
+    await readSources();
+  } finally {
+    // A row the database rejects is logged and skipped, read again on the next poll; a failed save never hides a failed read.
+    const skipped = (what: string) => (r: { repo: string }, e: unknown) => log(`crate mirror: ${r.repo}: ${what} not stored: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    try {
+      await saveHalving(saves, (part) => saveMirrorSources(db, [...part]), skipped("git sources"));
+      await saveHalving(depRows, (part) => saveRepoDeps(db, [...part], at), skipped("dependencies"));
+      await saveHalving(toolchainRows, (part) => saveRepoToolchains(db, [...part]), skipped("toolchain"));
+    } catch (e) {
+      log(`crate mirror: saving the reads: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    }
   }
   return due.length;
+
+  async function readSources(): Promise<void> {
+    for (let i = 0; i < due.length; i += LOCKS_PER_QUERY) {
+      const chunk = due.slice(i, i + LOCKS_PER_QUERY);
+      const answers = await perAlias(client, chunk.map((h) => lockField(rows.get(h.repo)!.owner, h.repo, h.sha)));
+      const read = chunk.map((h, j) => ({ h, was: stored.get(h.repo), got: lockSources(answers[j]!), files: depFiles(answers[j]!) }));
+      // A source already stored was public when it was first named; only new ones are checked.
+      const fresh = [...new Set(read.flatMap(({ was, got }) => ("repos" in got ? got.repos.filter((r) => !was?.repos.includes(r)) : [])))];
+      const open = await publicRepos(db, client, fresh);
+      const save = read.map(({ h, was, got, files }) => {
+        const label = `${h.repo}@${h.sha.slice(0, 8)}`;
+        if ("note" in got) {
+          if (got.note !== was?.note) log(`crate mirror: ${label}: ${got.note}`);
+          const fails = files !== null ? {} : { depsFails: was?.sha === h.sha && was.deps === false ? (was.depsFails ?? 1) + 1 : 1, depsAt: at };
+          return { repo: h.repo, sources: { sha: h.sha, repos: was?.repos ?? [], note: got.note, deps: files !== null, ...fails } };
+        }
+        const keep = got.repos.filter((r) => was?.repos.includes(r) || open.has(r));
+        const added = keep.filter((r) => !was?.repos.includes(r));
+        const closed = got.repos.filter((r) => !keep.includes(r));
+        if (added.length) log(`crate mirror: ${label} names git source${added.length === 1 ? "" : "s"} ${added.join(", ")}`);
+        if (closed.length) log(`crate mirror: ${label} names git source${closed.length === 1 ? "" : "s"} the mirror cannot fetch (not public): ${closed.join(", ")}`);
+        return { repo: h.repo, sources: { sha: h.sha, repos: keep, note: null, deps: true } };
+      });
+      // The tracked repos each default branch depends on, and how (src/deps). A repo that could not be read keeps its last map.
+      const slugs = await slugsOf(tracked);
+      const deps = read.flatMap(({ h, files }) => (files ? [{ repo: h.repo, sha: h.sha, deps: trackedPins(readDeps(files).pins, tracked, (n) => slugs.get(n) ?? null) }] : []));
+      // The toolchain the root files ask for; a repo that could not be read keeps its last read.
+      const reads = read.flatMap(({ h, files }) => (files ? [{ repo: h.repo, read: { sha: h.sha, ...detectToolchain(files) } }] : []));
+      for (const r of reads) if (r.read.toolchain !== toolchains.get(r.repo)?.toolchain) log(`toolchain: ${r.repo}@${r.read.sha.slice(0, 8)}: ${r.read.toolchain ?? "none detected"} (${r.read.why})`);
+      saves.push(...save);
+      depRows.push(...deps);
+      toolchainRows.push(...reads);
+    }
+  }
 }
 
 /** The derived allowlist: the stored git sources of the tracked repos that pass the owner and visibility rules, sorted. `listed`: the hand-kept list. */

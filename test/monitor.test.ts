@@ -4,9 +4,10 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { EvalFacts, MonitorFacts } from "../src/data/eval/index.ts";
 import { detectMonitor } from "../src/eval/detect-monitor.ts";
-import { findProblems, monitorLines } from "../src/eval/monitor.ts";
+import { findProblems, monitorLines, roomLines } from "../src/eval/monitor.ts";
+import { yourWork } from "../src/dash/api/v2/monitor.ts";
 import { runEval, type EvalDeps } from "../src/eval/run.ts";
-import { loadEvalCauses } from "../src/data/eval/index.ts";
+import { loadEvalCauses, loadMonitorFacts } from "../src/data/eval/index.ts";
 import { setEvalRepo } from "../src/eval/schedule.ts";
 import type { MonitorFinding } from "../src/dash/api/v2/shapes.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
@@ -310,6 +311,62 @@ test("queued PRs with no landing since they queued are a drought; a landing afte
   assert.deepEqual(keys({ ...noMonitor(), items: held }), [], "PRs that ask or sit behind a paused breaker are no drought");
 });
 
+test("a lone PR in a live car with running CI or a pending fix is no drought; one past the bound with no car activity still is", () => {
+  const lone = [item(11, { mergeQueuedAt: iso(NOW - 3 * H), waitRef: "batch:2" })];
+  const rebuilt = (o: Partial<MonitorFacts["cars"][number]> = {}): MonitorFacts["cars"][number] => ({
+    id: 2, repo: "app", state: "open", summary: null, createdAt: iso(NOW - 30 * M), updatedAt: iso(NOW - 20 * M), belowId: null, side: false, prAt: iso(NOW - 30 * M),
+    firstFailedAt: null, failedJob: null, ciRerunAt: null, buildState: null, fixAt: null, fixTask: null, prs: [11], ...o,
+  });
+  const runningCi: MonitorFacts["carRuns"][number] = { batchId: 2, repo: "app", createdAt: iso(NOW - 25 * M), startedAt: iso(NOW - 25 * M), completedAt: null, conclusion: null, cancelled: false };
+  assert.deepEqual(keys({ ...noMonitor(), items: lone, cars: [rebuilt()], carRuns: [runningCi] }), [], "rebuilt car with running CI is not a drought");
+  assert.deepEqual(keys({ ...noMonitor(), items: lone, cars: [rebuilt({ fixAt: iso(NOW - 10 * M) })] }), [], "live car with a recent fix request is not a drought");
+  const liveFix: MonitorFacts["liveTasks"][number] = { id: 9, repo: "app", number: 11, kind: "ci-fix", state: "running", createdAt: iso(NOW - 20 * M), infraFailures: 0, headAtStart: null, runId: 10, runClaimedAt: iso(NOW - 15 * M) };
+  assert.deepEqual(keys({ ...noMonitor(), items: lone, cars: [rebuilt({ fixTask: 9 })], liveTasks: [liveFix] }), [], "live car with a live fix task is not a drought");
+  assert.deepEqual(keys({ ...noMonitor(), items: lone, cars: [rebuilt({ updatedAt: iso(NOW - 20 * M) })] }), ["drought:app"], "live car with no CI running or fix pending is a drought past the bound");
+});
+
+test("merge-drought measures landed cars from the first car in their parent_id chain and skips repos whose rebuilt car still runs", async () => {
+  const w = await newWorld();
+  // Five landed cars over the last 7 days, each rebuilt twice: 3 h from the first car to landing, only 1 h for the final merged row.
+  for (let i = 0; i < 5; i++) {
+    const landedAt = NOW - (i + 1) * 24 * H;
+    const first = 100 + i * 3, second = first + 1, final = first + 2;
+    await w.db.run(w.db.k.insertInto("merge_batches").values([
+      { id: first, repo: "app", branch: `b-${first}`, state: "superseded", base_sha: "b", commit_sha: `t${first}`, parent_id: null, created_at: iso(landedAt - 3 * H), updated_at: iso(landedAt - 2 * H) },
+      { id: second, repo: "app", branch: `b-${second}`, state: "superseded", base_sha: "b", commit_sha: `t${second}`, parent_id: first, created_at: iso(landedAt - 2 * H), updated_at: iso(landedAt - H) },
+      { id: final, repo: "app", branch: `b-${final}`, state: "merged", base_sha: "b", commit_sha: `t${final}`, parent_id: second, created_at: iso(landedAt - H), updated_at: iso(landedAt) },
+    ]));
+  }
+  const facts = await loadMonitorFacts(w.db, { nowMs: NOW });
+  assert.equal(facts.landed.length, 5);
+  assert.ok(facts.landed.every((c) => Date.parse(c.at) - Date.parse(c.createdAt) === 3 * H), "each landed car starts at the first car in its parent_id chain");
+
+  // With a 3 h chain p95, the drought bound is 6 h (without the parent chain, 1 h p95 would give the 2 h floor).
+  await w.db.run(w.db.k.insertInto("item_state").values({
+    repo: "app", number: 41, kind: "pr", state: "waiting", goal: "merge", wait_kind: "ci", wait_ref: "queue:app",
+    wait_since: iso(NOW - 4 * H), updated_at: iso(NOW - 4 * H), merge_head: "h41", merge_mode: "batch", merge_queued_at: iso(NOW - 4 * H),
+  }));
+  assert.ok(!flat((await find(w)).findings).some((f) => f.detector === "merge-drought"), "4 h wait is within the 6 h chain-based bound");
+
+  // Past the 6 h bound with no live car activity, the drought fires.
+  await w.db.run(w.db.k.updateTable("item_state").set({ merge_queued_at: iso(NOW - 7 * H), wait_since: iso(NOW - 7 * H), updated_at: iso(NOW - 7 * H) }).where("repo", "=", "app").where("number", "=", 41));
+  assert.ok(flat((await find(w)).findings).some((f) => f.detector === "merge-drought"), "7 h wait with no car activity is a drought");
+
+  // A first car went red and was superseded; the rebuilt car holding the PR still has CI running -> no drought.
+  await w.db.run(w.db.k.insertInto("merge_batches").values({
+    id: 200, repo: "app", branch: "b-200", state: "superseded", base_sha: "b", commit_sha: "t200", parent_id: null,
+    created_at: iso(NOW - 7 * H), updated_at: iso(NOW - 30 * M), first_failed_at: iso(NOW - 5 * H),
+  }));
+  await w.db.run(w.db.k.insertInto("merge_batches").values({
+    id: 201, repo: "app", branch: "b-201", state: "open", base_sha: "b", commit_sha: "t201", parent_id: 200,
+    pr_number: 2201, pr_at: iso(NOW - 25 * M), created_at: iso(NOW - 25 * M), updated_at: iso(NOW - 15 * M),
+  }));
+  await w.db.run(w.db.k.insertInto("merge_batch_prs").values({ batch_id: 201, number: 41, head_oid: "h41", position: 0 }));
+  await w.db.run(w.db.k.updateTable("item_state").set({ wait_ref: "batch:201" }).where("repo", "=", "app").where("number", "=", 41));
+  await carRun(w, 201, { created: NOW - 20 * M });
+  assert.ok(!flat((await find(w)).findings).some((f) => f.detector === "merge-drought"), "a rebuilt car with running CI is not a drought");
+});
+
 test("a running job, task or call is stalled only past the bound its own history gives", () => {
   const ran = (step: string, minutes: number) => Array.from({ length: 10 }, (_, i) => ({ step, startedAt: iso(NOW - 10 * H + i * H), endedAt: iso(NOW - 10 * H + i * H + minutes * M) }));
   const facts = (startedMin: number): EvalFacts => ({ ...noFacts(), liveJobs: [{ id: 3, step: "sync", repo: null, state: "running", requestedAt: iso(NOW - startedMin * M), startedAt: iso(NOW - startedMin * M) }] });
@@ -370,4 +427,56 @@ test("the text report says when its notes are from the newest pieces only, and a
   assert.ok(text.includes("notes of the newest 10 of 25 pieces:"), text);
   assert.ok(/child:covered.*\n/.test(text) && !/child:covered[^\n]*also blocks/.test(text), text);
   assert.ok(/child:apart[^\n]*also blocks app#9 and 2 more/.test(text), text);
+});
+
+test("your work names the build task a running task waits on and why no environment takes it, not the finished call's runner; every reader gets the Task Runner line, staff with each user's runners", async () => {
+  const w = await newWorld();
+  await w.pr(1);
+  const now = Date.now(), ago = (min: number) => new Date(now - min * M).toISOString();
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  await run("INSERT INTO item_state (repo, number, kind, state, started_by, started_at, started_via, weight, updated_at) VALUES ('app', 1, 'pr', 'working', 'mae', ?, 'github', 5, ?)", ago(600), ago(520));
+  await run("INSERT INTO tasks (repo, number, kind, pushes, requested_by, requested_via, state, created_at) VALUES ('app', 1, 'fix', 1, 'mae', 'github', 'running', ?)", ago(560));
+  const task = (await w.rows("SELECT id FROM tasks WHERE repo = 'app' AND number = 1"))[0]!;
+  // The run was claimed on another maintainer's Task Runner, whose model call ended; its gate's lint waits for a toolchain no environment has.
+  const call = (await w.db.prepare(`INSERT INTO remote_calls (step, stage, prompt_id, prompt_version, tier, effort, asked_model, bundle, state, repo, since, seen_at, queued_since, max_attempts, timeout_ms)
+    VALUES ('fix', 1, 'p', '1', 'top', 'high', 'opus', '{}', 'done', 'app', 0, 0, 0, 2, 60000) RETURNING id`).get())!.id;
+  await run("INSERT INTO task_runs (task_id, try, runner_login, claimed_at, call_id, turns, cost) VALUES (?, 1, 'rowan', ?, ?, 0, 0)", Number(task.id), ago(550), String(call));
+  await run("INSERT INTO build_tasks (step, repo, number, head_sha, base_sha, requires, priority, plan, state, queued_at) VALUES ('gate-lint', 'app', 1, 'h1', 'b', ?, 0, '[]', 'queued', ?)", JSON.stringify({ toolchains: ["rust"] }), ago(519));
+  const caps = JSON.stringify({ os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 100, display: false, gpu: false, toolchains: [] });
+  await run("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, capabilities, last_seen_at, created_at) VALUES ('pods', 'Pods', 'remote', 1, 4, 'k', ?, ?, ?)", caps, ago(0), ago(9000));
+  // The other maintainer's ready Task Runner, which takes anyone's work.
+  await run("INSERT INTO access (login, role) VALUES ('rowan', 'maintainer')");
+  await run("INSERT INTO mcp_tokens (id, login, token_hash, created_at, expires_at, kind, can_run) VALUES (1, 'rowan', 'h1', ?, ?, 'runner', 1)", ago(9000), new Date(now + 86_400_000).toISOString());
+  await run("INSERT INTO remote_helpers (token_id, login, readiness, harness, models, reserve, reported_at, slots, busy, idle_claim_at) VALUES (1, 'rowan', 'ready', 'claude', ?, '{}', ?, 8, 0, ?)", JSON.stringify({ top: "opus", mid: "sonnet", small: "haiku" }), now, now);
+
+  const viewer = await yourWork(w.db, "mae", { repos: ["app"], quiet: new Set(), staff: false, nowMs: now });
+  assert.equal(viewer.items.length, 1);
+  const line = viewer.items[0]!.now;
+  assert.match(line, /build task \d+ \(gate-lint\)/, "the wait is the queued build task");
+  assert.match(line, /no build environment takes it: .*toolchain rust/, "with the claim's reason");
+  assert.doesNotMatch(line, /rowan|model call/, "not the model call that already ended, nor the Task Runner that ran it");
+  assert.ok(viewer.room && viewer.room.shared.runners === 1 && viewer.room.shared.free > 0 && viewer.room.shared.users === undefined, "the shared runner and its free slots are counted, with no user named");
+  const text = roomLines(viewer.room!).join("\n");
+  assert.match(text, /no runner of your own/);
+  assert.doesNotMatch(text, /rowan/);
+  const staff = await yourWork(w.db, "mae", { repos: ["app"], quiet: new Set(), staff: true, nowMs: now });
+  assert.deepEqual(staff.room?.shared.users?.map((u) => u.login), ["rowan"]);
+});
+
+test("your work lists an item the reader asked a live task for although another person started it, only in the repo asked for, and its total says when it is a lower bound", async () => {
+  const w = await newWorld();
+  await w.pr(1);
+  await w.pr(2);
+  const now = Date.now(), ago = (min: number) => new Date(now - min * M).toISOString();
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  for (const n of [1, 2]) await run("INSERT INTO item_state (repo, number, kind, state, started_by, started_at, started_via, weight, updated_at) VALUES ('app', ?, 'pr', 'working', 'rowan', ?, 'github', 5, ?)", n, ago(600), ago(520));
+  // Only the second has a live task mae asked for: the first is no work of mae's.
+  await run("INSERT INTO tasks (repo, number, kind, pushes, requested_by, requested_via, state, created_at) VALUES ('app', 2, 'fix', 1, 'mae', 'github', 'running', ?)", ago(560));
+  const o = { repos: ["app"], quiet: new Set<string>(), staff: false, nowMs: now };
+  const mine = await yourWork(w.db, "mae", o);
+  assert.deepEqual(mine.items.map((i) => i.item), ["app#2"]);
+  assert.equal(mine.total, 1);
+  assert.equal(mine.capped, false);
+  assert.deepEqual((await yourWork(w.db, "mae", { ...o, repo: "other" })).items, [], "the repo argument filters the reader's work too");
+  assert.deepEqual((await yourWork(w.db, "mae", { ...o, repo: "app" })).items.map((i) => i.item), ["app#2"]);
 });

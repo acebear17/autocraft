@@ -20,6 +20,7 @@ import { queryDb } from "./query-db.ts";
 import { fts5Query, tsQueryText, type Search } from "./search.ts";
 import { sql } from "./sql.ts";
 import { COLUMNS, type DB } from "./types.ts";
+import { DEFERRED_MARK } from "./errors.ts";
 
 type D = Dialect | { readonly dialect: Dialect };
 
@@ -668,6 +669,14 @@ export async function rowValues(db: Db, queries: readonly SelectQueryBuilder<any
   return queries.map((_, k) => { const v = row?.[`c${k}`]; return v === null || v === undefined ? [] : (JSON.parse(v) as unknown[]); });
 }
 
+/**
+ * Postgres: one `pg_notify(channel, payload)` select-list expression per payload, for a `selectNoFrom` that a write sends with its
+ * other statements (QueryDb.batch), so its notifications go out at that write's commit without a round trip of their own.
+ */
+export function pgNotifies(channel: string, payloads: readonly string[]): AliasedRawBuilder<null, string>[] {
+  return payloads.map((p, i) => sql<null>`pg_notify(${channel}, ${p})`.as(`n${i}`));
+}
+
 /** A query of `readColumns`; with `skip`, its column is NULL (not read) where `skip` holds. */
 export type ColumnRead = SelectQueryBuilder<any, any, any> | { query: SelectQueryBuilder<any, any, any>; skip: (eb: ExpressionBuilder<DB, never>) => Expression<SqlBool> };
 
@@ -705,3 +714,32 @@ export type Eb = AnyEb;
 
 /** `e` as an expression: a string is a column reference, a value goes in as `eb.val(v)`. For twins whose arguments are `Ex`. */
 export const ref = <T = unknown>(e: Ex): Expression<T> => x(e) as Expression<T>;
+
+/**
+ * Postgres: the next value of `table`'s serial column `column`, as text: the table itself, not a scoped view of it (src/db/scoped.ts),
+ * found as the table of that name in the first schema on the search path that holds one.
+ */
+export function nextSerial(table: string, column: string): RawBuilder<string> {
+  return sql<string>`nextval(pg_get_serial_sequence((select quote_ident(n.nspname) || '.' || ${sql.lit(table)} from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where c.relname = ${sql.lit(table)} and c.relkind = 'r' and n.nspname = any(current_schemas(false)) order by array_position(current_schemas(false), n.nspname) limit 1), ${sql.lit(column)}))::text`;
+}
+
+/**
+ * Postgres: the check column of a deferred write (QueryDb.defer) whose written rows are CTE `cte`: 1 when it holds `n` rows, else
+ * the statement fails with 22P02 on the text DEFERRED_MARK, `label` and the count. The failing cast reads the CTE, so the planner
+ * cannot evaluate it ahead of the CASE. The label is a parameter, so the statement's text does not change with it (the call-site
+ * counts of src/db/handle.ts textSite are keyed by text).
+ */
+export function deferredCheck(cte: string, n: number, label: string): AliasedRawBuilder<number, "ok"> {
+  const count = sql`(select count(*) from ${sql.table(cte)})`;
+  return sql<number>`case when ${count} = ${sql.lit(n)} then 1 else cast(concat(cast(${`${DEFERRED_MARK} ${label}: `} as text), ${count}) as integer) end`.as("ok");
+}
+
+/** Postgres: a NOTIFY on `channel` whose payload is the value of `payload` as text, as a select column (one per row it is selected on). */
+export const pgNotifyOf = (channel: string, payload: Ex): RawBuilder<null> => sql<null>`pg_notify(${channel}, CAST(${x(payload)} AS TEXT))`;
+
+/** Postgres: takes the transaction-scoped advisory lock `l` (a src/db/domains.ts DomainLock), as a select column. */
+export const advisoryXactLock = (l: { k1: number; k2: number }): RawBuilder<null> => sql<null>`pg_advisory_xact_lock(${sql.lit(l.k1)}, ${sql.lit(l.k2)})`;
+
+/** Postgres: a NOTIFY on `channel` with an empty payload, as a select column; inside a transaction it goes out at the commit. */
+export const pgNotify = (channel: string): RawBuilder<unknown> => sql<unknown>`pg_notify(${channel}, '')`;

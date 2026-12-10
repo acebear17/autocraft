@@ -1,10 +1,11 @@
 // The model-step runner: every model call goes through runModelStep (one step) or runTiered (Jev first, Haiku
-// where Jev is unsure or unavailable). A step is declared once (src/agents/steps.ts) with its parser, retries,
-// lint and fallbacks; the runner does the calls, retries, lint and fix turn (askClaude), the Jev reply parse, the
-// usage rows and the error result.
+// where Jev is unsure or unavailable; not where Jev rate-limits, src/agents/jev.ts). A step is declared once
+// (src/agents/steps.ts) with its parser, retries, lint and fallbacks; the runner does the calls, retries, lint and
+// fix turn (askClaude), the Jev reply parse, the usage rows and the error result.
 import { ItemWithdrawnError, NoTakerError, poolRoom, repoBatches } from "./call.ts";
-import { jevAvailable } from "./jev.ts";
+import { jevAvailable, jevRateLimitedUntil, jevStatus } from "./jev.ts";
 import { add, askClaude, askJev, pool, promptVersion, saveUsages, type AskOptions, type UsageRow, type LintedReply, type Usage } from "../classify/run.ts";
+import { inRound } from "./runs.ts";
 import { CLAUDE_PROMPTS, JEV_PROMPTS, JEV_USD_PER_INPUT_TOKEN, renderJev, type ClaudePromptId, type JevPromptId } from "../prompts/index.ts";
 import type { DupeAsk, DupePair } from "../dupes/pair.ts";
 import type { Item } from "../classify/parse.ts";
@@ -229,7 +230,10 @@ export type TieredStep<It, JV, HV, C = void, B = It[]> = {
   item: (item: It) => { repo: string; number: number };
   /** Jev's answer settles the item: it is not sent to Haiku. */
   sure: (jev: JV) => boolean;
-  /** An item Jev gave no valid answer for goes to Haiku: always, or only when Jev is unavailable (a failure with Jev up leaves the item for the next pass). */
+  /**
+   * An item Jev gave no valid answer for goes to Haiku: always, or only when Jev is unavailable (a failure with Jev up leaves the item
+   * for the next pass). Under either, an item left without an answer while Jev's rate-limit wait runs waits for a later pass.
+   */
   onJevFailure: "haiku" | "haiku-when-unavailable";
 };
 
@@ -260,10 +264,12 @@ export type TieredResult<JV, HV> = {
   skipped: Set<string>;
   /** Items whose Jev answer was kept from an earlier pass (jev_unsure), not asked now. */
   kept: Set<string>;
+  /** Items without a Jev answer because Jev's rate-limit wait held them: they are neither rated nor sent to Haiku, and a later pass asks Jev again. */
+  held: Set<string>;
 };
 
 export async function runTiered<It, JV, HV, C = void, B = It[]>(db: Db, tier: TieredStep<It, JV, HV, C, B>, items: It[], opts: TieredOpts<It, C, JV> = {}): Promise<TieredResult<JV, HV>> {
-  const out: TieredResult<JV, HV> = { jev: new Map(), haiku: new Map(), alone: new Set(), asked: new Set(), skipped: new Set(), kept: new Set() };
+  const out: TieredResult<JV, HV> = { jev: new Map(), haiku: new Map(), alone: new Set(), asked: new Set(), skipped: new Set(), kept: new Set(), held: new Set() };
   for (const x of items) if (opts.given?.has(tier.ref(x))) out.jev.set(tier.ref(x), opts.given.get(tier.ref(x))!);
   const kept = await keptUnsure(db, tier, items, opts.ctx as C);
   for (const x of items) { const k = kept.rows.get(tier.ref(x)); if (k !== undefined && !out.jev.has(tier.ref(x)) && k.hash === kept.hashOf(x)) { out.jev.set(tier.ref(x), k.answer); out.kept.add(tier.ref(x)); } }
@@ -271,20 +277,40 @@ export async function runTiered<It, JV, HV, C = void, B = It[]>(db: Db, tier: Ti
   // for a Task Runner) reads them when it resumes instead of asking Jev again; keepUnsure drops those of the items this pass settles.
   await keepAnswers(db, tier, items.filter((x) => opts.given?.has(tier.ref(x))), out.jev, kept);
   const toJev = items.filter((x) => !out.jev.has(tier.ref(x)));
-  if (toJev.length && await jevAvailable(db)) {
-    await pool(toJev.map((x) => async () => {
-      if (!await jevAvailable(db)) return;
-      const r = await runModelStep(db, tier.jev, x, { ctx: opts.ctx, usage: opts.jevUsage?.(x), cancelled: opts.cancelled });
-      out.jev.set(tier.ref(x), r.ok ? r.value : null);
-      await keepAnswers(db, tier, [x], out.jev, kept);
-    }), opts.jevWidth ?? (async () => (await loadLiveConfig(db)).jevParallel));
-  }
+  // Jev's rate-limit wait (src/agents/jev.ts): no call starts while it runs, and a call it stopped leaves its item unanswered.
+  const limited = async (): Promise<boolean> => await jevRateLimitedUntil(db) !== null;
+  // The items the wait held, recorded as they are held: the wait may have ended by the time the pool finishes.
+  const held = out.held;
+  if (toJev.length && await jevAvailable(db) && !await limited()) {
+    // The pass's Jev calls are one round (src/agents/runs.ts inRound): their runs, and the answers they gave, are written together
+    // when it ends. A job stopped before then asks Jev again for the answers it had not written.
+    const answered: It[] = [];
+    try {
+      await inRound(db, async () => await pool(toJev.map((x) => async () => {
+        const ref = tier.ref(x);
+        if (!await jevAvailable(db)) return;
+        if (await limited()) { held.add(ref); return; }
+        const r = await runModelStep(db, tier.jev, x, {
+          ctx: opts.ctx, usage: opts.jevUsage?.(x), cancelled: opts.cancelled, available: async () => await jevAvailable(db) && !await limited(),
+          onJevProc: (p) => { if (jevStatus(p.stderr) === "429") held.add(ref); },
+        });
+        if (!r.ok && (held.has(ref) || await limited())) { held.add(ref); return; }
+        out.jev.set(ref, r.ok ? r.value : null);
+        answered.push(x);
+      }), opts.jevWidth ?? (async () => (await loadLiveConfig(db)).jevParallel)));
+    } finally {
+      await keepAnswers(db, tier, answered, out.jev, kept);
+    }
+  } else if (toJev.length && await jevAvailable(db)) for (const x of toJev) held.add(tier.ref(x));
   const down = !await jevAvailable(db);
+  // Jev went down meanwhile: Haiku decides alone, nothing is held for the wait. A held item that did get an answer is not held.
+  for (const ref of [...held]) if (down || out.jev.get(ref) != null) held.delete(ref);
+  // Items Jev did not answer while it rate-limits wait for Jev: neither mode sends them to Haiku.
   const ask: It[] = [];
   for (const x of items) {
     const jv = out.jev.get(tier.ref(x)) ?? null;
     if (jv !== null && tier.sure(jv)) continue;
-    if (jv === null && !down && tier.onJevFailure === "haiku-when-unavailable") continue;
+    if (jv === null && !down && (tier.onJevFailure === "haiku-when-unavailable" || held.has(tier.ref(x)))) continue;
     if (jv === null && down) out.alone.add(tier.ref(x));
     ask.push(x);
   }

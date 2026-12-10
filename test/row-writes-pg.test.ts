@@ -4,8 +4,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { takeLease } from "../src/db/leader.ts";
-import { setFence } from "../src/db/fence.ts";
+import { isFenced, setFence } from "../src/db/fence.ts";
 import { isLockTimeout } from "../src/db/errors.ts";
+import { atomically } from "../src/db/rows.ts";
 import { addTranscriptWait, appendLiveChunk, insertTranscript, loadLiveChunks, loadRunTranscripts } from "../src/data/inference/index.ts";
 import type { Db } from "./helpers/raw-db.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
@@ -46,6 +47,25 @@ test("a row-lock-only write finishes while another session holds the writer lock
     await h.done;
     await rowWrite(3, 5_000);
     assert.deepEqual((await b.prepare("SELECT n FROM marks ORDER BY n").all()).map((r) => Number(r.n)), [1, 3]);
+  } finally {
+    setFence(null);
+    await t.close();
+  }
+});
+
+test("a fenced one-statement row write goes in one round trip with its BEGIN, fence check and COMMIT", { skip: needsPg }, async () => {
+  const t = await testDatabase("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE leader_leases (role TEXT PRIMARY KEY, holder TEXT NOT NULL, epoch BIGINT NOT NULL, expires_ms BIGINT NOT NULL); CREATE TABLE marks (n INTEGER)");
+  try {
+    const db = await t.open();
+    setFence({ role: "runner", epoch: Number((await takeLease(db, "runner", "me", 60_000))!.epoch) });
+    const lone = (n: number) => db.meter(() => atomically(db, 1, () => db.prepare("INSERT INTO marks (n) VALUES (?)").run(n)));
+    const { value, stats } = await lone(1);
+    assert.equal(value.changes, 1);
+    assert.equal(stats.roundTrips, 1, "BEGIN, the fence check, the statement and COMMIT went as one message");
+    // Another copy took the lease: the same write is refused, and writes nothing.
+    await db.prepare("UPDATE leader_leases SET epoch = epoch + 1").run();
+    await assert.rejects(lone(2), (e) => isFenced(e));
+    assert.deepEqual((await db.prepare("SELECT n FROM marks ORDER BY n").all()).map((r) => Number(r.n)), [1]);
   } finally {
     setFence(null);
     await t.close();

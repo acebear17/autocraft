@@ -186,7 +186,10 @@ async function focus(db: Db, keys: DiscordKeys, d: DoText, c: Conversation): Pro
   return { kind: "ask", line: t("Which one: {refs}? Reply to its message or name it. Nothing ran.", { refs: orText(open.map((o) => keyOf(o.item))) }) };
 }
 
-/** The context items the bot posted about last in the thread: its newest result or status post, or command answer. */
+/**
+ * The context items the bot posted about last in the thread: its newest question or finish post, the first status line it showed
+ * of an item, or command answer. An edit of the status message does not count.
+ */
 async function lastPosted(db: Db, thread: Follow, context: readonly ItemRef[]): Promise<ItemRef[]> {
   const [posts, rows] = await Promise.all([dc.loadFollowPostsOf(db, [thread.targetHash]), dc.loadFollows(db, [thread.targetHash])]);
   const at = new Map<string, string>();

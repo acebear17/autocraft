@@ -23,6 +23,8 @@ import { ITEM_SERVER } from "../itemtools/index.ts";
 import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { handleInternal } from "./internal-api.ts";
 import { rootSection } from "../loop-sections.ts";
+import { serveCloneSource } from "./clone-source.ts";
+import type { RepairOpts } from "./workspace-launch.ts";
 
 /** Largest tool-call body the runner takes for a dashboard (the dashboard's own limit for these tools). */
 const REMOTE_TOOL_BODY_LIMIT = 2 * 1024 * 1024;
@@ -41,6 +43,8 @@ export type WorkerServerOptions = {
   perSec?: number;
   /** The secrets file's session_key, which signs the dashboard's /internal/ requests (src/build/internal-api.ts); without it they are refused. */
   internalKey?: string | null;
+  /** How a task's clone source fetches a commit AutoCraft's clone lacks (src/build/clone-source.ts); default from GitHub. */
+  repair?: RepairOpts;
 };
 
 class Refusal extends Error {
@@ -171,11 +175,12 @@ export function handler(o: WorkerServerOptions) {
     const path = url.pathname;
     const method = req.method ?? "GET";
 
-    // A build pod's key reads its one task and uploads that task's artifacts; results come from pod status, read by the runner.
+    // A build pod's key reads its one task and its source, and uploads that task's artifacts; results come from pod status, read by the runner.
     if (env.taskId !== undefined) {
       if (method === "GET" && path === "/worker/pod/task") return reply(res, 200, await podTask(db, env.id, env.taskId));
-      const a = /^\/worker\/tasks\/(\d{1,15})\/artifacts\/[^/]+$/.exec(path);
-      if (!a || method !== "PUT" || Number(a[1]) !== env.taskId) throw new Refusal(403, "a build pod key may only read its task and upload its artifacts");
+      const a = /^\/worker\/tasks\/(\d{1,15})\/(?:artifacts\/[^/]+|(source))$/.exec(path);
+      const allowed = a && Number(a[1]) === env.taskId && (a[2] !== undefined ? method === "GET" : method === "PUT");
+      if (!allowed) throw new Refusal(403, "a build pod key may only read its task and its source and upload its artifacts");
     } else if (path === "/worker/pod/task") throw new Refusal(403, "only a build pod key reads a pod task");
 
     if (method === "POST" && path === "/worker/hello") {
@@ -188,11 +193,17 @@ export function handler(o: WorkerServerOptions) {
       await touch(db, env.id, paused);
       return reply(res, 200, await claim(db, env.id, b.free));
     }
-    const t = /^\/worker\/tasks\/([^/]+)\/(start|log|finish|heartbeat|artifacts\/([^/]+))$/.exec(path);
+    const t = /^\/worker\/tasks\/([^/]+)\/(start|log|finish|heartbeat|source|artifacts\/([^/]+))$/.exec(path);
     if (t) {
       await touch(db, env.id);
       const id = taskId(t[1]);
       const action = t[2]!.startsWith("artifacts/") ? "artifacts" : t[2]!;
+      if (action === "source") {
+        // The task's commit from AutoCraft's clone, for a repo whose anonymous download GitHub refuses (src/build/clone-source.ts).
+        if (method !== "GET") throw new Refusal(405, "use GET");
+        const task = await ownedTask(db, env.id, id);
+        return await serveCloneSource(db, task, res, { repair: o.repair, log: o.log });
+      }
       if (action === "artifacts") {
         if (method !== "PUT") throw new Refusal(405, "use PUT");
         await ownedTask(db, env.id, id);

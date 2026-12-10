@@ -8,7 +8,8 @@
 // batch the PR failed alone in tested its changes on the default-branch commit the batch was built on, so the harness makes
 // that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top. Once the
 // default branch moved past that commit after a CI fix of the car, the merge is with the default-branch head the trigger names
-// (`onMain`), so the session sees whether the failure is still there; a failure
+// (`onMain`), so the session sees whether the failure is still there. With no named commit the branch holds, the default head
+// merged is the one the run first merged (TaskRun.mergedDefault), so a job restart makes the same seed; a failure
 // only in push runs, or in AutoCraft's build and test, keeps the bare head. When the PR's branch is on a fork and the merge
 // brings in CI workflow changes, which GitHub lets no app push to a fork, the push is the session's change alone, applied on
 // the PR's head (a merge batch is where the default branch meets the PR), and the prompt says so; a change that does not apply
@@ -22,7 +23,7 @@ import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type K
 import { InfraError } from "../../effects/infra.ts";
 import { loadBatches } from "../../data/merge/index.ts";
 import { addCarFix, recordRefusal, resolutionAt } from "../../data/landing/index.ts";
-import { pinNoLogChecks } from "../../data/task/index.ts";
+import { pinMergedDefault, pinNoLogChecks } from "../../data/task/index.ts";
 import { checkFamily, checksRedOnDefault } from "../../mainci/no-new.ts";
 import { ownerOf, slugOf, splitSlug } from "../../owners.ts";
 import { inputDeps, logsFirst, runTask, unreadChecks, type CiLogs, type SessionDeps } from "../session.ts";
@@ -72,6 +73,8 @@ export type CiFixDeps = {
   carFixPush?: (db: Db, input: GateInput) => Promise<ResolutionPush>;
   tested?: TestedRead;
   source?: MergeSource;
+  /** Records the default-branch head an open run merged (TaskRun.mergedDefault); `pinMergedDefault` when absent. */
+  pinDefault?: (db: Db, runId: number, sha: string) => Promise<void>;
   identity?: (db: Db, repo: string) => Promise<{ name: string; email: string }>;
   branch?: BranchRead;
   now?: () => string;
@@ -91,8 +94,13 @@ export const ciFixSeedRef = (number: number): string => `refs/item-session/ci-fi
  * failing pull_request run, AutoCraft's build and test in a repo with no CI, the head already holds that commit) or the merge
  * does not apply cleanly (next() check 13 sends a conflict to `update` and `conflict`). A head whose conflict was resolved on
  * AutoCraft's side for a batch (`resolutionAt`) is merged with that resolution instead.
+ *
+ * Given the `run`, the default branch head merged when the CI names no commit the branch holds is the one its first execution found,
+ * recorded on the run (TaskRun.mergedDefault) while the branch still holds it: a job restart makes the same merge commit from the
+ * same PR head, and the session goes on in its workspace (session.ts resumedSeed). A commit the CI names and the branch holds is
+ * merged instead, whatever the run recorded, so a restart that finds another named commit makes another seed.
  */
-export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">): Promise<{ commit: string; branch: string; sha: string; batch?: number; git: Git; head: string } | null> {
+export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">, run?: Pick<TaskRun, "id" | "mergedDefault">): Promise<{ commit: string; branch: string; sha: string; batch?: number; git: Git; head: string } | null> {
   const head = task.headAtStart;
   // AutoCraft's build and test (a repo with no CI) tested the bare head.
   if (!head || task.trigger.buildTask !== undefined) return null;
@@ -109,8 +117,15 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
     if (!tested.merge) return null;
     named = tested.base;
   }
-  const side = await (deps.source ?? mergeSource)(db, task);
-  const at = named && named !== side.defaultHead && (await side.git.git(["merge-base", "--is-ancestor", named, side.defaultHead])).code === 0 ? named : side.defaultHead;
+  // The commit CI named is merged when the fetched default branch holds it, whatever the run pinned; the fallback is the run's first
+  // default head (TaskRun.mergedDefault), so it makes the same merge at every execution of the run.
+  const pin = run?.mergedDefault;
+  let side = await (deps.source ?? mergeSource)(db, task, named ?? pin);
+  const holds = !!named && (side.defaultHead === named || (await side.git.git(["merge-base", "--is-ancestor", named, side.defaultHead])).code === 0);
+  // The source gave the tip for a named commit it does not hold: the fallback is the pin, not the tip.
+  if (named && !holds && pin && side.defaultHead !== pin) side = await (deps.source ?? mergeSource)(db, task, pin);
+  if (!holds && run && side.defaultHead !== pin) await (deps.pinDefault ?? pinMergedDefault)(db, run.id, side.defaultHead);
+  const at = holds && named ? named : side.defaultHead;
   const s = { ...side, defaultHead: at };
   const m = await mergeDefault(s);
   let tree = m.state === "clean" ? m.tree : null;
@@ -128,7 +143,7 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   const who = await (deps.identity ?? defaultIdentity)(db, task.item.repo);
   // Dated at its later parent, so the same merge is the same commit at every try: a try a restart cut off makes again, in a
   // clone that may never have held it, the seed its workspace holds (the commit was never pushed, so it cannot be fetched).
-  const times = (await s.git.must(["show", "-s", "--format=%ct", s.head, at])).trim().split("\n").map(Number);
+  const times = (await s.git.must(["log", "--no-walk=unsorted", "--format=%ct", s.head, at])).trim().split("\n").map(Number);
   const commit = await s.git.commitMerge(tree, [s.head, at], `${mergeTitle(s)}\n`, who, `${Math.max(...times)} +0000`);
   await s.git.must(["update-ref", ciFixSeedRef(task.item.number), commit]);
   return { commit, branch: s.defaultBranch, sha: at, ...(batch !== undefined ? { batch } : {}), git: s.git, head: s.head };
@@ -274,7 +289,7 @@ async function withNoLog(db: Db, task: Task, end: RunEnd, checks: string[], deps
 async function runCiFixOn(db: Db, task: Task, run: TaskRun, deps: CiFixDeps): Promise<RunEnd> {
   let merged: Awaited<ReturnType<typeof mergedSeed>>;
   try {
-    merged = await mergedSeed(db, task, deps);
+    merged = await mergedSeed(db, task, deps, run);
   } catch (e) {
     return harnessError(e);
   }

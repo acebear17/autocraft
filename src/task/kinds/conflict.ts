@@ -5,7 +5,9 @@
 // harness refuses markers left behind, and compares the PR's own change before and after the merge (the own-diff check):
 // when it is the same, the scope sentence holds by construction and the push check runs no model; otherwise the push check
 // judges the resolution with the PR's changed hunks in front of it. A clean merge whose tree fails the lint checks is seeded the
-// same way, without markers, and the session fixes the lint problems instead.
+// same way, without markers, and the session fixes the lint problems instead. An open run takes the default head it first
+// merged at every execution (TaskRun.mergedDefault), so a job restart makes the same seed and the session goes on in its workspace
+// (a merge-train car resolution merges its car's base instead).
 import type { Db } from "../../db/index.ts";
 import { changedHunks, sameOwnDiff } from "../review/own-diff.ts";
 import {
@@ -20,7 +22,7 @@ import { branchOf, defaultIdentity, harnessError, landsOwnSide, lintUnclean, mer
 import { addResolution } from "../../data/landing/index.ts";
 import { ownerOf, slugOf } from "../../owners.ts";
 import { loadTrain } from "../../data/merge/index.ts";
-import { tasksOf } from "../../data/task/index.ts";
+import { pinMergedDefault, tasksOf } from "../../data/task/index.ts";
 import { gh } from "../review/diff.ts";
 import { isSourceSizeRefusal } from "../../build/source-limit.ts";
 
@@ -193,6 +195,12 @@ export async function markersLeft(side: MergeSide, commit: string, files: string
  * for the head (src/merge/batch.ts), and the task ends `pushed` with no new head of the PR. GitHub refusing that push for good fails
  * the try, so two of them ask a person instead of running the session again. A push GitHub refuses for good on a fork's branch
  * records the refusal and ends with nothing pushed: next() starts the resolution on AutoCraft's side.
+ *
+ * An open run takes the same default-branch head on every execution, as an update run does (runUpdate): the first one records it
+ * on the run (TaskRun.mergedDefault), and a job restart makes the same seed commit again from the same PR head, so the session goes
+ * on in the workspace it had (session.ts resumedSeed) whatever the default branch did since. A recorded head the branch no longer
+ * holds gives way to the tip, which is recorded instead. A merge-train car's resolution merges the car's base (`carBase`) in place
+ * of that head: the base comes from the trigger, and the seed, the before diff and the gate all use it.
  */
 export async function runConflict(db: Db, task: Task, run: TaskRun, deps: ConflictDeps): Promise<RunEnd> {
   let side: MergeSide, seed: string, files: string[], before: string, own: boolean;
@@ -202,7 +210,9 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
   const head = task.headAtStart;
   const car = task.trigger.batchResolve ? task.trigger.base : undefined;
   try {
-    side = await (deps.source ?? mergeSource)(db, task);
+    // The default head the run first merged, recorded on its first execution, so a restart makes the same seed commit again.
+    side = await (deps.source ?? mergeSource)(db, task, run.mergedDefault);
+    if (side.defaultHead !== run.mergedDefault) await (deps.pinDefault ?? pinMergedDefault)(db, run.id, side.defaultHead);
     if (car) {
       const at = await carBase(db, side, task.item.repo, car, deps.onGitHub ?? commitOnGitHub);
       if ("gone" in at) return carBaseEnd(car, "gone", at.gone);
@@ -237,7 +247,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     await side.git.must(["update-ref", conflictSeedRef(task.item.number), seed]);
     before = await side.git.diffText(m.base, side.head);
   } catch (e) {
-    return harnessError(e);
+    return harnessError(e, task);
   }
   const s = side;
   const problems = lint as string[] | null;

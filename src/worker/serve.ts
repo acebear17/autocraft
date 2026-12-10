@@ -19,7 +19,7 @@ export function backoffDelay(failures: number): number {
 
 export type ServeDeps = {
   cfg: WorkerConfig;
-  api: Pick<WorkerApi, "hello" | "claim" | "start" | "log" | "heartbeat" | "upload" | "finish">;
+  api: Pick<WorkerApi, "hello" | "claim" | "start" | "log" | "heartbeat" | "upload" | "finish" | "source">;
   version: string;
   capabilities: () => Capabilities;
   freeDiskGb?: () => number;
@@ -146,7 +146,7 @@ async function runTask(d: ServeDeps, task: ClaimedTask, ac: AbortController, run
     const r = await executeTask(d.cfg, task, {
       log: (step, chunk) => sink.write(step, chunk),
       artifact: (name, body, ct) => api.upload(task.id, name, body, ct).then(() => {}),
-    }, ac.signal, { fetchImpl: d.fetchImpl, note: log });
+    }, ac.signal, { fetchImpl: d.fetchImpl, note: log, source: (id) => api.source(id) });
     if (r.cancelled) {
       log(`task ${task.id} cancelled`);
       return;

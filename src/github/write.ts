@@ -27,11 +27,12 @@ import { currentScope, JobEndedError, refuseEnded, scoped } from "../runner/job-
 import { resumedRun } from "../runner/resuming.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { filterSeq, forEachSeq } from "../async-seq.ts";
+import { filterSeq, mapSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
-import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, type WritePace } from "../data/control/index.ts";
+import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, type WritePace } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
+import { retryRows } from "../db/rows.ts";
 
 export { GITHUB_ACTIONS } from "./actions.ts";
 export { unclearWrite } from "./unsent.ts";
@@ -203,6 +204,8 @@ export type WriteBudget = {
    * Read from the audit rows at most once per PAUSE_CHECK_MS per key, so a write on a slot costs no statement of its own.
    */
   pausedFor(pace: { identity: string; owner: string }, now: number): Promise<number>;
+  /** Gives back a slot `take` gave for a write that was not begun (its effect was another run's). */
+  giveBack?(pace: WritePace): Promise<void>;
   release(): Promise<void>;
 };
 
@@ -284,6 +287,12 @@ export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget
     spoil(pace) {
       spoiled.add(`${pace.identity}\t${pace.owner}`);
     },
+    async giveBack(pace) {
+      const b = await keys.get(`${pace.identity}\t${pace.owner}`);
+      if (!b || b.used === 0) return;
+      b.used--;
+      if (pace.bulk && b.usedBulk > 0) b.usedBulk--;
+    },
     async pausedFor(pace, now) {
       const key = `${pace.identity}\t${pace.owner}`;
       let c = checked.get(key);
@@ -321,24 +330,51 @@ export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget
  * What the outbox gives the writes of one effect's send (withEffectSend): whether an earlier send of it may have reached GitHub
  * (src/effects/outbox.ts mayHaveSent; when not, no write looks for an earlier run's), the round's pacing budget, and `held`:
  * the final details of the writes the send made, which the outbox records in the write that settles the effect (writeHeld).
+ * `claim`: the effect's lease when the outbox left it to the send's first write (EffectClaim), taken in that write's audit row.
  */
-export type EffectSend = { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites };
-/** Writes finished but not yet recorded: each stays in flight (stopWrites waits for it) until releaseHeld. */
-export type HeldWrites = { id: number; details: Details }[];
+export type EffectSend = { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites; claim?: EffectClaim };
+
+/**
+ * An effect's lease that goes with the first audit row its send begins (beginWrite `claim`), so the claim and the row cost one round
+ * trip. `state`: "open" until a write takes it; "taken" once it is the send's; "lost" when another run had it first, and the write
+ * was not made (EffectClaimLostError).
+ */
+export type EffectClaim = { take: () => Promise<boolean>; state: "open" | "taken" | "lost" };
+
+/** A write not made because the effect it was for is another run's (EffectClaim "lost"). */
+export class EffectClaimLostError extends Error {}
+/**
+ * Writes finished but not yet recorded: each audit row stays in flight (stopWrites waits for it) until releaseHeld. A `record` is
+ * what the writer stores about its write once made (recordWithSettle), recorded in the same place as the audit rows.
+ */
+export type HeldWrites = ({ id: number; details: Details } | { record: () => Promise<void> })[];
 
 const sending = new AsyncLocalStorage<EffectSend>();
 
 /** Runs one effect's send with its context (EffectSend). */
 export const withEffectSend = <T>(ctx: EffectSend, fn: () => Promise<T>): Promise<T> => sending.run(ctx, fn);
 
-/** Records the held writes' final details, inside the caller's transaction: one statement each. releaseHeld follows once it commits. */
+/**
+ * Stores what a writer keeps about a GitHub write it made: in an effect's send (EffectSend) it is held for the outbox's settle
+ * and commits with it, in the same message; anywhere else it is written at once.
+ */
+export async function recordWithSettle(write: () => Promise<void>): Promise<void> {
+  const send = sending.getStore();
+  if (send) send.held.push({ record: write });
+  else await write();
+}
+
+/** Records the held writes, inside the caller's transaction: one statement each. releaseHeld follows once it commits. */
 export async function writeHeld(db: Db, held: HeldWrites): Promise<void> {
-  for (const h of held) await finishWrite(db, h.id, h.details);
+  for (const h of held) {
+    if ("record" in h) await h.record();
+    else await finishWrite(db, h.id, h.details);
+  }
 }
 
 /** The held writes are recorded: they leave the writes in flight. */
 export function releaseHeld(held: HeldWrites): void {
-  for (const h of held.splice(0)) untrack(h.id);
+  for (const h of held.splice(0)) if ("id" in h) untrack(h.id);
 }
 
 /**
@@ -349,11 +385,12 @@ export async function flushHeld(db: Db, held: HeldWrites): Promise<void> {
   let failure: { e: unknown } | undefined;
   for (const h of held.splice(0)) {
     try {
-      await finishWrite(db, h.id, h.details);
+      if ("record" in h) await h.record();
+      else await finishWrite(db, h.id, h.details);
     } catch (e) {
       failure ??= { e };
     } finally {
-      untrack(h.id);
+      if ("id" in h) untrack(h.id);
     }
   }
   if (failure) throw failure.e;
@@ -365,7 +402,7 @@ export async function flushHeld(db: Db, held: HeldWrites): Promise<void> {
  * again (WriteBudget.pausedFor), as another writer may have started one since. Any other write of a paced key is
  * added after counting the key's rows of the last hour under the key's lock; else it returns how long to wait before the window frees.
  */
-async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null; unpaced?: boolean } | { wait: number }> {
+async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null; unpaced?: boolean } | { wait: number } | { lost: true }> {
   const identity = String(details.identity ?? "");
   const owner = paceOwner(identity, target, ownerArg);
   const unpaced = !CONTENT_ACTIONS.has(action);
@@ -380,12 +417,27 @@ async function tryBegin(w: Writer, action: string, target: string, details: Deta
     if (wait > 0) return { wait };
   }
   if (pace && budget && await budget.take(pace, now)) {
-    const r = await beginWrite(w.db, { at, login: w.login, action, target, details: { ...details, paceOwner: owner }, pace: null });
+    const r = await withClaim((claim) => beginWrite(w.db, { at, login: w.login, action, target, details: { ...details, paceOwner: owner }, pace: null, ...(claim && { claim }) }));
+    if ("lost" in r) await budget.giveBack?.(pace);
     return "id" in r ? { id: r.id, paceOwner: owner } : r;
   }
-  const r = await beginWrite(w.db, { at, login: w.login, action, target, details, pace });
+  const r = await withClaim((claim) => beginWrite(w.db, { at, login: w.login, action, target, details, pace, ...(claim && { claim }) }));
   // An unpaced write keeps its key so a secondary-limit failure can still pause it (finish).
   return "id" in r && unpaced && !identity.startsWith("user:") ? { ...r, paceOwner: owner, unpaced } : r;
+}
+
+/**
+ * Runs a begin with the send's open effect claim (EffectClaim), if any, and records what became of it: lost when the begin says
+ * so, else taken (a begin that returned a wait committed the claim too).
+ */
+async function withClaim<R extends object>(begin: (claim?: () => Promise<boolean>) => Promise<R>): Promise<R> {
+  const c = sending.getStore()?.claim;
+  // A send whose effect is another run's makes no write at all, also when its writer goes on after the first refusal.
+  if (c?.state === "lost") throw new EffectClaimLostError("its effect is another run's");
+  if (c?.state !== "open") return await begin();
+  const r = await begin(c.take);
+  c.state = "lost" in r ? "lost" : "taken";
+  return r;
 }
 
 /** The running job's id, joined to the audit row so a write can be traced to its job. Absent outside a job. */
@@ -496,10 +548,72 @@ async function begin(w: Writer, action: string, target: string, details: Details
       track(id, r.paceOwner, r.unpaced);
       return id;
     }
+    if ("lost" in r) throw new EffectClaimLostError(`${action} on ${target}: its effect is another run's`);
     if (now - t0 + r.wait > PACE_MAX_WAIT_MS) throw new WritePacedError(`${String(details.identity)} on ${paceOwner(String(details.identity), target, owner) || "all owners"}`, r.wait);
     // The wait may outlast a stop's patience (stopWrites): the send's held writes are recorded first and leave the writes in flight.
     if (held?.length) await flushHeld(w.db, held);
     await sleep(r.wait);
+  }
+}
+
+/**
+ * begin() for writes of `action` made by one GitHub request, one row per target, added to `ids` as they are begun: an unpaced
+ * action's rows in one statement, any other's one by one. `beforePark` as begin's.
+ */
+async function beginMany(w: Writer, action: string, rows: readonly { target: string; details: Details }[], ids: number[], beforePark?: () => Promise<void>): Promise<void> {
+  const claim = sending.getStore()?.claim?.state;
+  if (rows.length < 2 || CONTENT_ACTIONS.has(action) || claim === "open" || claim === "lost") {
+    for (const r of rows) ids.push(await begin(w, action, r.target, r.details, undefined, beforePark));
+    return;
+  }
+  refuseEnded();
+  const g = gate();
+  g.owed = Math.max(0, g.owed - 1);
+  g.wake?.();
+  const held = sending.getStore()?.held;
+  const cleanup = async (): Promise<void> => {
+    if (held) await flushHeld(w.db, held);
+    await beforePark?.();
+  };
+  if (g.stoppedWhy !== null) return await park(cleanup);
+  const at = new Date((w.now ?? Date.now)()).toISOString();
+  const made = await beginWrites(w.db, rows.map((r) => ({ at, login: w.login, action, target: r.target, details: r.details })));
+  if (g.stoppedWhy !== null) return await park(async () => { await abandonWrites(w.db, made); await cleanup(); });
+  // Tracked as begin() tracks an unpaced write: its key kept, so a secondary-limit failure can still pause it.
+  made.forEach((id, k) => {
+    const identity = String(rows[k]!.details.identity ?? "");
+    const user = identity.startsWith("user:");
+    track(id, user ? null : paceOwner(identity, rows[k]!.target), !user);
+  });
+  ids.push(...made);
+}
+
+/** finish() of the rows of one GitHub request, recorded in one statement. */
+async function finishMany(w: Writer, rows: readonly { id: number; details: Details; error?: string }[]): Promise<void> {
+  const g = gate();
+  const send = sending.getStore();
+  const now: { id: number; details: Details }[] = [];
+  for (const r of rows) {
+    const d = r.error === undefined ? { ...r.details, state: "done" } : { ...r.details, state: "failed", error: r.error };
+    const f = g.inFlight.get(r.id);
+    const limited = f !== undefined && f.owner !== null && r.error !== undefined && SECONDARY_LIMIT.test(r.error);
+    const owner = f && (!f.unpaced || limited) ? f.owner : null;
+    const final = owner === null ? d : { ...d, paceOwner: owner };
+    if (send) {
+      if (limited && owner !== null) send.budget?.spoil({ identity: String(r.details.identity ?? ""), owner });
+      if (f && !limited) {
+        send.held.push({ id: r.id, details: final });
+        continue;
+      }
+    }
+    now.push({ id: r.id, details: final });
+  }
+  if (!now.length) return;
+  try {
+    await finishWrites(w.db, now);
+  } finally {
+    g.owed++;
+    for (const r of now) untrack(r.id);
   }
 }
 
@@ -681,6 +795,13 @@ async function unaudited(w: Writer, identity: string, action: string, target: st
     if (now - t0 + r.wait > PACE_MAX_WAIT_MS) throw new WritePacedError(`${identity} on ${owner || "all owners"}`, r.wait);
     await sleep(r.wait);
   }
+  // A write with no audit row takes the send's open effect claim on its own first.
+  const c = sending.getStore()?.claim;
+  if (c?.state === "lost") throw new EffectClaimLostError(`${action} on ${target}: its effect is another run's`);
+  if (c?.state === "open") {
+    c.state = await retryRows(w.db, () => w.db.write(() => c.take(), { rows: true })) ? "taken" : "lost";
+    if (c.state === "lost") throw new EffectClaimLostError(`${action} on ${target}: its effect is another run's`);
+  }
   effect("github-write");
   const r = await f();
   const bad = failure(r);
@@ -698,11 +819,13 @@ const CLOSE_ISSUE = `mutation($id: ID!) { closeIssue(input: { issueId: $id }) { 
 const CLOSE_ISSUE_AS = `mutation($id: ID!, $reason: IssueClosedStateReason!) { closeIssue(input: { issueId: $id, stateReason: $reason }) { clientMutationId } }`;
 const CLOSE_ISSUE_DUPLICATE = `mutation($id: ID!, $reason: IssueClosedStateReason!, $dup: ID!) { closeIssue(input: { issueId: $id, stateReason: $reason, duplicateIssueId: $dup }) { clientMutationId } }`;
 const CLOSE_PR = `mutation($id: ID!) { closePullRequest(input: { pullRequestId: $id }) { clientMutationId } }`;
+/** The item as an assignment left it, so the mirror can take the change without reading the item again (src/github/claim.ts). */
+const ASSIGNED = `assignable { ... on Issue { updatedAt assignees(first: 5) { nodes { login } } } ... on PullRequest { updatedAt assignees(first: 5) { nodes { login } } } }`;
 const ASSIGN = `mutation($id: ID!, $user: ID!) {
-  addAssigneesToAssignable(input: { assignableId: $id, assigneeIds: [$user] }) { clientMutationId }
+  addAssigneesToAssignable(input: { assignableId: $id, assigneeIds: [$user] }) { ${ASSIGNED} }
 }`;
 const UNASSIGN = `mutation($id: ID!, $user: ID!) {
-  removeAssigneesFromAssignable(input: { assignableId: $id, assigneeIds: [$user] }) { clientMutationId }
+  removeAssigneesFromAssignable(input: { assignableId: $id, assigneeIds: [$user] }) { ${ASSIGNED} }
 }`;
 const TRANSFER_ISSUE = `mutation($id: ID!, $repo: ID!) { transferIssue(input: { issueId: $id, repositoryId: $repo }) { issue { url number } } }`;
 const CREATE_LABEL = `mutation($input: CreateLabelInput!) { createLabel(input: $input) { label { id } } }`;
@@ -712,7 +835,9 @@ const DISMISS_REVIEW = `mutation($id: ID!, $message: String!) { dismissPullReque
 export function addLabelsMutation(count: number): string {
   const ks = Array.from({ length: count }, (_, k) => k);
   const decl = ks.flatMap((k) => [`$i${k}: ID!`, `$l${k}: [ID!]!`]);
-  const body = ks.map((k) => `m${k}: addLabelsToLabelable(input: {labelableId: $i${k}, labelIds: $l${k}}) { clientMutationId }`);
+  // The item as the write left it, so the mirror can take the change without reading the item again (src/labels/github.ts).
+  const after = "updatedAt labels(first: 100) { nodes { name } }";
+  const body = ks.map((k) => `m${k}: addLabelsToLabelable(input: {labelableId: $i${k}, labelIds: $l${k}}) { labelable { ... on Issue { ${after} } ... on PullRequest { ${after} } } }`);
   return `mutation(${decl.join(", ")}) { ${body.join("\n")} }`;
 }
 
@@ -750,16 +875,25 @@ export async function closeItem(w: Writer, g: Grant, q: Querier, item: ItemRef &
   }, () => (fellBack ? { reason: "NOT_PLANNED", requestedReason: "DUPLICATE", fallback: "GitHub rejected DUPLICATE" } : {}));
 }
 
-export async function assignTo(w: Writer, g: Grant, q: Querier, item: ItemRef, user: { id: string; login: string }, details: Details = {}): Promise<void> {
+/** The assignees and update time GitHub answered an assignment with; a field it did not give is null. */
+export type AssignApplied = { assignees: string[] | null; updatedAt: string | null };
+
+const assignedOf = (d: unknown, field: string): AssignApplied => {
+  const a = (d as Record<string, { assignable?: { updatedAt?: unknown; assignees?: { nodes?: ({ login?: unknown } | null)[] } } | null } | null> | null)?.[field]?.assignable;
+  const nodes = a?.assignees?.nodes;
+  return { assignees: Array.isArray(nodes) ? nodes.flatMap((x) => (typeof x?.login === "string" ? [x.login] : [])) : null, updatedAt: typeof a?.updatedAt === "string" ? a.updatedAt : null };
+};
+
+export async function assignTo(w: Writer, g: Grant, q: Querier, item: ItemRef, user: { id: string; login: string }, details: Details = {}): Promise<AssignApplied> {
   covers(g, item.repo, item.number);
   q = await laneQuery(w, g, q);
-  await recorded(w, idOf(w, g), "assign", refOf(item.repo, item.number), { ...details, assignee: user.login }, () => q.query(ASSIGN, { id: item.id, user: user.id }));
+  return assignedOf(await recorded(w, idOf(w, g), "assign", refOf(item.repo, item.number), { ...details, assignee: user.login }, () => q.query(ASSIGN, { id: item.id, user: user.id })), "addAssigneesToAssignable");
 }
 
-export async function unassignFrom(w: Writer, g: Grant, q: Querier, item: ItemRef, user: { id: string; login: string }, details: Details = {}): Promise<void> {
+export async function unassignFrom(w: Writer, g: Grant, q: Querier, item: ItemRef, user: { id: string; login: string }, details: Details = {}): Promise<AssignApplied> {
   covers(g, item.repo, item.number);
   q = await laneQuery(w, g, q);
-  await recorded(w, idOf(w, g), "unassign", refOf(item.repo, item.number), { ...details, assignee: user.login }, () => q.query(UNASSIGN, { id: item.id, user: user.id }));
+  return assignedOf(await recorded(w, idOf(w, g), "unassign", refOf(item.repo, item.number), { ...details, assignee: user.login }, () => q.query(UNASSIGN, { id: item.id, user: user.id })), "removeAssigneesFromAssignable");
 }
 
 export async function transferIssue(w: Writer, g: Grant, gTo: Grant, q: Querier, item: ItemRef, to: { repo: string; id: string }, details: Details = {}): Promise<string> {
@@ -803,8 +937,11 @@ export async function createLabel(w: Writer, g: GuardedRepo, q: Querier, repo: s
 
 export type LabelWrite = { number: number; id: string; labelIds: string[]; names: string[]; /** The guard that let this item's labels through (an item grant, or the repo grant of a conversation card). */ g: GuardedItem | GuardedRepo };
 
-/** Adds labels to several items in one request. One row per item: labelled with the names, or the failure. Returns the numbers that succeeded. */
-export async function addLabels(w: Writer, q: Querier, repo: string, items: LabelWrite[], retry: Retry = direct, details: Details = {}): Promise<number[]> {
+/** An item whose labels were added, with its labels and update time as GitHub answered the write (null when it gave none). */
+export type LabelApplied = { number: number; labels: string[] | null; updatedAt: string | null };
+
+/** Adds labels to several items in one request. One row per item: labelled with the names, or the failure. Returns the items that succeeded. */
+export async function addLabels(w: Writer, q: Querier, repo: string, items: LabelWrite[], retry: Retry = direct, details: Details = {}): Promise<LabelApplied[]> {
   for (const it of items) covers(it.g, repo, it.number);
   // Items of different lanes go out in separate requests, each with its own token.
   const app = await filterSeq(items, async (it) => await inAppLane(w, it.g));
@@ -822,9 +959,10 @@ export async function addLabels(w: Writer, q: Querier, repo: string, items: Labe
     for (const id of ids) untrack(id);
     await abandonWrites(w.db, ids);
   };
+  const dets = await mapSeq(items, det);
   try {
     effect("github-write");
-    for (const it of items) ids.push(await begin(w, "labels-apply", refOf(repo, it.number), await det(it), undefined, unsent));
+    await beginMany(w, "labels-apply", items.map((it, k) => ({ target: refOf(repo, it.number), details: dets[k]! })), ids, unsent);
   } catch (e) {
     await unsent();
     throw e;
@@ -834,22 +972,35 @@ export async function addLabels(w: Writer, q: Querier, repo: string, items: Labe
     d = await retry(() => q.query(addLabelsMutation(items.length), vars));
   } catch (e) {
     const msg = oneLine(String((e as Error).message ?? e));
-    await forEachSeq(items, async (it, k) => await finish(w, ids[k]!, await det(it), msg, k === items.length - 1));
+    await finishMany(w, items.map((_, k) => ({ id: ids[k]!, details: dets[k]!, error: msg })));
     throw e;
   }
-  const done: number[] = [];
-  await forEachSeq(items, async (it, k) => {
-    if (d && d[`m${k}`] !== null && d[`m${k}`] !== undefined) {
-      done.push(it.number);
-      await finish(w, ids[k]!, await det(it), undefined, k === items.length - 1);
-    } else await finish(w, ids[k]!, await det(it), "GitHub did not apply the labels", k === items.length - 1);
+  const done: LabelApplied[] = [];
+  const ends: { id: number; details: Details; error?: string }[] = [];
+  items.forEach((it, k) => {
+    const m = d?.[`m${k}`] as { labelable?: { updatedAt?: unknown; labels?: { nodes?: ({ name?: unknown } | null)[] } } | null } | null | undefined;
+    if (m !== null && m !== undefined) {
+      const l = m.labelable;
+      done.push({ number: it.number, labels: Array.isArray(l?.labels?.nodes) ? l.labels.nodes.flatMap((x) => (typeof x?.name === "string" ? [x.name] : [])) : null, updatedAt: typeof l?.updatedAt === "string" ? l.updatedAt : null });
+      ends.push({ id: ids[k]!, details: dets[k]! });
+    } else ends.push({ id: ids[k]!, details: dets[k]!, error: "GitHub did not apply the labels" });
   });
+  await finishMany(w, ends);
   return done;
 }
 
 // ---- gh commands -------------------------------------------------------------
 
 const GH_URL = /https:\/\/github\.com\/\S+/;
+
+/** The page URL of what a gh write made: the `html_url` of an API answer, else the URL gh printed. */
+const urlOf = (stdout: string): string | undefined => {
+  try {
+    const u = (JSON.parse(stdout) as { html_url?: unknown } | null)?.html_url;
+    if (typeof u === "string") return u;
+  } catch { /* not JSON */ }
+  return stdout.match(GH_URL)?.[0];
+};
 
 /** The result of a gh write the job made before it resumed: success, with the URL gh printed. */
 const ghReplay = (d: Details): ExecResult => ({ code: 0, stdout: typeof d.url === "string" ? `${d.url}\n` : "", stderr: "" });
@@ -867,19 +1018,47 @@ async function viaGh(w: Writer, identity: string | Promise<string>, exec: Exec, 
     const legacy = await identity === "legacy";
     return exec("gh", args, input === undefined && !legacy ? undefined : { ...(input === undefined ? {} : { input }), ...(legacy ? { inherit: true } : {}) });
   },
-    (r) => ({ url: r.stdout.match(GH_URL)?.[0] }),
+    (r) => ({ url: urlOf(r.stdout) }),
     (r) => (r.code === 0 ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`),
     once === undefined ? undefined : typeof once === "string" ? { key: once, replay: ghReplay } : { ...once, replay: ghReplay });
 }
 
-/** `action` is the audit action of the caller's stage. */
-export async function ghComment(w: Writer, g: CommentGrant, exec: Exec, action: string, o: { repo: string; number: number; pr: boolean }, note: Note, text: string, details: Details = {}): Promise<ExecResult> {
+/**
+ * `action` is the audit action of the caller's stage. With `stored` the comment is posted through the REST API, so `stdout` is the
+ * comment as GitHub stored it (JSON), and `before` is the item's update time read just before the post (null when that read
+ * failed or the write was made by an earlier run), for the mirror (src/prstatus/write.ts).
+ */
+export async function ghComment(w: Writer, g: CommentGrant, exec: Exec, action: string, o: { repo: string; number: number; pr: boolean; stored?: boolean }, note: Note, text: string, details: Details = {}): Promise<ExecResult & { before?: string | null }> {
   covers(g, o.repo, o.number);
   exec = await laneExec(w, g, exec);
   const body = posted(note, text);
-  return viaGh(w, idOf(w, g), exec, action, refOf(o.repo, o.number), { ...details, text: body },
-    [o.pr ? "pr" : "issue", "comment", String(o.number), "--repo", `${slugOf(o.repo)}`, "--body-file", "-"], body,
+  let before: string | null = null;
+  const lane = exec;
+  const post: Exec = !o.stored ? exec : async (cmd, args, opts) => {
+    const r = await lane("gh", ["api", `repos/${slugOf(o.repo)}/issues/${o.number}`, "--jq", ".updated_at"], opts?.inherit ? { inherit: true } : undefined);
+    before = r.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+    return lane(cmd, args, opts);
+  };
+  const r = await viaGh(w, idOf(w, g), post, action, refOf(o.repo, o.number), { ...details, text: body },
+    o.stored ? ["api", "-X", "POST", `repos/${slugOf(o.repo)}/issues/${o.number}/comments`, "-F", "body=@-"] : [o.pr ? "pr" : "issue", "comment", String(o.number), "--repo", `${slugOf(o.repo)}`, "--body-file", "-"], body,
     { key: onceKey(body, ...answered(details)), lasting: answersOne(details), find: async (since, taken) => { const url = await commentMade(ghRead(exec), { repo: o.repo, number: o.number, body, since, mine: await byUs(w.db), taken }); return url === null ? null : { url }; } });
+  return o.stored ? { ...r, before } : r;
+}
+
+/**
+ * Posts a review that ran on its author's own restricted Task Runner as that author (src/remote/restricted.ts): only under a grant
+ * made as the author (`user:<login>`) and only on the user transport the caller supplies (`userExec`: the author's GitHub App user
+ * token as GH_TOKEN and none of the box's or the app's, src/github/user-lane.ts laneOf), never the app's or the box account's, under
+ * either GitHub identity. Refused, unsent, without one. The audit row records the author's identity.
+ */
+export async function ghOwnReview(w: Writer, g: CommentGrant, userExec: Exec | null, action: string, o: { repo: string; number: number; pr: boolean }, note: Note, text: string, details: Details = {}): Promise<ExecResult> {
+  covers(g, o.repo, o.number);
+  const identity = identityFor(g, "own-review");
+  if (!identity.startsWith("user:")) throw markUnsent(new Error(`${o.repo}#${o.number}: a review run on its author's Task Runner is posted only as its author`));
+  if (!userExec) throw markUnsent(new Error(`${o.repo}#${o.number}: no posting authorization of ${identity.slice(5)}`));
+  const body = posted(note, text);
+  return viaGh(w, identity, userExec, action, refOf(o.repo, o.number), { ...details, text: body },
+    [o.pr ? "pr" : "issue", "comment", String(o.number), "--repo", `${slugOf(o.repo)}`, "--body-file", "-"], body);
 }
 
 /** Replaces the body of a comment we posted (`commentId` is the number in its `#issuecomment-` URL). */
@@ -1154,11 +1333,24 @@ export async function labelBotIssue(w: Writer, g: GuardedFiling, exec: Exec, o: 
   }
 }
 
-/** Approves one Actions run that waits for a maintainer's approval (a run from an outside contributor's PR). */
+/** GitHub's answer for a run that waits for no approval any more. */
+export const NOT_WAITING = /not waiting for approval/i;
+const NOT_WAITING_ANSWER = "not waiting for approval";
+
+/**
+ * Approves one Actions run that waits for a maintainer's approval (a run from an outside contributor's PR). GitHub's answer that the run
+ * waits for no approval is returned as GitHub gave it (a non-zero exit) and audited as an answered write, with `answer` in its details:
+ * asking again gets the same answer, so it is no failed write.
+ */
 export async function ghApproveRun(w: Writer, exec: Exec, g: Guarded<"approve-ci">, runId: number, details: Details = {}): Promise<ExecResult> {
   exec = await laneExec(w, g, exec);
-  return viaGh(w, idOf(w, g), exec, "ci-run-approve", refOf(g.repo, g.number), { ...details, run: runId },
-    ["api", "-X", "POST", `repos/${slugOf(g.repo)}/actions/runs/${runId}/approve`], undefined, onceKey(runId));
+  const identity = idOf(w, g);
+  const notWaiting = (r: ExecResult): boolean => r.code !== 0 && NOT_WAITING.test(`${r.stderr} ${r.stdout}`);
+  return recorded(w, identity, "ci-run-approve", refOf(g.repo, g.number), { ...details, run: runId },
+    async () => exec("gh", ["api", "-X", "POST", `repos/${slugOf(g.repo)}/actions/runs/${runId}/approve`], await identity === "legacy" ? { inherit: true } : undefined),
+    (r) => (notWaiting(r) ? { answer: NOT_WAITING_ANSWER } : { url: urlOf(r.stdout) }),
+    (r) => (r.code === 0 || notWaiting(r) ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`),
+    { key: onceKey(runId), replay: (d) => (d.answer === NOT_WAITING_ANSWER ? { code: 1, stdout: "", stderr: NOT_WAITING_ANSWER } : ghReplay(d)) });
 }
 
 /**
@@ -1210,28 +1402,39 @@ const RUN_OPEN = new Set(["queued", "in_progress", "waiting", "requested", "pend
 /** What a cancel of a run that had already completed gives: nothing was left to cancel. */
 const COMPLETED: ExecResult = { code: 0, stdout: "completed", stderr: "" };
 
+/** What a cancel of a run GitHub has not queued yet gives: nothing can be cancelled yet. */
+const NOT_QUEUED: ExecResult = { code: 0, stdout: "not queued", stderr: "" };
+
 /**
  * Cancels one workflow run, made once per job (`ci-cancel`, keyed by the run). A run that ended between the read and the cancel
  * counts as done, recorded with `completed: true` and no error; `completed` says so. GitHub answers that race with HTTP 409 in one of
- * two wordings: "Cannot cancel a workflow run that is completed" or "Cannot cancel a workflow run that is not in progress". Every other
- * failure is recorded as failed.
+ * two wordings: "Cannot cancel a workflow run that is completed" or "Cannot cancel a workflow run that is not in progress". A run GitHub
+ * has not queued yet ("Cannot cancel a workflow run that has not been queued yet") is also not a failure, recorded with `notQueued: true`,
+ * no error, and no `writeKey` so a resumed run of the same job tries cancelling it again rather than replaying `notQueued`; `notQueued`
+ * says so. Every other failure is recorded as failed.
  */
-async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: string; target: string; runId: number; head: string }, details: Details): Promise<{ r: ExecResult; completed: boolean }> {
+async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: string; target: string; runId: number; head: string }, details: Details): Promise<{ r: ExecResult; completed: boolean; notQueued: boolean }> {
   const r = await recorded(w, identity, "ci-cancel", o.target, { ...details, run: o.runId, head: o.head },
     async () => {
       const x = await exec("gh", ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${o.runId}/cancel`], identity === "legacy" ? { inherit: true } : undefined);
-      return x.code !== 0 && httpStatus(x) === 409 && /completed|not in progress/i.test(`${x.stderr} ${x.stdout}`) ? COMPLETED : x;
+      if (x.code !== 0 && httpStatus(x) === 409) {
+        const msg = `${x.stderr} ${x.stdout}`;
+        if (/completed|not in progress/i.test(msg)) return COMPLETED;
+        if (/has not been queued/i.test(msg)) return NOT_QUEUED;
+      }
+      return x;
     },
-    (x) => (x === COMPLETED ? { completed: true } : {}),
+    (x) => (x === COMPLETED ? { completed: true } : x === NOT_QUEUED ? { notQueued: true, writeKey: undefined } : {}),
     (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
     { key: onceKey("cancel", o.runId), replay: (d) => (d.completed === true ? COMPLETED : ghReplay(d)) });
-  return { r, completed: r === COMPLETED };
+  return { r, completed: r === COMPLETED, notQueued: r === NOT_QUEUED };
 }
 
 /**
  * Cancels the workflow runs still open at the tip of one of AutoCraft's own batches that ended (a superseded or closed car): its CI no
  * longer decides anything. Part of the close-own cleanup, so a close-own grant makes it too. A run waiting for a maintainer's approval
- * uses no runner and is left alone. A run that completed before its cancel counts as done and is not in `cancelled`.
+ * uses no runner and is left alone. A run that completed before its cancel or has not been queued yet is not a failure and is not in
+ * `cancelled` (the retry loop in `src/merge/train/failure.ts` retries unqueued runs on a later pass; one-shot cleanups leave them alone).
  */
 export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: number; repo: string; commit_sha: string }, details: Details = {}): Promise<{ cancelled: number[] } | { off: ExecResult }> {
   covers(g, b.repo, undefined, { closeOwn: true });
@@ -1251,7 +1454,7 @@ export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: 
   const cancelled: number[] = [];
   for (const run of open) {
     const c = await cancelRun(w, identity, exec, { repo: o.repo, target: `${o.repo}:${o.head.slice(0, 8)}`, runId: run.id, head: o.head }, details);
-    if (c.completed) continue;
+    if (c.completed || c.notQueued) continue;
     if (c.r.code !== 0) return { off: c.r };
     cancelled.push(run.id);
   }
@@ -1262,8 +1465,9 @@ export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: 
  * Restarts CI at a PR's head commit that never reported a check (design 5.1): each first-attempt workflow run still open is
  * cancelled, and each first-attempt run that ended cancelled is rerun in full, once (the rerun is attempt 2, which a later call
  * leaves alone). A run that completed before its cancel counts as done: it is not in `cancelled`, and it is rerun only if it
- * ended cancelled. A run whose cancel has not ended yet is left in `waiting`: the caller sends again. Runs waiting for a
- * maintainer's approval are left to the fork-run approval.
+ * ended cancelled. A run GitHub has not queued yet is also not a failure: it is not in `cancelled`, and if still open on the
+ * follow-up read it goes into `waiting`. A run whose cancel has not ended yet is left in `waiting`: the caller sends again. Runs
+ * waiting for a maintainer's approval are left to the fork-run approval.
  */
 export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, details: Details = {}): Promise<{ runs: number; cancelled: number[]; rerun: number[]; waiting: number[] } | { off: ExecResult }> {
   exec = await laneExec(w, g, exec);
@@ -1283,7 +1487,7 @@ export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, 
   for (const run of first.filter((x) => RUN_OPEN.has(x.status))) {
     const c = await cancelRun(w, identity, exec, { repo: g.repo, target: refOf(g.repo, g.number), runId: run.id, head: g.head }, details);
     asked = true;
-    if (c.completed) continue;
+    if (c.completed || c.notQueued) continue;
     if (c.r.code !== 0) return { off: c.r };
     cancelled.push(run.id);
   }

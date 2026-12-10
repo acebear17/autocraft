@@ -10,6 +10,7 @@ import { scopeToTracked } from "../src/repos.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { startServer } from "../src/dash/server/index.ts";
+import { TokenBucket } from "../src/dash/server/limits.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { toBlob } from "../src/embed/store.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -46,10 +47,12 @@ before(async () => {
   await addLogin(db, "cli", "maint", "maintainer", null);
   await addLogin(db, "cli", "chatty", "maintainer", null);
   await addLogin(db, "cli", "pal", "maintainer", null);
+  await addLogin(db, "cli", "batcher", "maintainer", null);
   await scopeToTracked(db);
   const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: dbFile, AUTOCRAFT_DEV_PERMS: permsFile });
   const routes = apiRoutes({ embedder: { id: "test", dim: 2, embed: async (texts) => texts.map(() => new Float32Array([1, 0])) } });
-  const s = await startServer({ config, db, provider: new FakeProvider(permsFile), routes });
+  // A command-item budget that does not refill while the tests run, so a refusal does not depend on how long they take.
+  const s = await startServer({ config, db, provider: new FakeProvider(permsFile), routes, commandItems: new TokenBucket(200, 1e-6) });
   base = s.url;
   close = s.close;
 });
@@ -170,5 +173,21 @@ describe("api", () => {
     }
     const same = await pal.req("POST", "/api/v2/request", { body: { text: "same origin" }, headers: { origin: base } });
     assert.equal(same.status, 200);
+  });
+
+  test("selected rows spend the login's command-item budget before anything is applied", async () => {
+    const batcher = await signedIn("batcher");
+    const one = { repo: "photocraft", number: 1 };
+    const stateOf = async () => await db.all(db.k.selectFrom("item_state").select(["state", "updated_at"]).where("repo", "=", "photocraft").where("number", "=", 1));
+    const eventsOf = async () => (await batcher.get<{ entries: unknown[] }>("/api/v2/items/photocraft/1/events")).entries.length;
+    const before = { state: await stateOf(), events: await eventsOf() };
+    // A full batch, refused by visibility, still spends its items.
+    const many = Array.from({ length: 200 }, (_, i) => ({ repo: "untracked-repo", number: i + 1 }));
+    assert.equal((await batcher.req("POST", "/api/v2/request", { body: { text: "hold", items: many } })).status, 404);
+    const refused = await batcher.req("POST", "/api/v2/request", { body: { text: "hold", items: [one] } });
+    assert.equal(refused.status, 429);
+    assert.ok(Number(refused.headers.get("retry-after")) > 0, "it says how long to wait");
+    assert.match(((await refused.json()) as { error: string }).error, /wait \d+ seconds/);
+    assert.deepEqual({ state: await stateOf(), events: await eventsOf() }, before, "the refused request applies nothing");
   });
 });

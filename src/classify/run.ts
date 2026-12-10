@@ -5,9 +5,9 @@ import { basename } from "node:path";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { loadLiveConfig } from "../data/control/index.ts";
 import { askJevCloudflare, jevCloudflareConfig } from "../agents/jev-cloudflare.ts";
-import { JEV_UNREADABLE_SUMMARY, jevAvailable, jevEnv, jevFailure, markJevUnavailable, markJevUnreadable, markJevWorking, jevStatus } from "../agents/jev.ts";
-import { allocation, itemRepos, NoTakerError, poolRoom, repoBatches, runAsUnit, type PoolRoom, type PoolUnit, startJevRun, isHalt } from "../agents/call.ts";
-import { finishRun } from "../agents/runs.ts";
+import { JEV_UNREADABLE_SUMMARY, jevAvailable, jevEnv, jevFailure, jevRateLimitedUntil, jevRateLimitLine, jevRetryAfterMs, markJevRateLimited, markJevUnavailable, markJevUnreadable, markJevWorking, jevStatus } from "../agents/jev.ts";
+import { allocation, itemRepos, NoTakerError, poolRoom, repoBatches, runAsUnit, type PoolRoom, type PoolUnit, stepOf, isHalt } from "../agents/call.ts";
+import { finishRun, inRound, recordRun, takeRound, writeRuns, type RunRecord } from "../agents/runs.ts";
 import { fixTurnMessage, mergeFixFields, needsFixTurn, type Lint, type LintProblem } from "../replylint.ts";
 import { scrubError } from "../agents/text.ts";
 import { hasFixedCredential, scrub } from "../runner/scrub.ts";
@@ -613,32 +613,51 @@ async function askRemote<K extends ClaudePromptId>(id: K, model: string, input: 
  */
 export async function askJev(id: JevPromptId, item: Item | DupePair | DupeAsk | { ref: string }, db: Db, given?: { body: string; version: string }, perCallUsage = true): Promise<Proc> {
   effect("model-call", id);
+  // While Jev's rate-limit wait runs no request goes out, whichever step asks: the call ends as a 429 would, and the caller holds
+  // or fails it as it does a 429, without spending the limit again or recording a run.
+  const limited = await jevRateLimitedUntil(db);
+  if (limited !== null) return { code: 1, stdout: "", stderr: `API error status=429: not sent, ${jevRateLimitLine(limited)}` };
   if (!given) await ensurePrompts(db);
   const body = given?.body ?? renderJev(id, item as Item | DupeAsk), version = given?.version ?? promptVersion(id);
-  const runId = await startJevRun(db, { promptId: id, promptVersion: version, provider: "jev", model: "jev", items: refsOf([item]), prompt: body });
   const start = now();
+  let r: Proc, callEnded: string | undefined;
+  // The run is recorded once the call ended, with its usage, in the round's write (src/agents/runs.ts inRound) or in one of its own.
+  const record = async (end: RunRecord["end"], usage?: Usage, readBack = false): Promise<void> => {
+    const stage = id.split(".")[0]!, ended = callEnded ?? now();
+    await recordRun(db, {
+      start: { ...stepOf(id), promptId: id, promptVersion: version, provider: "jev", model: "jev", items: refsOf([item]), prompt: body }, startedAt: start, endedAt: ended, end,
+      ...(usage && { usage: { runId: null, agent: "jev", stage, model: JEV_PROMPTS[id].models[0]!, items: 1, u: usage, start, end: ended } }),
+    }, { now: readBack });
+  };
   try {
     const cf = jevCloudflareConfig();
     const timeoutMs = JEV_PROMPTS[id].limits.timeoutSeconds * 1000;
-    const r = cf ? await askJevCloudflare(cf, body, timeoutMs) : await runner("jev", JEV_ARGS, body, undefined, timeoutMs, jevEnv(), undefined, true);
-    let tokens: { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined;
-    try {
-      const j = JSON.parse(r.stdout) as { usage?: { input_tokens?: number; output_tokens?: number } };
-      if (j.usage) tokens = { input: j.usage.input_tokens ?? 0, output: j.usage.output_tokens ?? 0, cacheRead: 0, cacheWrite: 0 };
-    } catch { /* the caller reports an unreadable answer */ }
-    // A step that sums its retries into one row (usage option of runModelStep) saves nothing here.
-    if (tokens && perCallUsage) await saveUsage(db, String(runId), "jev", id.split(".")[0]!, JEV_PROMPTS[id].models[0]!, 1, { ...tokens, cost: tokens.input * JEV_USD_PER_INPUT_TOKEN }, start, now());
-    const outage = jevFailure(r);
-    if (outage) await markJevUnavailable(db, outage.kind, outage.reason);
-    else if (r.code === 0 && tokens) await markJevWorking(db, Date.parse(start));
-    if (r.code === 0 && tokens) await finishRun(db, runId, { state: "done", tokens, costUsd: tokens.input * JEV_USD_PER_INPUT_TOKEN, summary: "answered", output: r.stdout });
-    else await finishRun(db, runId, { state: "failed", error: scrubError(`${exitClass(r.code)} ${r.stderr}`), summary: r.code === 0 ? JEV_UNREADABLE_SUMMARY : exitClass(r.code), output: r.stdout });
-    if (r.code === 0 && !tokens) await markJevUnreadable(db);
-    return r;
+    r = cf ? await askJevCloudflare(cf, body, timeoutMs) : await runner("jev", JEV_ARGS, body, undefined, timeoutMs, jevEnv(), undefined, true);
+    callEnded = now();
   } catch (e) {
-    await finishRun(db, runId, { state: "failed", error: scrubError(String((e as Error).message ?? e)), summary: "failed before the call" });
+    await record({ state: "failed", error: scrubError(String((e as Error).message ?? e)), summary: "failed before the call" });
     throw e;
   }
+  let tokens: { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined;
+  try {
+    const j = JSON.parse(r.stdout) as { usage?: { input_tokens?: number; output_tokens?: number } };
+    if (j.usage) tokens = { input: j.usage.input_tokens ?? 0, output: j.usage.output_tokens ?? 0, cacheRead: 0, cacheWrite: 0 };
+  } catch { /* the caller reports an unreadable answer */ }
+  const outage = jevFailure(r);
+  if (outage) await markJevUnavailable(db, outage.kind, outage.reason);
+  else if (r.code === 0 && tokens) await markJevWorking(db, Date.parse(start));
+  // A rate limit is a timed wait, not an outage (src/agents/jev.ts).
+  else if (jevStatus(r.stderr) === "429") await markJevRateLimited(db, jevRetryAfterMs(r.stderr));
+  // A step that sums its retries into one row (usage option of runModelStep) saves no usage here.
+  const usage = tokens && perCallUsage ? { ...tokens, cost: tokens.input * JEV_USD_PER_INPUT_TOKEN } : undefined;
+  if (r.code === 0 && tokens) await record({ state: "done", tokens, costUsd: tokens.input * JEV_USD_PER_INPUT_TOKEN, summary: "answered", output: r.stdout }, usage);
+  else {
+    // An unreadable answer is counted from the stored runs (markJevUnreadable), so it is written before they are read.
+    const unreadable = r.code === 0 && !tokens;
+    await record({ state: "failed", error: scrubError(`${exitClass(r.code)} ${r.stderr}`), summary: r.code === 0 ? JEV_UNREADABLE_SUMMARY : exitClass(r.code), output: r.stdout }, usage, unreadable);
+    if (unreadable) await markJevUnreadable(db);
+  }
+  return r;
 }
 
 export const add = (a: Usage, b: Usage): Usage => {
@@ -672,8 +691,11 @@ export async function runHaiku(db: Db, runId: string, items: Item[], batchSize =
  */
 /** Answers of the extra questions a chunk's classify requests carried (renderClassifyJev), by ref; only valid ones. */
 export type JevExtraAnswers = { impact: Map<string, JevImpact>; area: Map<string, AreaAnswer> };
-/** `statuses`: the API statuses of the chunk's calls that were not OK, with their counts. */
-export type JevRun = { saved: Set<string>; statuses: Map<string, number> } & JevExtraAnswers;
+/**
+ * `statuses`: the API statuses of the chunk's calls that were not OK, with their counts. `limited`: the items left without an
+ * answer because Jev rate-limited the chunk (a 429, or a wait already running); no jev_failed row is written for them.
+ */
+export type JevRun = { saved: Set<string>; statuses: Map<string, number>; limited: Item[] } & JevExtraAnswers;
 
 /**
  * The usage row of a classify request split into one row per step it asked for, each step's share in proportion to the length of
@@ -705,40 +727,59 @@ function splitUsage(row: UsageRow, item: Item, extra: ClassifyExtras, a: Classif
  * Jev classifies `items`, one request per item. `extras`: the questions of priority.jev and areas.jev due for an item, asked in
  * the same request; their valid answers are returned for the caller to settle and store, and the request's usage is split over
  * the steps (splitUsage). `keepEarlier`: usage rows of an earlier pass under the same names are renamed, so their cost stays on
- * record. The chunk's usage and verdicts are stored in one transaction.
+ * record. The chunk's usage and verdicts are stored in one transaction. Once a call gets status 429 (or when a rate-limit wait
+ * already runs) no further call or retry starts: the items without an answer are returned in `limited`, with no jev_failed row, so
+ * they stay due for Jev and the priority step's hold stays.
  */
 export async function runJev(db: Db, runId: string, items: Item[], width?: number, hashes?: ReadonlyMap<string, string>, extras?: ReadonlyMap<string, ClassifyExtras>, o: { keepEarlier?: boolean } = {}): Promise<JevRun> {
   if (width === undefined) width = (await loadLiveConfig(db)).jevParallel;
   // Read once per chunk; a failed call reads it again, since a call that fails is how an outage shows.
   let up = await jevAvailable(db);
+  let limited = await jevRateLimitedUntil(db) !== null;
   const sinkUsage: UsageRow[] = [], verdicts: { v: Verdict; hash?: string }[] = [], failed: JevFailed[] = [];
-  const out: JevRun = { saved: new Set(), impact: new Map(), area: new Map(), statuses: new Map() };
-  try {
-    await pool(items.map((item) => async () => {
-      // Once a call shows Jev is unavailable, the items still waiting are left for Haiku.
-      if (!up) return;
-      const ref = refOf(item), extra = extras?.get(ref) ?? {};
-      const mine: UsageRow[] = [];
-      const r = await runModelStep(db, CLASSIFY_JEV, { item, ...extra }, { onJevProc: (p) => { const s = jevStatus(p.stderr); if (s !== null) out.statuses.set(s, (out.statuses.get(s) ?? 0) + 1); }, available: async () => up, usage: { run: runId, agent: `jev-${ref}`, stage: "classify", sink: mine, items: (ok) => (ok ? 1 : 0), withoutUsage: true, skipWhen: async (x) => !x.ok && !(up = await jevAvailable(db)) } });
-      for (const row of mine) sinkUsage.push(...splitUsage(row, item, extra, r.ok ? r.value : null));
-      if (r.ok) {
-        verdicts.push({ v: r.value.verdict, ...(hashes?.has(ref) && { hash: hashes.get(ref)! }) });
-        if (r.value.impact) out.impact.set(ref, r.value.impact);
-        if (r.value.area) out.area.set(ref, r.value.area);
-      } else if (up = await jevAvailable(db)) {
-        console.error(`jev: no valid answer for ${ref}`);
-        if (hashes?.has(ref)) failed.push({ repo: item.repo, number: item.number, hash: hashes.get(ref)! });
-      }
-    }), width);
-  } finally {
-    const kept = await db.write(async () => {
-      if (o.keepEarlier) await keepEarlierUsage(db, runId, sinkUsage.map((r) => r.agent));
-      await recordUsage(db, sinkUsage);
-      return await saveJevChunk(db, { verdicts: verdictRows("jev", runId, verdicts), failed });
-    });
-    out.saved = kept.stored;
-    // Thrown after the commit, so one verdict that cannot be stored costs neither the others nor the usage of calls already paid for.
-    if (kept.error !== undefined) throw kept.error;
-  }
-  return out;
+  const out: JevRun = { saved: new Set(), impact: new Map(), area: new Map(), statuses: new Map(), limited: [] };
+  const onJevProc = (p: { stderr: string }): void => {
+    const s = jevStatus(p.stderr);
+    if (s === null) return;
+    out.statuses.set(s, (out.statuses.get(s) ?? 0) + 1);
+    if (s === "429") limited = true;
+  };
+  // The chunk's calls are one round: their runs are written with its usage and verdicts.
+  return await inRound(db, async () => {
+    try {
+      await pool(items.map((item) => async () => {
+        // Once a call shows Jev is unavailable, the items still waiting are left for Haiku.
+        if (!up) return;
+        // Once Jev rate-limits the chunk, the items still waiting are left for Jev after the wait.
+        if (limited) { out.limited.push(item); return; }
+        const ref = refOf(item), extra = extras?.get(ref) ?? {};
+        const mine: UsageRow[] = [];
+        // Only this item's own 429 drops its usage row: a call of the chunk that was billed but gave no valid verdict keeps its row.
+        let rateLimited = false;
+        const r = await runModelStep(db, CLASSIFY_JEV, { item, ...extra }, { onJevProc: (p) => { onJevProc(p); if (jevStatus(p.stderr) === "429") rateLimited = true; }, available: async () => up && !limited, usage: { run: runId, agent: `jev-${ref}`, stage: "classify", sink: mine, items: (ok) => (ok ? 1 : 0), withoutUsage: true, skipWhen: async (x) => !x.ok && (rateLimited || !(up = await jevAvailable(db))) } });
+        for (const row of mine) sinkUsage.push(...splitUsage(row, item, extra, r.ok ? r.value : null));
+        if (r.ok) {
+          verdicts.push({ v: r.value.verdict, ...(hashes?.has(ref) && { hash: hashes.get(ref)! }) });
+          if (r.value.impact) out.impact.set(ref, r.value.impact);
+          if (r.value.area) out.area.set(ref, r.value.area);
+        } else if (limited) out.limited.push(item);
+        else if (up = await jevAvailable(db)) {
+          console.error(`jev: no valid answer for ${ref}`);
+          if (hashes?.has(ref)) failed.push({ repo: item.repo, number: item.number, hash: hashes.get(ref)! });
+        }
+      }), width);
+    } finally {
+      const runs = await takeRound(db);
+      const kept = await db.write(async () => {
+        await writeRuns(db, runs);
+        if (o.keepEarlier) await keepEarlierUsage(db, runId, sinkUsage.map((r) => r.agent));
+        await recordUsage(db, sinkUsage);
+        return await saveJevChunk(db, { verdicts: verdictRows("jev", runId, verdicts), failed });
+      });
+      out.saved = kept.stored;
+      // Thrown after the commit, so one verdict that cannot be stored costs neither the others nor the usage of calls already paid for.
+      if (kept.error !== undefined) throw kept.error;
+    }
+    return out;
+  });
 }

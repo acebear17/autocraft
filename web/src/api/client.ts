@@ -222,6 +222,11 @@ export interface Api {
   discord: {
     setup(): Promise<DiscordSetup>;
     setChannel(channelId: string, watched: boolean): Promise<DiscordSetup>;
+    setChannelReview(channelId: string, review: boolean): Promise<DiscordSetup>;
+    /** Allows or stops `/autocraft runner` (connecting restricted Task Runners) in a channel. */
+    setChannelRunner(channelId: string, runner: boolean): Promise<DiscordSetup>;
+    /** Sets the roles of a server that allow connecting a restricted Task Runner (none: nobody can). */
+    setRunnerRoles(guildId: string, roleIds: string[]): Promise<DiscordSetup>;
     setChannelRepo(channelId: string, repo: string | null): Promise<DiscordSetup>;
     setContact(contact: string): Promise<DiscordSetup>;
     setReact(on: boolean): Promise<DiscordSetup>;

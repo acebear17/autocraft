@@ -22,8 +22,7 @@ const waiters = new Set<Waiter>();
 export async function taskEnded(db: Db, ids: readonly number[]): Promise<void> {
   if (!ids.length) return;
   if (db.inTransaction("write")) return db.afterCommit(() => taskEnded(db, ids));
-  // After the current turn, so a waiter that reads the task at once sees the write that ended it.
-  setImmediate(() => { for (const id of ids) for (const w of [...waiters]) w(id); });
+  endedHere(ids);
   for (const id of ids) await db.notify(ENDED_CHANNEL, String(id)).catch(() => { /* this process's waiters woke; another process's wake on the runner's tick */ });
   // After the end committed, which a park's look waits for (it reads the task for share): see wakeJobs. A wake lost here is the
   // parked job's `wake_at` backstop.
@@ -39,6 +38,29 @@ async function headBuildsEnded(db: Db, ids: readonly number[]): Promise<void> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("build_tasks").select(["repo", "number", "head_sha"]).where(kx.inList(db, "id", [...ids], "bigint"))
     .where("step", "=", BUILD_CHECK_STEP).where("number", "is not", null).where("patch", "is", null), { label: "build.headBuildsEnded" });
+  await headBuildsOf(db, rows.map((r) => ({ ...r, step: BUILD_CHECK_STEP, patch: null })));
+}
+
+/**
+ * The part of taskEnded a write that ended tasks and sent their notifications and job wakes itself leaves to this process: its own
+ * waiters, and the item core's event for each head build among `rows` (the ended tasks as the write returned them). Logs a failed
+ * event, as taskEnded does.
+ */
+export async function endedByWrite(db: Db, rows: readonly { id: number; repo: string; number: number | null; head_sha: string; step: string; patch: string | null }[]): Promise<void> {
+  if (!rows.length) return;
+  if (db.inTransaction("write")) return db.afterCommit(() => endedByWrite(db, rows));
+  endedHere(rows.map((r) => r.id));
+  await headBuildsOf(db, rows).catch((e: unknown) => console.error(`build: the end of tasks ${rows.map((r) => r.id).join(", ")} was not sent to the item core: ${e instanceof Error ? e.message : String(e)}`));
+}
+
+/** Wakes this process's waiters on tasks `ids`, after the current turn, so a waiter that reads a task at once sees the write that ended it. */
+function endedHere(ids: readonly number[]): void {
+  setImmediate(() => { for (const id of ids) for (const w of [...waiters]) w(id); });
+}
+
+/** headBuildsEnded over tasks already read: the head builds among them (step, number, no patch) are `checks-changed` events. */
+async function headBuildsOf(db: Db, all: readonly { repo: string; number: number | null; head_sha: string; step: string; patch: string | null }[]): Promise<void> {
+  const rows = all.filter((r) => r.step === BUILD_CHECK_STEP && r.number !== null && r.patch === null);
   if (!rows.length) return;
   // Loaded here: the item core sits above the build data, and a static import would make this module load the whole core.
   const { emit } = await import("../../item/events.ts");
