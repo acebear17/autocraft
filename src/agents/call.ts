@@ -1,7 +1,6 @@
 // The context of the model calls a job makes (its job, step and queue class), the claim order of queued calls, and the room
-// and taker questions a step asks before it queues Task Runner calls. Jev runs are recorded here too.
-import { insertRun, type RunStart } from "./runs.ts";
-import { remoteRoom, roomOf, roomRisesAt, roomState, SEEN_EVERY_MS, type RoomState } from "../remote/room.ts";
+// and taker questions a step asks before it queues Task Runner calls.
+import { remoteRoom, roomOf, roomRisesAt, roomState, roomStateOf, SEEN_EVERY_MS, type RoomState } from "../remote/room.ts";
 import { batchKey, roomKey, takerTestIn, type TakerCall } from "../remote/takers.ts";
 import { loadRunningCounts } from "../data/inference/index.ts";
 import { cachedSnapshot, dropSnapshotCache } from "../data/runners/index.ts";
@@ -270,11 +269,17 @@ const pause = (ms: number, signal: AbortSignal): Promise<void> => new Promise((r
  */
 export function poolRoom(db: Db, reposOf: (i: number) => readonly string[] | undefined, refsOf: (i: number) => readonly ItemRefLike[], opts: { mayNotCall?: boolean; promptId?: string } = {}): PoolRoom {
   const cls = currentClass(opts.promptId);
-  let pass: RoomPass | null = null, stamp = "", wakeAt = 0;
+  let pass: RoomPass | null = null, stamp = "", wakeAt = 0, state: RoomState | null = null;
   const rooms = new Map<string, number>(), takers = new Map<string, boolean>();
   const stampOf = async (): Promise<string> => { const s = await db.seqs(ROOM_TOPICS); return ROOM_TOPICS.map((t) => s[t] ?? 0).join(","); };
   const passOf = async (): Promise<RoomPass> => {
     if (pass) return pass;
+    // While no counter moved and the room does not rise with time, the room comes from the rows read last, taken at the current
+    // time (runners' statuses and leases age, queued calls' claim classes rise): a round reads only the counters.
+    if (state && Date.now() < wakeAt && await stampOf() === stamp) {
+      state = roomStateOf({ ...state.v, now: Date.now() }, state.queue);
+      return (pass ??= await queueRoomPass(db, opts.promptId, state));
+    }
     // The counters are read before the room, so a write after the reading moves them. The runner snapshot may come from this
     // process's 2 s cache: when the counters moved since the last reading, a cached one may miss the write that moved them.
     const cached = cachedSnapshot(db, Date.now()) !== null;
@@ -285,6 +290,7 @@ export function poolRoom(db: Db, reposOf: (i: number) => readonly string[] | und
       st = await roomState(db);
     }
     stamp = s;
+    state = st;
     wakeAt = Math.min(Date.now() + ROOM_REFRESH_MS, roomRisesAt(st) ?? Infinity);
     return (pass ??= await queueRoomPass(db, opts.promptId, st));
   };
@@ -329,8 +335,3 @@ export class WaitLimitError extends Error {}
 
 /** A queued call withdrawn because the runners it is bound to can no longer take it (awaitCall's `giveBack`). */
 export class GivenBackError extends Error {}
-
-/** Records a Jev call (no account, no slot). */
-export async function startJevRun(db: Db, s: Omit<RunStart, "jobId" | "step" | "stage">): Promise<number> {
-  return await insertRun(db, { ...s, ...stepOf(s.promptId) });
-}

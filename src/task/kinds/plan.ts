@@ -72,7 +72,7 @@ function nothingToImplement(task: Task, summary: string): NonNullable<TaskResult
  */
 export function planEnd(task: Task, report: SessionReport): RunEnd {
   const raw = report as SessionReport & { plan?: unknown };
-  const summary = typeof report.summary === "string" ? report.summary.trim().slice(0, 2000) : "";
+  const summary = typeof report.summary === "string" ? report.summary.trim().slice(0, 20_000) : "";
   const followUps = followUpsOf(report);
   const base: TaskResult = { summary, ...(followUps && { followUps }) };
   const q: unknown = report.question;

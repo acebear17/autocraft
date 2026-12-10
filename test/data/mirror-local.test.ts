@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { applyLocal, closeGoneItems, fillItemHashes, loadChecks, loadItems, saveChecks, saveDiffFacts, saveItems } from "../../src/data/mirror/index.ts";
+import { applyLocal, bindAuthors, closeGoneItems, fillItemHashes, loadChecks, loadItems, saveChecks, saveDiffFacts, saveItems } from "../../src/data/mirror/index.ts";
 import type { ItemEntry } from "../../src/data/mirror/index.ts";
 import type { Db } from "../helpers/raw-db.ts";
 import { both, bothFlat, comment, entry, seedItems } from "./mirror-fixture.ts";
@@ -109,8 +109,8 @@ both("saveItems keeps a known mergeable at the same head and writes the text ref
 
 both("saveItems binds an author id once, and leaves the login alone when it has id-less merged history", async (db) => {
   await seedItems(db, "app", [9], { author: "old", author_id: null, state: "MERGED" });
-  await saveItems(db, [entry("app", 1, { author: "new", author_id: 7 }), entry("app", 2, { author: "old", author_id: 8 })], { readAt: "2026-01-01T00:00:00.000Z" });
-  await saveItems(db, [entry("app", 3, { author: "new", author_id: 99 })], { readAt: "2026-01-02T00:00:00.000Z" });
+  await bindAuthors(db, (await saveItems(db, [entry("app", 1, { author: "new", author_id: 7 }), entry("app", 2, { author: "old", author_id: 8 })], { readAt: "2026-01-01T00:00:00.000Z" })).authors);
+  await bindAuthors(db, (await saveItems(db, [entry("app", 3, { author: "new", author_id: 99 })], { readAt: "2026-01-02T00:00:00.000Z" })).authors);
   const ids = await db.all(db.k.selectFrom("main.author_ids").select(["login", "id"]).orderBy("login"));
   assert.deepEqual(ids.map((r) => [r.login, Number(r.id)]), [["new", 7]]);
   return ids.map((r) => [r.login, Number(r.id)]);
@@ -140,4 +140,23 @@ bothFlat("saveItems and applyLocal issue the same number of statements for 2 and
     { kind: "merged" as const, repo: "app", number: i, at: "t" }, { kind: "labels" as const, repo: "app", number: i, labels: ["a"] },
     { kind: "live" as const, repo: "app", number: i, pr: { head: "h", mergeable: "MERGEABLE", draft: false }, at: "t" },
   ]));
+});
+
+both("applyLocal writes label and assignee patches alone as it writes them beside other patches", async (db) => {
+  // 1 and 3 get label and assignee patches alone (one message); 2 and 4 the same beside a state patch of an item it does not have.
+  await seedItems(db, "app", [1, 2, 3, 4], { labels: "[]", updated_at: "2026-01-01T00:00:00Z" });
+  const patches = (n: number, m: number, at: string) => [
+    { kind: "labels" as const, repo: "app", number: n, labels: ["bug"], stage: { at: "t1", actor: "labels", note: "added: bug" }, updatedAt: { before: "2026-01-01T00:00:00Z", after: at } },
+    { kind: "assignees" as const, repo: "app", number: m, assignees: ["bob"], updatedAt: { before: "2025-01-01T00:00:00Z", after: at } },
+  ];
+  const alone = await applyLocal(db, patches(1, 3, "2026-01-02T00:00:00Z"));
+  const beside = await applyLocal(db, [...patches(2, 4, "2026-01-02T00:00:00Z"), { kind: "state", repo: "app", number: 99, state: "CLOSED" }]);
+  assert.deepEqual([alone.changed.sort(), beside.changed.sort()], [["app#1", "app#3"], ["app#2", "app#4"]]);
+  const shape = async (n: number) => { const i = await item(db, n); return [i.labels, i.assignees, i.updated_at]; };
+  assert.deepEqual([await shape(1), await shape(3)], [await shape(2), await shape(4)], "the items take the same labels, assignees and update times");
+  const stages = await db.all(db.k.selectFrom("main.stages").select(["number", "stage", "at", "actor", "note"]).orderBy("number"));
+  assert.deepEqual(stages.map((r) => Number(r.number)), [1, 2], "each writes the label patch's stage row");
+  const { number: _1, ...first } = stages[0]!, { number: _2, ...second } = stages[1]!;
+  assert.deepEqual(first, second, "the same stage row");
+  return [await shape(1), await shape(3)];
 });

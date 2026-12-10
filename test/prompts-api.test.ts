@@ -21,7 +21,7 @@ await setRepoSwitches(db, [{ repo: "appa", on: true }, { repo: "appb", on: true 
 
 const maintainer = (login: string, writes: string[]): User => ({ login, role: "maintainer", canWrite: async (r) => writes.includes(r), canRead: async () => true });
 const req = (user: User, o: Partial<Req> = {}): Req => ({ method: "GET", path: "/api", params: {}, query: new URLSearchParams(), form: new URLSearchParams(), user, csrf: "", nonce: "", ...o });
-const env = (user: User): McpEnv => ({ db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0, user: async () => user });
+const env = (user: User): McpEnv => ({ db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0, commandItems: () => 0, user: async () => user });
 const call = async (user: User, name: string, args: unknown) =>
   ((await handleMcp(env(user), { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })) as { result: { isError?: boolean; content: { text: string }[] } }).result;
 const status = (e: unknown): number => (e instanceof HttpError ? e.status : 0);

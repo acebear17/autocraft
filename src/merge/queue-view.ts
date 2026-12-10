@@ -112,5 +112,6 @@ export function closeWaitText(w: { close: true } | { close: false; wait: CloseWa
     case "slots": return "every CI slot is in use (a car ending frees one)";
     case "repin": return "the top car waits for its repin's lockfile rebuild";
     case "red": return "a car failed and does not land as it is; no car is stacked on it until it is resolved";
+    case "publish": return "cars in a row did not publish; the next starts once new code is released, the default branch moves or a PR is queued";
   }
 }

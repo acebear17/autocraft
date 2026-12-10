@@ -25,6 +25,7 @@ import { envVar } from "../env.ts";
 import { startDiscord } from "../discord/index.ts";
 import { closeDb, dbTarget, openDb, setDbRole } from "../db/open.ts";
 import { elect, LOST_LEADER_EXIT } from "../db/leader.ts";
+import { startPathFlush } from "../db/path-meter.ts";
 import { assertFence, FencedError, isFenced, setFence } from "../db/fence.ts";
 import { inClusterApi } from "../build/kube-api.ts";
 import { workerEndpointFromEnv, WorkerEndpointPublisher } from "../build/worker-endpoint.ts";
@@ -185,6 +186,8 @@ async function serve(): Promise<void> {
     console.error(`runner: Discord not started: ${(e as Error).message}`);
   }
   stalls.step("the pipeline");
+  // The per-path minutes of this process (src/db/path-meter.ts), with those its jobs and the planner's thread hand over.
+  const paths = startPathFlush(db, "runner");
   // The in-process worker starts once the runner's recover has run, so it claims nothing that recover still reads; its stop gives
   // its jobs back (park, or resume as after a stop) before the database closes.
   // Widened by hand: it is assigned in the serve callback, which TypeScript does not see, so it would narrow it to null.
@@ -199,6 +202,7 @@ async function serve(): Promise<void> {
     stopJobStalls?.();
     lease.lost.removeEventListener("abort", fenced);
     stalls.stop();
+    await paths.stop();
     await health?.close();
     await workers?.close();
     await lease.release();

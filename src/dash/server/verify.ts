@@ -6,24 +6,34 @@
 // state is single use and bound to the browser by a `__Host-` cookie holding a random flow id, stored only as its hash;
 // a flow expires after 15 minutes. The pages are self-contained and request nothing outside /verify, the one prefix the
 // access gate in front of the dashboard leaves open.
+//
+// /verify/runner runs the same two sign-ins for a restricted Task Runner's posting authorization (src/remote/restricted.ts): the
+// GitHub App user token is kept (user_tokens, sealed, refreshed by the vault, src/github/vault.ts) only when the Discord account
+// connected a live restricted Task Runner of that same GitHub login; it is used only to post that runner's reviews as their author
+// (src/effects/writers.ts ownReview). Otherwise it is revoked like the contributor flow's. `/autocraft runner remove` and an
+// operator's revoke of the runner drop it.
 import { LOGIN } from "../../access.ts";
 import { audit } from "../../discord/audit.ts";
 import { readSecretFile, type DiscordKeys } from "../../discord/keys.ts";
 import type { MergedCheck } from "../../discord/role-panel.ts";
 import { finishVerifyFlow, loadRoleGrant, loadVerifyFlow, startVerifyFlow, takeVerifyState, verifyFlowToGithub } from "../../data/discord/index.ts";
-import { linkProven } from "../../data/access/index.ts";
+import { linkProven, loadRestrictedLoginOf } from "../../data/access/index.ts";
+import { removeUnlinked } from "../../remote/restricted.ts";
 import { envVar } from "../../env.ts";
 import { t } from "../../i18n/index.ts";
 import type { Db } from "../../db/index.ts";
 import type { Res } from "../types.ts";
 import { pkceChallenge, randomToken, sha256hex } from "./crypto.ts";
 import { discordPrivacyBody } from "./discord-privacy.ts";
-import type { Provider } from "./provider.ts";
+import type { Provider, Tokens } from "./provider.ts";
 import { esc, plainPage } from "./util.ts";
 
 export const VERIFY_PATH = "/verify";
 export const VERIFY_STATUS_PATH = "/verify/status";
 export const VERIFY_START_PATH = "/verify/discord";
+/** The posting authorization of a restricted Task Runner: its start page, and the form that starts the flow. */
+export const VERIFY_RUNNER_PATH = "/verify/runner";
+const RUNNER_START_PATH = "/verify/runner/start";
 const START_PATH = VERIFY_START_PATH;
 const DISCORD_CALLBACK_PATH = "/verify/discord/callback";
 const GITHUB_CALLBACK_PATH = "/verify/callback";
@@ -95,6 +105,8 @@ export type VerifyDeps = {
   keys: () => DiscordKeys | null;
   check: MergedCheck;
   now?: () => number;
+  /** Keeps a restricted Task Runner's posting authorization (user_tokens). The server always gives it; where it is left out, /verify/runner is off. */
+  keepTokens?: () => ((login: string, githubId: number, tokens: Tokens) => Promise<void>) | null;
 };
 
 export type VerifyOut = { r: Res; cookies?: string[] };
@@ -146,6 +158,19 @@ setTimeout(ask,d.every)})()</script>`;
   return page(nonce, t("Contributor role"), `<p id="result" role="status" aria-live="polite">${esc(shown)}</p>${script}`);
 }
 
+export function verifyRunnerStartPage(nonce: string): string {
+  return page(nonce, t("Post your own reviews"), `<p>${esc(t("Your own Task Runner reviews your pull requests and issues. AutoCraft posts those reviews under your GitHub name, with the app's badge, once you authorize it."))}</p>
+<p>${esc(t("Sign in with Discord, then with GitHub. AutoCraft keeps the GitHub authorization only while your Discord account has a Task Runner connected for that GitHub account, and uses it only to post those reviews. /autocraft runner remove deletes it."))}</p>
+<form method="post" action="${RUNNER_START_PATH}"><button type="submit">${esc(t("Continue with Discord"))}</button></form>
+<p class="muted"><a href="${PRIVACY_PATH}">${esc(t("Privacy"))}</a></p>`);
+}
+
+export function verifyRunnerDonePage(nonce: string, login: string, kept: boolean): string {
+  return page(nonce, t("Post your own reviews"), `<p>${esc(kept
+    ? t("Done: the reviews of your own Task Runner are posted as {login}.", { login })
+    : t("No Task Runner of this Discord account is connected for {login}, so nothing was kept. Connect it with /autocraft runner connect, then authorize again.", { login }))}</p>`);
+}
+
 export function verifyNoMergePage(nonce: string, login: string): string {
   return page(nonce, t("Contributor role"), `<p>${esc(t("No merged pull request by {login} was found in our repositories.", { login }))}</p>`);
 }
@@ -160,6 +185,32 @@ export type VerifyRequest = {
   sameOrigin: boolean;
   contact: () => Promise<string>;
 };
+
+/**
+ * The GitHub step of a /verify/runner flow: the token set is kept (VerifyDeps.keepTokens) only when the proven Discord account
+ * connected a live restricted Task Runner of the proven GitHub login; otherwise it is revoked. No link changes here.
+ */
+async function runnerAuthorized(d: VerifyDeps, o: { flowHash: string; userId: string | null; tokens: Tokens | null; github: Provider; keys: DiscordKeys; keep: ReturnType<NonNullable<VerifyDeps["keepTokens"]>>; iso: string; nonce: string }): Promise<VerifyOut> {
+  const { tokens, github } = o;
+  const who = tokens ? await github.identity(tokens.access).catch(() => null) : null;
+  const revoke = (): void => { if (tokens) void github.revoke(tokens.access).catch(() => {}); };
+  if (!o.userId || !who || !LOGIN.test(who.login) || !tokens || !o.keep) {
+    revoke();
+    return { r: textPage(o.nonce, 400, t("Sign-in failed"), t("GitHub did not accept the sign-in."), true), cookies: [clearCookie] };
+  }
+  const user = o.keys.hash("author", o.userId);
+  const runnerLogin = await loadRestrictedLoginOf(d.db, user);
+  const kept = runnerLogin !== null && runnerLogin.toLowerCase() === who.login.toLowerCase();
+  if (kept) {
+    // A token set that could not be stored is revoked, not left valid at GitHub, and the failure goes on.
+    try { await o.keep(who.login, who.id, tokens); } catch (e) { revoke(); throw e; }
+  } else revoke();
+  await d.db.write(async () => {
+    await finishVerifyFlow(d.db, o.flowHash, { login: who.login, step: kept ? "authorized" : "not-runner", grant: null }, o.iso);
+    await audit(d.db, who.login, "discord-runner-authorize", who.login, { kept, user });
+  });
+  return { r: { redirect: DONE_PATH } };
+}
 
 /** Answers every path under /verify (isVerifyPath). Address limits are the caller's. */
 export async function verifyRoute(d: VerifyDeps, req: VerifyRequest): Promise<VerifyOut> {
@@ -177,12 +228,14 @@ export async function verifyRoute(d: VerifyDeps, req: VerifyRequest): Promise<Ve
   }
   const discord = d.discord(), github = d.github(), keys = d.keys();
   const off = (): VerifyOut => ({ r: textPage(nonce, 503, t("Contributor role"), t("Contributor verification is not set up on this AutoCraft instance.")) });
+  const keep = d.keepTokens?.() ?? null;
   if (method === "GET" && path === VERIFY_PATH) return discord && github && keys && d.baseUrl ? { r: { html: verifyStartPage(nonce), headers: { "content-security-policy": startCsp(nonce) } } } : off();
-  if (method === "POST" && path === START_PATH) {
+  if (method === "GET" && path === VERIFY_RUNNER_PATH) return discord && github && keys && d.baseUrl && keep ? { r: { html: verifyRunnerStartPage(nonce), headers: { "content-security-policy": startCsp(nonce) } } } : off();
+  if (method === "POST" && (path === START_PATH || path === RUNNER_START_PATH)) {
     if (!req.sameOrigin) return { r: textPage(nonce, 403, t("Refused"), t("This form was sent from another site."), true) };
-    if (!discord || !github || !keys || !d.baseUrl) return off();
+    if (!discord || !github || !keys || !d.baseUrl || (path === RUNNER_START_PATH && !keep)) return off();
     const id = randomToken(32), state = randomToken(24);
-    await startVerifyFlow(d.db, { flowHash: sha256hex(id), stateHash: sha256hex(state), expiresAt: new Date(now + FLOW_MS).toISOString() }, iso);
+    await startVerifyFlow(d.db, { flowHash: sha256hex(id), stateHash: sha256hex(state), expiresAt: new Date(now + FLOW_MS).toISOString(), ...(path === RUNNER_START_PATH && { purpose: "runner" as const }) }, iso);
     return { r: { redirect: discord.authorizeUrl(state, `${d.baseUrl}${DISCORD_CALLBACK_PATH}`) }, cookies: [setCookie(id, FLOW_MS / 1000)] };
   }
   if (method === "GET" && (path === DISCORD_CALLBACK_PATH || path === GITHUB_CALLBACK_PATH)) {
@@ -202,6 +255,7 @@ export async function verifyRoute(d: VerifyDeps, req: VerifyRequest): Promise<Ve
       }
       const userId = flow.userSealed ? keys.openText(flow.userSealed, `discord_verify_flows:${flowHash}`) : null;
       const tokens = userId && flow.verifier ? await github.exchange(code, flow.verifier, `${d.baseUrl}${GITHUB_CALLBACK_PATH}`) : null;
+      if (flow.purpose === "runner") return await runnerAuthorized(d, { flowHash, userId, tokens, github, keys, keep, iso, nonce });
       const who = tokens ? await github.identity(tokens.access).finally(() => void github.revoke(tokens.access).catch(() => {})) : null;
       if (!userId || !who || !LOGIN.test(who.login)) return { r: textPage(nonce, 400, t("Sign-in failed"), t("GitHub did not accept the sign-in."), true), cookies: [clearCookie] };
       const user = keys.hash("author", userId);
@@ -210,6 +264,9 @@ export async function verifyRoute(d: VerifyDeps, req: VerifyRequest): Promise<Ve
       const grantId = outcome === "requested" ? randomToken(16) : null;
       await d.db.write(async () => {
         await linkProven(d.db, user, who.login, iso);
+        // A restricted Task Runner the account connected for another login ends with that login's link.
+        const gone = await removeUnlinked(d.db, user);
+        if (gone.length) await audit(d.db, gone[0]!, "discord-runner-remove", gone[0]!, { by: "relink", user });
         await finishVerifyFlow(d.db, flowHash, { login: who.login, step: outcome, grant: grantId ? { id: grantId, userSealed: keys.sealText(userId, `discord_role_grants:${grantId}`), userHash: user } : null }, iso);
         // The runner records the role result of a request; the others end here.
         if (outcome !== "requested") await audit(d.db, who.login, "discord-role-verify", who.login, { result: outcome, user, via: m.via, from: "web" });
@@ -223,6 +280,7 @@ export async function verifyRoute(d: VerifyDeps, req: VerifyRequest): Promise<Ve
   if (method === "GET" && path === DONE_PATH) {
     const flow = flowHash ? await loadVerifyFlow(d.db, flowHash) : null;
     if (!flow?.login) return expired(nonce);
+    if (flow.purpose === "runner") return { r: { html: verifyRunnerDonePage(nonce, flow.login, flow.step === "authorized") } };
     if (flow.step === "no-merge") return { r: { html: verifyNoMergePage(nonce, flow.login) } };
     if (flow.step === "unchecked") return { r: { html: verifyUncheckedPage(nonce) } };
     const grant = flow.grantId ? await loadRoleGrant(d.db, flow.grantId) : null;

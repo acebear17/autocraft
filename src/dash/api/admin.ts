@@ -20,6 +20,7 @@ import { contributors, getRule, OVERRIDE_LOGIN, setOverride, setRule, tierOf, ty
 import { audit } from "../audit.ts";
 import { dropSessionTokens } from "../server/user-tokens.ts";
 import { endTokens, listAllTokens, revokeAnyToken } from "../mcp/tokens.ts";
+import { dropPostingAuthorization } from "../../remote/restricted.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import { hiddenRepos, visibleRepos } from "./visible.ts";
@@ -470,7 +471,9 @@ export async function revokeAgentToken(db: Db, req: Req): Promise<AccessOverview
   if (!Number.isInteger(id)) throw new HttpError(400, "id must be a token id");
   const gone = await revokeAnyToken(db, id as number);
   if (!gone) throw new HttpError(404, "that token has already ended");
-  await audit(db, req.user.login, gone.kind === "runner" ? "runner-revoke" : "mcp-token-revoke", gone.login, { id, kind: gone.kind });
+  // A restricted Task Runner's posting authorization goes with it (src/remote/restricted.ts).
+  const authorization = gone.restricted ? await dropPostingAuthorization(db, gone.login) : false;
+  await audit(db, req.user.login, gone.kind === "runner" ? "runner-revoke" : "mcp-token-revoke", gone.login, { id, kind: gone.kind, ...(gone.restricted && { restricted: true, authorization }) });
   return await accessOverview(db, req);
 }
 

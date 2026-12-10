@@ -10,7 +10,7 @@ The dashboard is a working tool for issue and code review, so it follows the con
 
 | Cue | Source | Use here |
 |---|---|---|
-| Logo mark | The ArtCraft icon (`#4e7bfb`) | Top-left of the sidebar and phone header |
+| Logo mark | The ArtCraft icon (`#4e7bfb`); the neutral build (`VITE_BRANDING=neutral`) shows the AutoCraft mark instead | Top-left of the sidebar and phone header |
 | Body face | The website's body text is Inter | Inter (bundled with `@fontsource-variable/inter`) for all UI text |
 | Mono face | ArtCraft's Geist Mono | Only for code-like values: `repo#number`, diff stats, file paths, SHAs |
 | Surfaces | App `--st-bg #121316`, `--st-panel #101014`, controls `#1e1f22`; site paper `#f2f1ee`, ink `#101014` | Dark: chrome `#101014`, content `#141518`, menus `#1e1f22`. Light: chrome `#f2f1ee`, content `#fbfaf8`, menus white |

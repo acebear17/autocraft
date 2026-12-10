@@ -18,8 +18,13 @@ export type EffectKind = (typeof EFFECT_KINDS)[number];
  * `key` makes it the same write: a second effect with the key is not added (effects.effect_key).
  */
 export type Effect = { item: ItemKey; as: string | null; key: string | null } & (
-  /** `note`: a task reply's kind and model, which the writer passes to src/github/write.ts as the model note line. */
-  | { kind: "comment"; body: string; note?: { kind: string; model: string | null } }
+  /**
+   * `note`: a task reply's kind and model, which the writer passes to src/github/write.ts as the model note line. `own`: a review that
+   * ran on its author's own restricted Task Runner (src/remote/restricted.ts), posted as that author (`as`) with their GitHub App user
+   * authorization and never as AutoCraft; without one nothing is posted and the poster is told how to authorize where they asked
+   * (`replyRef`, a Discord reply; null: nowhere).
+   */
+  | { kind: "comment"; body: string; note?: { kind: string; model: string | null }; own?: { replyRef: string | null }; more?: string[] }
   | { kind: "comment-edit"; commentId: string; body: string }
   /**
    * The one status comment per started item, edited when the state line changes. Set by the queue pass (absent on rows queued
@@ -71,7 +76,7 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * start (Carry.at), which tells one carry of the head from a later one.
    */
   | { kind: "carry-pr"; head: string; at: string; branch: string }
-  | { kind: "ask-author"; author: string; body: string }
+  | { kind: "ask-author"; author: string; body: string; more?: string[] }
   /** A notice to a person (an overdue wait's holder, at most daily). */
   | { kind: "notify"; login: string; text: string }
   /**

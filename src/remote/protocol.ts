@@ -421,6 +421,11 @@ export type LoginStartReply = {
   interval: number;
   /** Seconds until the login expires unapproved. */
   expiresIn: number;
+  /**
+   * While an operator allows connecting restricted Task Runners from Discord: the bot command that approves this login there
+   * (`/autocraft runner connect <userCode>`, src/discord/runner-connect.ts). Absent otherwise.
+   */
+  discordConnect?: string;
 };
 /** `approved`: the credential works on the runner routes as it is. `denied` and `expired` are final; the runner starts a new login. */
 export type LoginState = "pending" | "approved" | "denied" | "expired";

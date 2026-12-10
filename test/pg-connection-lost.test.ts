@@ -7,15 +7,17 @@ import * as K from "kysely";
 import type * as Pg from "pg";
 import { Handle } from "../src/db/handle.ts";
 import { postgresEngine } from "../src/db/postgres.ts";
+import { queryDb } from "../src/db/query-db.ts";
 import { ConnectionLost } from "../src/db/errors.ts";
 import { DB_LOST_EXIT, exitCodeOf } from "../src/runner/lifecycle.ts";
 
+const BATCH = "/* batch */ ";
 const lost = (code: string, message: string) => Object.assign(new Error(message), { code });
 
 /** A pg stand-in: each statement is logged with its client's number; the first statement matching a `failures` entry fails with its error. */
 function fakePg() {
   const log: string[] = [];
-  const failures: { match: RegExp; error: Error }[] = [];
+  const failures: { match: RegExp; error: Error; soft?: boolean }[] = [];
   let made = 0;
   class Client extends EventEmitter {
     n = ++made;
@@ -26,12 +28,18 @@ function fakePg() {
       if (this.broken || this.ended) throw new Error("Client has encountered a connection error and is not queryable");
       const i = failures.findIndex((f) => f.match.test(text));
       if (i >= 0) {
-        this.broken = true;
-        throw failures.splice(i, 1)[0]!.error;
+        const failure = failures.splice(i, 1)[0]!;
+        // A statement error (not a broken connection) leaves the client usable.
+        if (!failure.soft) this.broken = true;
+        throw failure.error;
       }
-      log.push(`${this.n} ${text.split(/[ ;(]/)[0]}`);
-      const command = text.split(" ")[0]!.toUpperCase();
-      return { command, rowCount: command === "INSERT" ? 1 : 0, rows: command === "SELECT" ? [{ n: this.n }] : [] };
+      // A message of several statements (a batch, a pipelined write) answers with one result per statement.
+      const one = (stmt: string) => {
+        log.push(`${this.n} ${stmt.split(/[ ;(]/)[0]}`);
+        const command = stmt.split(" ")[0]!.toUpperCase();
+        return { command, rowCount: command === "INSERT" ? 1 : 0, rows: command === "SELECT" ? [{ n: this.n, ms: 0 }] : [] };
+      };
+      return text.startsWith(BATCH) ? text.slice(BATCH.length).split(";\n").map(one) as never : one(text);
     }
     async end(): Promise<void> { this.ended = true; }
   }
@@ -93,6 +101,45 @@ test("a broken connection is dropped; reads and work that never reached the serv
     const ended = await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("w"); }).catch((e: unknown) => e);
     assert.ok(ended instanceof ConnectionLost, String(ended));
     assert.equal(calls, 1);
+
+    // A pipelined write's first message carries its BEGIN: lost before any COMMIT, it runs again on a fresh connection; its
+    // last message carries the COMMIT, which may have committed: that surfaces as a ConnectionLost.
+    failures.push({ match: /^\/\* batch \*\/ BEGIN/, error: lost("ECONNRESET", "read ECONNRESET") });
+    calls = 0;
+    let hooks = 0;
+    await db.write(async () => { calls++; db.afterCommit(() => { hooks++; }); await db.prepare("INSERT INTO t (v) VALUES (?)").run("p"); }, { pipeline: true });
+    assert.deepEqual({ calls, hooks }, { calls: 2, hooks: 1 }, "the lost try's afterCommit does not run");
+    failures.push({ match: /^\/\* batch \*\/ COMMIT/, error: lost("ECONNRESET", "read ECONNRESET") });
+    calls = 0;
+    const atCommit = await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("q"); }, { pipeline: true }).catch((e: unknown) => e);
+    assert.ok(atCommit instanceof ConnectionLost, String(atCommit));
+    assert.equal(calls, 1);
+
+    // The lost message may be a labelled read, whose error wraps the driver's: it runs again all the same.
+    const q = queryDb(db);
+    failures.push({ match: /^\/\* batch \*\/ BEGIN/, error: lost("ECONNRESET", "read ECONNRESET") });
+    calls = 0;
+    await db.write(async () => {
+      calls++;
+      await q.all(q.k.selectNoFrom((eb) => eb.lit(1).as("n")), { label: "task.first" });
+      await db.prepare("INSERT INTO t (v) VALUES (?)").run("l");
+    }, { pipeline: true });
+    assert.equal(calls, 2);
+
+    // A lone write whose message was never sent (its client was dead already) runs again, with no ROLLBACK to replace the error.
+    failures.push({ match: /^\/\* batch \*\/ BEGIN/, error: new Error("Client has encountered a connection error and is not queryable") });
+    calls = 0;
+    await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("n"); }, { rows: true, lone: true });
+    assert.equal(calls, 2);
+
+    // A lost first try leaves nothing behind: an ordinary error of the next try's COMMIT is not given its connection error as cause.
+    failures.push({ match: /^\/\* batch \*\/ BEGIN/, error: lost("ECONNRESET", "read ECONNRESET") });
+    failures.push({ match: /^\/\* batch \*\/ COMMIT/, error: lost("23505", "duplicate key"), soft: true });
+    calls = 0;
+    const commitFailed = await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("c"); }, { pipeline: true }).catch((e: unknown) => e);
+    assert.equal(calls, 2);
+    assert.ok(commitFailed instanceof Error, String(commitFailed));
+    assert.ok(commitFailed.cause === undefined && !(commitFailed instanceof ConnectionLost), "the COMMIT's own error, not caused by the lost first try");
 
     // Another network client's failure with the same socket code is the caller's own error, not a lost database connection.
     const fetchFailed = new TypeError("fetch failed", { cause: lost("ECONNRESET", "read ECONNRESET") });

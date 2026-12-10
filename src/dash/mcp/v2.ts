@@ -68,7 +68,7 @@ export async function getItemV2(db: Db, user: User, item: ItemKey, o: { link: (p
   // The head the user sees, to send back with a command on it (Request.head): a start accepts that head.
   const head = v.kind === "pr" ? (await loadItems(db, [item], "pr")).get(itemId(item))?.head_oid ?? null : null;
   const data = { ...viewData(v, staff), head, ...(runners.length && { runners }) };
-  const wait = v.wait ? ` ${v.wait.text}${staff ? ` ${v.wait.order}` : ""}` : "";
+  const wait = v.wait ? ` ${v.wait.text}${staff && v.wait.order ? ` ${v.wait.order}` : ""}` : "";
   if (!staff || !v.task) return { header: `${ref}: ${v.line}${wait}${ask}`, data };
   const tries = await triesOf(db, v.task.id, o.link);
   const live = tries.findLast((x) => x.endedAt === null && x.transcript !== null);

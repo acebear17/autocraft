@@ -227,18 +227,28 @@ const GATE_COLUMNS = ["repo", "number", "blocked", "by_login", "reviews", "read_
 export async function saveGates(db: Db, rows: GateRead[]): Promise<void> {
   const last = [...new Map(rows.map((r) => [refKey(r.repo, r.number), r])).values()];
   if (!last.length) return;
+  await db.write(async () => { await upsertGates(db, last); });
+}
+
+/** Whether saveGates replaces the stored reading `stored` with `read` (upsertGates' condition). */
+export const gateReplaces = (stored: Gate | null | undefined, read: GateRead): boolean =>
+  !stored || ((stored.read_at === null || (read.read_at !== null && stored.read_at <= read.read_at))
+    && (stored.reviews === null || (read.reviews !== null && stored.reviews !== read.reviews) || Number(stored.failures ?? 0) > 0 || stored.failed_at !== null));
+
+/** The upsert of saveGates for readings of distinct PRs; call inside a write. */
+export async function upsertGates(db: Db, rows: readonly GateRead[]): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => {
-    for (const part of kx.batches(last)) {
-      await q.run(q.k.insertInto("review_gates").values(part.map((r) => ({ repo: r.repo, number: r.number, blocked: r.blocked, by_login: r.by_login, reviews: r.reviews, read_at: r.read_at, failures: 0, failed_at: null })))
-        .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["blocked", "by_login", "reviews", "read_at", "failures", "failed_at"]))
-          .where((eb) => eb.and([
-            eb.or([eb("review_gates.read_at", "is", null), eb("review_gates.read_at", "<=", eb.ref("excluded.read_at"))]),
-            // Unchanged opinions with no failed reads to reset leave the row (and its read time) as it is.
-            eb.or([eb("review_gates.reviews", "is", null), eb("review_gates.reviews", "<>", eb.ref("excluded.reviews")), eb("review_gates.failures", ">", 0), eb("review_gates.failed_at", "is not", null)]),
-          ]))));
-    }
-  });
+  for (const part of kx.batches(rows)) {
+    const w = q.k.insertInto("review_gates").values(part.map((r) => ({ repo: r.repo, number: r.number, blocked: r.blocked, by_login: r.by_login, reviews: r.reviews, read_at: r.read_at, failures: 0, failed_at: null })))
+      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["blocked", "by_login", "reviews", "read_at", "failures", "failed_at"]))
+        .where((eb) => eb.and([
+          eb.or([eb("review_gates.read_at", "is", null), eb("review_gates.read_at", "<=", eb.ref("excluded.read_at"))]),
+          // Unchanged opinions with no failed reads to reset leave the row (and its read time) as it is.
+          eb.or([eb("review_gates.reviews", "is", null), eb("review_gates.reviews", "<>", eb.ref("excluded.reviews")), eb("review_gates.failures", ">", 0), eb("review_gates.failed_at", "is not", null)]),
+        ])));
+    // Nothing reads its result: in a pipelined write it goes with the next message.
+    if (q.defers()) await q.defer(w); else await q.run(w);
+  }
 }
 
 /** Counts a failed live read of the PR's reviews at `at`; returns the failed reads in a row. */

@@ -12,3 +12,4 @@ export { CALL_WAIT_LIMIT, INFRA_ERROR, lostCallError, NEWER_STATE_FAILED, PACED_
 export * from "./park.ts";
 export { jobLeftovers } from "./cross.ts";
 export * from "./workers.ts";
+export * from "./wake-listen.ts";

@@ -31,7 +31,7 @@ await db.write(async () => {
 });
 
 const as = (login: string, role: "maintainer" | "viewer"): McpEnv => ({
-  db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0,
+  db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login, role, canWrite: async () => role !== "viewer", canRead: async () => true }) as never,
 });
 const data = (text: string) => JSON.parse(text.slice(text.indexOf("\n", text.indexOf("<<<untrusted")) + 1, text.lastIndexOf("<<<end untrusted>>>")));

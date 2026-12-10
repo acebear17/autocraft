@@ -57,11 +57,17 @@ export async function setGithubIdentity(db: Db, by: string, value: unknown): Pro
   return true;
 }
 
-/** What a write is, for the one question of whose name it goes under. Merges and closes are the ones a person's answer carries out. */
-export type WriteKind = "merge" | "close" | "other";
+/**
+ * What a write is, for the one question of whose name it goes under. Merges and closes are the ones a person's answer carries out;
+ * `own-review` is a review that ran on its author's own restricted Task Runner (src/remote/restricted.ts), posted as that author.
+ */
+export type WriteKind = "merge" | "close" | "own-review" | "other";
 
-/** Only a merge or a close that carries out a person's answer is made as that person; every other write is the app's. */
-export const actsAsPerson = (kind: WriteKind): boolean => kind === "merge" || kind === "close";
+/**
+ * Only a merge or a close that carries out a person's answer, and a review run on its author's own Task Runner, is made as that
+ * person; every other write is the app's.
+ */
+export const actsAsPerson = (kind: WriteKind): boolean => kind === "merge" || kind === "close" || kind === "own-review";
 
 /** The identity a write of `kind` under grant `g` is made as. */
 export const identityFor = (g: Guarded | Grant | GuardedFiling, kind: WriteKind = "other"): Identity => (actsAsPerson(kind) ? g.as : "app");

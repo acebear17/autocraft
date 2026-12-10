@@ -3,6 +3,8 @@
 import { t } from "../i18n/index.ts";
 import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manifest.ts";
 import { trackedDep } from "../owners.ts";
+import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
+import { scrub } from "../runner/scrub.ts";
 import { AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { ownedBy } from "../owners.ts";
@@ -367,8 +369,13 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const given = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
   const atSeen = (b: By): By => (given && (o.seenHead || b.login === by.login) ? { ...b, head: given } : b);
   const keepApproval = (): By => atSeen(r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
+  // Another person's start takes over the item author's own review start that nobody approved: the author may have started it from a
+  // review channel, where its review runs on their own Task Runner and decides nothing (src/remote/restricted.ts).
+  const lower = (s: string): string => s.toLowerCase();
+  const authorsOwnReview = (): boolean => r.goal === "review" && r.approved === null && r.started !== null && !!o.author && by.login !== AUTO_RULE
+    && lower(r.started.login) === lower(o.author) && lower(by.login) !== lower(o.author);
   const start = (goal: Goal): void => {
-    if (r.goal === null || r.started === null || r.started.login === AUTO_RULE) r.started = by;
+    if (r.goal === null || r.started === null || r.started.login === AUTO_RULE || authorsOwnReview()) r.started = by;
     r.started = atSeen(r.started);
     r.goal = goal;
     r.afterReview = null;
@@ -381,13 +388,17 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /** The key of an `update` earlier in the message: the pushing work after it waits for its merge (TaskTrigger.afterUpdate). */
   let updating: string | null = null;
   let updates = 0;
+  // Pushing work the automatic rule places beside a question these commands leave open starts once it is answered: the gate
+  // pushes none of AutoCraft's own work while a question is open (src/task/gate.ts itemLease). A person's runs beside it, and
+  // the question is checked against the new head after its push (src/item/next.ts besideQuestion).
+  const besideQuestion = by.login === AUTO_RULE && o.question && !proposalOf(o.question) && !answersQuestion(commands) ? o.question : null;
   const placePushing = (given: TaskSpec, what: string): void => {
     const spec = updating === null ? given : { ...given, trigger: { ...given.trigger, afterUpdate: updating } };
     const live = o.live.pushing;
     if (!held && !pushingPlaced && !all && !r.requests.length && (!live || (!live.claimed && live.task.requestedBy === null))) {
       if (live) replaced.push(live.task.id);
       tasks.push(spec);
-      lines.push(t("Queued: {what}.", { what }));
+      lines.push(besideQuestion ? t("Queued until question {id} is answered: {what}.", { what, id: besideQuestion.id }) : t("Queued: {what}.", { what }));
     } else {
       r.requests.push(spec);
       queuedBehind = live?.task.id ?? null;
@@ -400,11 +411,25 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /** A command's words as a task takes them: the person's as its instruction, a chosen option's on the trigger only (TaskTrigger.chose). */
   const wordsOf = (c: { instructions: string; chosen?: true }): { instruction: string; chose?: string } =>
     c.chosen ? { instruction: choiceLine(by.login), chose: c.instructions } : { instruction: c.instructions };
-  const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string): TaskSpec => ({
+  const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string, extra: TaskTrigger = {}): TaskSpec => ({
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
-    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}) },
+    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}), ...extra },
     requestedBy: by, headAtStart: o.head,
   });
+  /**
+   * A push `do` (or free words that become one) that answers a review's recommendation on a PR, in place of it: the question and the
+   * parts that recommendation names for fixing that are still open (every listed and planned part for a fix-up). Its push owes a
+   * fix-check of those parts (src/item/facts.ts owesCheck), whose end marks the ones it made fixed. Nothing when the answer runs a
+   * `fix` of its own, or the question is a proposal of a person's own words.
+   */
+  const answeredParts = (): TaskTrigger => {
+    const q = o.question;
+    if (!q || q.state !== "open" || q.kind !== "recommendation" || proposalOf(q) || r.kind !== "pr" || !answersQuestion(commands) || list.some((c) => c.word === "fix")) return {};
+    const open = r.parts.filter(isOpen).map((p) => p.n);
+    const named = new Set<number>();
+    for (const c of q.recommendation) if (c.word === "fix") for (const n of c.parts ?? open) if (open.includes(n)) named.add(n);
+    return named.size ? { questionId: q.id, parts: [...named].sort((a, b) => a - b) } : {};
+  };
   /**
    * `investigate` on an issue: the investigation of the bug is queued at once, whatever the issue's classification and whether an
    * issue review ended already; a live issue review gives way to it, and a live investigation goes on. The item's review is then
@@ -628,7 +653,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       }
       case "do": {
         const words = wordsOf(c);
-        const spec = doSpec(words.instruction, c.form, undefined, words.chose);
+        const spec = doSpec(words.instruction, c.form, undefined, words.chose, c.form === "push" ? answeredParts() : {});
         if (c.form === "read-only") {
           tasks.push(spec);
           lines.push(t("Asked: {what}", { what: c.instructions }));
@@ -640,7 +665,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         const again = taskAgain(o.question, o.asker);
         const words = wordsOf(c);
         if (!again) {
-          placePushing(doSpec(words.instruction, "push", undefined, words.chose), c.instructions);
+          placePushing(doSpec(words.instruction, "push", undefined, words.chose, answeredParts()), c.instructions);
           break;
         }
         const instruction = c.chosen ? withLine(again.instruction, words.instruction) : answeredInstruction(again.instruction, by.login, c.instructions);
@@ -691,9 +716,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "ask-author":
         r.authorAsk = { by, at: by.at, ...(c.words ? { text: c.words } : {}) };
         if (o.author) {
+          // Words over GitHub's comment limit are posted whole in several comments (commentPieces); the mention starts the first.
+          const [body, ...more] = commentPieces(scrub(c.words ?? t("Could you finish or fix this? AutoCraft goes on after your next push or reply.")), GITHUB_COMMENT_MAX - 1_000 - o.author.length - 2);
           effects.push({
             item: row.item, as: null, key: `ask-author:${itemId(row.item)}:${by.login}:${by.at}`, kind: "ask-author", author: o.author,
-            body: c.words ?? t("Could you finish or fix this? AutoCraft goes on after your next push or reply."),
+            body: body ?? "", ...(more.length && { more }),
           });
         }
         lines.push(t("Asked the author; AutoCraft waits for their push or reply."));

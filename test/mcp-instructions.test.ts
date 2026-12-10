@@ -13,7 +13,7 @@ mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mcp-instructions-")), "t.db"));
 
 const env = (role: string, canAnswer: boolean): McpEnv => ({
-  db, baseUrl: null, credential: "connector", canAnswer, expensive: () => 0,
+  db, baseUrl: null, credential: "connector", canAnswer, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login: "mia", role, canWrite: async () => true, canRead: async () => true }) as never,
 });
 

@@ -26,6 +26,7 @@ const { RUNNER_CRASH_LIMIT, RUNNER_STOPPED, endJob } = await import("../src/runn
 const { noteStopping, reclaimExpired, resumeJob } = await import("../src/runner/lifecycle.ts");
 const { beatJobWorker, claimJob, removeJobWorker } = await import("../src/data/jobs/index.ts");
 const { saveSettings } = await import("../src/data/control/settings.ts");
+const { queueCommands } = await import("../src/data/github/index.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
 const { claimCall, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
@@ -321,22 +322,26 @@ describe("runner", () => {
     let detect: () => Promise<{ proposals: []; logs: [] }> = async () => ({ proposals: [], logs: [] });
     const r = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: (l) => lines.push(l), detect: () => detect() });
     const check = async () => (await computeChecks(db, Date.now() + 90_000)).find((c) => c.id === "runner")!;
-    const webhooksDue = () => { (r as unknown as { webhookAt: number }).webhookAt = 0; };
+    // The command loop runs every 2 seconds, so the passes between its runs do not run it; with a command waiting, its GitHub
+    // client fails to start.
+    const commandsDue = () => { (r as unknown as { commandAt: number }).commandAt = 0; };
     const planAgain = () => db.run(db.k.deleteFrom("lane_state").where("kind", "=", "mark").where("step", "=", "planned_at"));
     const pass = async () => { await r.tick(); await new Promise((ok) => setTimeout(ok, 20)); };
     await pass();
-    const broken = t.mock.method(r as unknown as { webhookWork: () => Promise<unknown> }, "webhookWork", async () => { throw new Error("no webhook reads"); });
-    webhooksDue();
+    await queueCommands(db, [{ comment_id: 9_001, repo: "app", number: 1, pr: 1, login: "maint", github_id: 5, created_at: new Date().toISOString(), requested_at: new Date().toISOString(), parsed: "{}" }]);
+    const broken = t.mock.method(r as unknown as { newClient: () => Promise<unknown> }, "newClient", async () => { throw new Error("no command reads"); });
+    commandsDue();
     for (let i = 0; i < 3; i++) await pass();
     const { since } = await check();
     assert.ok(since);
-    webhooksDue();
+    commandsDue();
     for (let i = 0; i < 3; i++) await pass();
     const bad = await check();
     assert.deepEqual([bad.state, bad.since], ["warn", since]);
-    assert.match(bad.text, /no webhook reads/);
+    assert.match(bad.text, /no command reads/);
     broken.mock.restore();
-    webhooksDue();
+    await db.run(db.k.deleteFrom("github_commands").where("comment_id", "=", 9_001));
+    commandsDue();
     await pass();
     await pass();
     assert.equal((await check()).state, "ok");

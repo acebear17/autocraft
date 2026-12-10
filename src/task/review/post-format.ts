@@ -9,12 +9,8 @@ export { outsideCode };
 /** Who approved the merge path of a queued PR, as the queue records it. */
 export type MergePath = "rule" | "operator" | "maintainer" | null;
 
-export const REVIEW_BODY_MAX = 6000;
-const ITEM_MAX = 600;
 const MAX_POINTS = 8;
 const MAX_CLAIM_LINES = 12;
-/** Room kept for the note line the posting wrapper adds. */
-const NOTE_RESERVE = 100;
 
 /**
  * The display name of a model id. A prompt's alias names the family ("opus" -> "Opus"); a full id names the product and
@@ -50,10 +46,13 @@ function verdictLine(verdict: string, sure: boolean, override?: string): string 
   return sure ? line : `${line.slice(0, -1)} (not certain)${line.slice(-1)}`;
 }
 
-/** One line of plain text: no mentions (nobody gets pinged), no raw HTML tags outside code, cut to `max` characters. */
-export function cleanLine(s: string | null | undefined, max = ITEM_MAX): string {
+/**
+ * One line of plain text: no mentions (nobody gets pinged), no raw HTML tags outside code. Cut to `max` characters only when a
+ * caller gives one (titles and other one-line labels); model paragraphs are posted whole.
+ */
+export function cleanLine(s: string | null | undefined, max?: number): string {
   const t = dropMarkup((s ?? "").replace(/\s+/g, " ")).trim();
-  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+  return max !== undefined && t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
 }
 
 const SAME_OWNER_HOSTS = new Set(["github.com", "www.github.com"]);
@@ -167,12 +166,12 @@ export function reviewBody(r: ReviewPostInput): string {
   const clean = (t: string, max?: number): string => cleanLine(stripLinks(t.replace(/\s+/g, " "), r.owner), max);
   const summary = clean(r.summary);
   const items: string[] = [];
-  for (const p of r.points.slice(0, MAX_POINTS)) {
+  for (const p of r.points) {
     const line = clean(p);
     if (line) items.push(`- ${line}`);
   }
   const claims = (r.claims ?? []).slice(0, MAX_CLAIM_LINES).flatMap((c) => {
-    const line = clean(`${c.claim} (${c.evidence})`, 300);
+    const line = clean(`${c.claim} (${c.evidence})`);
     return line ? [`- ${c.status}: ${line}`] : [];
   });
   const rec = r.recommendation;
@@ -182,16 +181,5 @@ export function reviewBody(r: ReviewPostInput): string {
     return lines.length ? `${title}\n${lines.join("\n")}\n\n` : "";
   };
   const fuBlock = fu ? list("Fixes before the merge:", fu.fixes) + list(fu.notFiled ? "Follow-ups (not filed by AutoCraft):" : "Follow-ups, to be filed as an issue:", fu.later) : "";
-  const fixed = NOTE_RESERVE + head.length + rec.length + foot.length + summary.length + claimBlock.length + fuBlock.length + 8;
-  const kept: string[] = [];
-  let used = fixed;
-  for (const line of items) {
-    if (used + line.length + 1 > REVIEW_BODY_MAX) {
-      kept.push("- …");
-      break;
-    }
-    kept.push(line);
-    used += line.length + 1;
-  }
-  return `${head}\n\n${summary ? `${summary}\n\n` : ""}${kept.length ? `${kept.join("\n")}\n\n` : ""}${claimBlock}${fuBlock}${foot}\n\n${rec}`;
+  return `${head}\n\n${summary ? `${summary}\n\n` : ""}${items.length ? `${items.join("\n")}\n\n` : ""}${claimBlock}${fuBlock}${foot}\n\n${rec}`;
 }

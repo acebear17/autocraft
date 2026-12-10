@@ -16,7 +16,7 @@ import { AUTO_RULE, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contra
 import type { TaskKind } from "../task/contract.ts";
 import type { AskKind } from "./write.ts";
 import { repoOffText } from "../core/scope.ts";
-import { loadTriage, triageRefusal } from "../triage/select.ts";
+import { loadTriage, triageRefusal, type Triaged } from "../triage/select.ts";
 
 /** Who asks for a write: the pipeline itself, or an operator (a job they requested, or a command they ran). */
 export type By = "pipeline" | { operator: string };
@@ -99,12 +99,12 @@ export async function repoGate(db: Db, repo: string): Promise<RepoGate> {
  * passes without the repo's switch and the global switch when every one of them passes, so what people started or approved one by one
  * runs in a repo that is off or while the pipeline is off. `login`: the person pressing a button right now, who acts as themselves.
  */
-export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, login?: string, o: { members?: readonly { ok: boolean }[] } = {}): Promise<GuardedRepo | Refused> {
+export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, login?: string, o: { members?: readonly { ok: boolean }[]; reads?: Pick<GuardReads, "repoGate"> } = {}): Promise<GuardedRepo | Refused> {
   const members = o.members ?? [];
   const started = (need === "merge" || need === "fix-issue" || need === "status" || need === "comment" || need === "labels") && members.length > 0 && members.every((m) => m.ok);
   // What people started or approved is not automatic work: neither the global switch nor the repo's refuses it.
   if (started) return { scope: "repo", need, repo, as: login ? `user:${login}` : "app" } as unknown as GuardedRepo;
-  const a = await repoGate(db, repo);
+  const a = o.reads ? await o.reads.repoGate(repo) : await repoGate(db, repo);
   const why = gateRepo(a, need, by, repo);
   if (why === null) return { scope: "repo", need, repo, as: login ? `user:${login}` : "app" } as unknown as GuardedRepo;
   return { refused: `${repo}: ${why}`, code: by === "pipeline" && !a.pipelineOn ? "pipeline-off" : "repo-off" };
@@ -232,19 +232,40 @@ export async function guardImplementTask(db: Db, ref: Ref, taskId: number): Prom
 }
 
 /**
- * The grant for a triage label write on an item (src/labels): its labels are still due at the current classification run
- * (src/triage/select.ts) and may be written for `by` (the global switch for the pipeline's own jobs; the repo's switch unless
- * a person started or approved the item). Read right before the write. Made as the app.
+ * The grants for triage label writes on items of one batch (src/labels), from one reading of their triage state: for each item, every
+ * label of `add`, the planned write, is still due at the current classification run (src/triage/select.ts) and may be written for
+ * `by` (the global switch for the pipeline's own jobs; the repo's switch unless a person started or approved the item). Read just
+ * before the batch's write, which goes out in one request. Made as the app. Keyed by `repo#number`.
  */
-export async function guardLabels(db: Db, ref: Ref, by: By, run: string): Promise<GuardedItem | Refused> {
-  const name = `${ref.repo}#${ref.number}`;
-  const [t] = await loadTriage(db, { refs: [name], run });
+export async function guardLabelsAll(db: Db, items: readonly { ref: Ref; add: readonly string[] }[], by: By, run: string): Promise<Map<string, GuardedItem | Refused>> {
+  const out = new Map<string, GuardedItem | Refused>();
+  if (!items.length) return out;
+  const names = items.map((i) => `${i.ref.repo}#${i.ref.number}`);
+  const repos = [...new Set(items.map((i) => i.ref.repo))];
+  const triaged = new Map((await loadTriage(db, { refs: names, run, ...(repos.length === 1 && { repo: repos[0] }) })).map((t) => [`${t.facts.repo}#${t.facts.number}`, t]));
+  items.forEach(({ ref, add }, k) => {
+    const name = names[k]!, t = triaged.get(name);
+    out.set(name, labelGrant(name, ref, t, by, add));
+  });
+  return out;
+}
+
+function labelGrant(name: string, ref: Ref, t: Triaged | undefined, by: By, add: readonly string[]): GuardedItem | Refused {
   if (!t) return { refused: `${name}: not an open item the pipeline tracks`, code: "untracked" };
   const due = t.actions.find((a) => a.kind === "label");
   if (!due) return { refused: `${name}: no labels are due for it any more`, code: "unplanned" };
+  // Every planned label must still be due: a type or priority label a person set since, or a changed rating, drops it.
+  const now = (due.params?.add as string[] | undefined) ?? [];
+  const stale = add.filter((a) => !now.some((d) => d.toLowerCase() === a.toLowerCase()));
+  if (stale.length) return { refused: `${name}: ${stale.join(", ")} no longer due`, code: "unplanned" };
   const why = triageRefusal(t.facts, due, by);
   if (why) return { refused: `${name}: ${why}` };
   return { scope: "item", action: { kind: "label" }, repo: ref.repo, number: ref.number, as: "app" } as unknown as GuardedItem;
+}
+
+/** guardLabelsAll for one item. */
+export async function guardLabels(db: Db, ref: Ref, by: By, run: string, add: readonly string[]): Promise<GuardedItem | Refused> {
+  return (await guardLabelsAll(db, [{ ref, add }], by, run)).get(`${ref.repo}#${ref.number}`)!;
 }
 
 /**

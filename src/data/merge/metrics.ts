@@ -20,6 +20,17 @@ export async function loadRecentCarRuns(db: Db, repo: string, limit: number): Pr
   }));
 }
 
+/**
+ * When PRs of the repo entered its merge queue at or after `since`, newest first, at most `limit`: a caller that learns its window
+ * only after the read counts in it (countQueueEntries for a window that reaches past what came back). 1 statement.
+ */
+export async function loadQueueEntryTimes(db: Db, repo: string, since: string, limit: number): Promise<string[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("effects").select("created_at")
+    .where("repo", "=", repo).where("kind", "=", "request-merge").where("created_at", ">=", since).orderBy("created_at", "desc").limit(limit), { label: "merge.queueEntryTimes" });
+  return rows.map((r) => String(r.created_at));
+}
+
 /** How many times PRs of the repo entered its merge queue at or after `since` (one `request-merge` effect per entry). 1 statement. */
 export async function countQueueEntries(db: Db, repo: string, since: string): Promise<number> {
   const q = queryDb(db);

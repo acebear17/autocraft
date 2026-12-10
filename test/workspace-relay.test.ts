@@ -162,7 +162,8 @@ describe("workspace relay", async () => {
       }
       return await all(q, o);
     }) as typeof db.all);
-    const relayed = relayWorkspaceCall(db, s, "shell", { command: "ls" }, { live: async () => true });
+    // Arguments the row keeps cut, so the claim writes twice.
+    const relayed = relayWorkspaceCall(db, s, "shell", { command: "ls", stdin: "x".repeat(5000) }, { live: async () => true });
     while (!await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws))) await new Promise((r) => setTimeout(r, 5));
     for (let i = 0; i < 100 && !failed; i++) await server.serve().catch(() => new Promise((r) => setTimeout(r, 5)));
     assert.ok(failed);

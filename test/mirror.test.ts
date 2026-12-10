@@ -31,7 +31,7 @@ import { setHomeOwner } from "../src/repos.ts";
 import { itemText, textHash } from "../src/embed/text.ts";
 import { inputHash } from "../src/runner/classify.ts";
 import { SCRATCH } from "./scratch.ts";
-import { saveSyncState, loadSyncState } from "../src/data/mirror/index.ts";
+import { saveSyncState, loadSyncState, queueSyncRequests } from "../src/data/mirror/index.ts";
 
 const node = (repo: string, number: number, state = "OPEN", updatedAt = "2026-11-02T10:00:00Z") => ({
   __typename: "Issue", repository: { name: repo }, number, title: `t${number}`, body: "", url: "u", author: { login: "a" },
@@ -78,6 +78,19 @@ test("search mode writes tracked results, ignores untracked, advances the high w
   assert.equal(await hw(db), "2026-11-02T10:00:00Z", "the high water is the newest updatedAt, not the start time");
   const at = (await db.all(db.k.selectFrom("repos").select(["name", "synced_at"]).orderBy("name"))).map((x) => ({ ...x }));
   assert.deepEqual(at, [{ name: "a", synced_at: "2026-11-02T10:05:00Z" }, { name: "b", synced_at: "2026-11-02T10:05:00Z" }], "every tracked repo counts as synced");
+});
+
+test("a poll page drops a queued re-read only after it stored the item's edited comment, though the item row is unchanged", async () => {
+  const { db } = await scratch();
+  const withComment = (body: string) => ({ ...node("a", 1), comments: { nodes: [{ id: "c1", author: { login: "x", __typename: "User" }, authorAssociation: "NONE", createdAt: "2026-11-02T09:59:00Z", body, url: "u" }] } });
+  await runSync(db, fakeClient([withComment("first")]), opts, new Date("2026-11-02T10:05:00Z"));
+  const bodies = async () => (await db.all(db.k.selectFrom("comments").select("body").where("repo", "=", "a").where("number", "=", 1))).map((r) => r.body);
+  assert.deepEqual(await bodies(), ["first"]);
+  // The edit leaves the item's updatedAt as it was; the delivery queued a re-read before this run started.
+  await queueSyncRequests(db, [{ repo: "a", number: 1, event: "issue_comment", requestedAt: "2026-11-02T10:01:00Z" }]);
+  await runSync(db, fakeClient([withComment("edited")]), opts, new Date("2026-11-02T10:06:00Z"));
+  assert.deepEqual(await bodies(), ["edited"]);
+  assert.deepEqual(await db.all(db.k.selectFrom("sync_requests").select("number")), [], "the request was dropped");
 });
 
 // A fake search over `all`: honours `updated:A..B` and the updatedAt sort on the index time (`indexedAt`, else
@@ -623,6 +636,62 @@ test("a PR whose writer opinions did not fit the page is read once on its own, a
   await reconcileRepo(db, client, "a");
   assert.equal(targeted, 2);
   assert.equal(await held(), "", "the complete reading clears the hold");
+});
+
+test("a page of 20 changed PRs is stored in a few statements, the item core hears each change once, and the links it moved are found again even after a stop", async () => {
+  const { writeItemNodes } = await import("../src/mirror.ts");
+  const { saveSettings, SETTINGS } = await import("../src/data/control/index.ts");
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "page-")), "m.db"));
+  await putRepos(db, { name: "a" });
+  await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
+  const comment = (n: number, i: number) => ({ id: `C${n}-${i}`, author: { login: "dana" }, authorAssociation: "MEMBER", createdAt: "2026-11-02T09:00:00Z", body: `Note ${i}.`, url: `https://github.com/storytold/a/pull/${n}#c${i}` });
+  const pr = (n: number, comments: number, updatedAt: string, head = "h1") => ({
+    __typename: "PullRequest", repository: { name: "a", owner: { login: "storytold" } }, number: n, title: `Change ${n}`, body: "", url: `https://github.com/storytold/a/pull/${n}`,
+    author: { __typename: "User", login: "x", databaseId: 1 }, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt, closedAt: null, state: "OPEN",
+    labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: comments }, comments: { nodes: Array.from({ length: comments }, (_, i) => comment(n, i)) }, reviews: { nodes: [] },
+    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: `b${n}`, headRefOid: head, headRepository: { nameWithOwner: "storytold/a" },
+    baseRefName: "main", closingIssuesReferences: { nodes: [] }, maintainerCanModify: true, mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] },
+    latestOpinionatedReviews: { totalCount: 0, nodes: [] },
+  });
+  const page = (comments: number, at: string, head?: string) => Array.from({ length: 20 }, (_, i) => ({ repo: "a", n: pr(i + 1, comments, at, head), readAt: new Date(at) }));
+  const rows = (site: string, stats: { sites: Map<string, { rows: number }> }) => [...stats.sites].filter(([k]) => k.includes(site)).reduce((n, [, x]) => n + x.rows, 0);
+  const requests = async () => Number((await db.get(db.k.selectFrom("relink_requests").select((eb) => eb.fn.countAll().as("n"))))!.n);
+  /**
+   * Writes a page; returns its statements, the events it stored for the item core (inbox rows) and the relink requests it stored,
+   * once the core applied them.
+   */
+  const write = async (comments: number, at: string, head?: string) => {
+    const { stats } = await db.meter(() => writeItemNodes(db, page(comments, at, head), { background: true }));
+    await db.settled();
+    return { statements: stats.statements, events: rows("inbox.ts", stats), relinks: rows("addRelinkRequests", stats) };
+  };
+  await write(3, "2026-11-02T10:00:00Z");
+  // Each PR gains one comment.
+  const changed = await write(4, "2026-11-02T10:05:00Z");
+  assert.ok(changed.statements <= 15, `a page of 20 changed PRs: ${changed.statements} statements`);
+  assert.equal(changed.events, 20, "one event per changed PR");
+  assert.equal(Number((await db.get(db.k.selectFrom("item_event_inbox").select((eb) => eb.fn.countAll().as("n"))))!.n), 0, "the core applied them");
+  // The same items read again (a poll after the webhook's re-read): nothing to hear twice.
+  assert.equal((await write(4, "2026-11-02T10:06:00Z")).events, 0);
+  // New heads may be pinned by other PRs: the write stores a relink request for each, done once it committed.
+  const moved = await write(4, "2026-11-02T10:07:00Z", "h2");
+  assert.ok(moved.statements <= 15, `a page of 20 new heads: ${moved.statements} statements`);
+  assert.equal(moved.relinks, 20, "one request per PR, with the write");
+  assert.equal(await requests(), 0, "the requests are done after the commit");
+
+  // A request a stopped process left (stored with its write, never relinked): the relinks chore finds the links.
+  const { addRelinkRequests, loadLinks } = await import("../src/data/deps/index.ts");
+  const { drainRelinkRequests } = await import("../src/deps/links.ts");
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "a", added_by: "t", added_at: "x", pipeline: 1 }));
+  for (const [number, body] of [[30, "Depends on #31"], [31, ""]] as const) {
+    await db.run(db.k.insertInto("items").values({ repo: "a", number, kind: "pr", state: "OPEN", title: `PR ${number}`, body, author: "x", head_oid: "c".repeat(40), head_ref: `b${number}`, base_ref: "main", created_at: "2026-11-02T10:00:00Z", updated_at: "2026-11-02T10:00:00Z" }));
+  }
+  const stopped = "2026-11-02T10:08:00Z";
+  await db.write(() => addRelinkRequests(db, [{ repo: "a", number: 30, kinds: "relinked", head: null, why: null, at: stopped }]));
+  assert.equal(await drainRelinkRequests(db, Date.parse(stopped) + 1_000), 0, "a request a live write may still be doing is left to it");
+  assert.equal(await drainRelinkRequests(db, Date.parse(stopped) + 10 * 60_000), 1);
+  assert.deepEqual((await loadLinks(db, [{ repo: "a", number: 30 }])).from.get("a#30")?.map((l) => `${l.on.repo}#${l.on.number}`), ["a#31"]);
+  assert.equal(await requests(), 0);
 });
 
 test("a search page moves the mark although index lag puts neighbours slightly out of order, but not when the sort is not applied", () => {

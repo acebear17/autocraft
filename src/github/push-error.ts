@@ -3,6 +3,7 @@
 import { GithubError, Transient } from "../mirror.ts";
 import { KubeError, passingStatus } from "../build/kube-api.ts";
 import { WorkspaceInfraError } from "../build/workspaces.ts";
+import { GIT_READ_ERROR } from "../build/clone-repair.ts";
 import { FORK_WORKFLOWS_REASON, WORKFLOWS_REASON, WORKFLOWS_REFUSAL, type InfraKind } from "../core/rules.ts";
 
 export { FORK_WORKFLOWS_REASON, WORKFLOWS_REASON, WORKFLOWS_REFUSAL };
@@ -21,6 +22,11 @@ export type PushFailure =
   | { kind: "workflows"; reason: string }
   /** The branch moved on GitHub, or GitHub or the network failed for a moment (`infra`): nothing about the change itself, so it runs again after a fresh read. */
   | { kind: "retry"; reason: string; infra?: InfraKind }
+  /**
+   * git on AutoCraft's side could not read an object of the pushed commit in AutoCraft's clone (`object`: the one it named), so
+   * it stopped sending and the remote hung up: the clone's, not GitHub's, and the same push fails the same way until it is repaired.
+   */
+  | { kind: "unreadable"; reason: string; object?: string }
   /** Any other refusal (the fork is gone, the repository is archived, the pack is too large, ...): a failed try with git's own words. */
   | { kind: "failed"; reason: string };
 
@@ -28,12 +34,32 @@ export type PushFailure =
 export function pushFailure(stderr: string, denied: string): PushFailure {
   const err = stderr.replace(/\s+/g, " ").trim().slice(0, 200);
   if (/stale info/i.test(err)) return { kind: "superseded", reason: "the branch moved before the push" };
+  const unreadable = unreadablePush(stderr);
+  if (unreadable) {
+    const what = unreadable.object ? `object ${unreadable.object.slice(0, 8)}` : "an object of the pushed commit";
+    return { kind: "unreadable", reason: `git could not read ${what} in AutoCraft's clone: ${err}`, ...unreadable };
+  }
   if (WORKFLOWS_REFUSAL.test(stderr)) return { kind: "workflows", reason: WORKFLOWS_REASON };
   if (/denied|403|permission|not allowed|protected branch|declined|GH013/i.test(err)) return { kind: "denied", reason: denied };
   if (/fetch first|non-fast-forward|\[rejected\]/i.test(err)) return { kind: "retry", reason: "GitHub rejected the push: the branch on GitHub moved since it was read" };
   if (!LASTING_PUSH.test(err) && TRANSIENT_PUSH.test(err)) return { kind: "retry", reason: `the push failed: ${err}`, infra: "service" };
   return { kind: "failed", reason: `the push failed: ${err}` };
 }
+
+/**
+ * git's own read error in a push's stderr (GIT_READ_ERROR), with the object id the line names when it names one; null when git
+ * read everything. Lines GitHub sent (`remote: ...`) and the ones git prints for what the server answered (`error: remote unpack
+ * failed: ...`, ` ! [remote rejected] ... (reason)`) are GitHub's side, not AutoCraft's clone, and are not read.
+ */
+export function unreadablePush(stderr: string): { object?: string } | null {
+  const line = stderr.split("\n").map((l) => l.trim()).find((l) => !SERVER_SAID.test(l) && GIT_READ_ERROR.test(l));
+  if (line === undefined) return null;
+  const object = /\b(?:[0-9a-f]{64}|[0-9a-f]{40})\b/i.exec(line)?.[0];
+  return object ? { object: object.toLowerCase() } : {};
+}
+
+/** A line of a push's stderr that carries the server's words: its own `remote:` lines, git's report of its unpack status, and of a ref it refused. */
+const SERVER_SAID = /^(?:remote:|error: remote unpack failed|! \[(?:remote )?rejected\])/i;
 
 /** A refusal that stays, whatever else git says with it (a refused pack also hangs up the connection): an HTTP 4xx but 429, a missing or read-only repository, a pack over GitHub's limits. */
 const LASTING_PUSH = /\b(?:HTTP|returned error:?) ?4(?!29)\d\d\b|repository not found|not found|read-only|archived|too large|exceeds|larger than/i;

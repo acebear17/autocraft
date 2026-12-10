@@ -76,12 +76,9 @@ export async function saveMergeSettings(db: Db, repo: string, p: MergeSettingsPa
  */
 async function replanHeld(db: Db, repo: string): Promise<void> {
   // Loaded here: the item core sits above this module.
-  const [{ recheckItem }, { changesRequestedWaits }, { itemId }] = await Promise.all([import("../item/reduce.ts"), import("../data/item/index.ts"), import("../item/contract.ts")]);
-  const at = new Date().toISOString();
-  for (const item of await changesRequestedWaits(db, repo)) {
-    await recheckItem(db, item, at, "recheck", { event: "time-due" })
-      .catch((e: unknown) => console.error(`merge settings: ${itemId(item)} not re-planned after the review takeover changed: ${e instanceof Error ? e.message : String(e)}`));
-  }
+  const [{ recheckItems }, { changesRequestedWaits }] = await Promise.all([import("../item/reduce.ts"), import("../data/item/index.ts")]);
+  const done = await recheckItems(db, await changesRequestedWaits(db, repo), new Date().toISOString(), "time-due");
+  for (const [id, r] of done) if (!r.ok) console.error(`merge settings: ${id} not re-planned after the review takeover changed: ${r.error instanceof Error ? r.error.message : String(r.error)}`);
 }
 
 /** One line: `quiet 2 min, hold auto (C / 6, 5–15 min), 4 runs, beta 1, review takeover after 24 hours`. */

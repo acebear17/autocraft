@@ -36,9 +36,9 @@ export async function answer(db: Db, questionId: number, by: By, text: string, c
   });
 }
 
-/** Withdraws an open question whose cause no longer holds. */
-export async function withdraw(db: Db, question: Question, why: string, at: string): Promise<void> {
-  await withdrawQuestion(db, question.id, why, at);
+/** Withdraws an open question whose cause no longer holds; false when it was not open. */
+export async function withdraw(db: Db, question: Question, why: string, at: string): Promise<boolean> {
+  return await withdrawQuestion(db, question.id, why, at);
 }
 
 /** Withdraws the open question of these facts when its cause is gone (design 6.2); the withdrawn question, for the event line. */

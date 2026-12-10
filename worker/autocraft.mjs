@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.3";
+export const HELPER_VERSION = "1.16.5";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -124,7 +124,7 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
 /** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[], currentHelper?: string }} StatusReply */
 /** @typedef {{ hostname: string, platform: string, arch: string }} Machine */
 /** @typedef {{ credentialHash: string, label: string, machine: Machine, helperVersion: string, scopes?: { agent?: boolean, answer?: boolean } }} LoginStart */
-/** @typedef {{ userCode: string, verifyUrl: string, interval: number, expiresIn: number }} LoginStartReply */
+/** @typedef {{ userCode: string, verifyUrl: string, interval: number, expiresIn: number, discordConnect?: string }} LoginStartReply */
 /** @typedef {"pending" | "approved" | "denied" | "expired"} LoginState */
 /** @typedef {{ state: LoginState }} LoginPollReply */
 /** The machine this runner runs on, for the login and status reports. @returns {Machine} */
@@ -937,6 +937,9 @@ export function withStreamInput(args) {
   return out;
 }
 
+/** The stop reasons of an assistant message that ends claude's turn: no tool call follows it in that turn. @type {Set<unknown>} */
+const CLAUDE_FINAL_STOP_REASONS = new Set(["end_turn", "stop_sequence", "max_tokens", "refusal"]);
+
 /** A user message as claude's stream-json input reads it. @type {SteerInput} */
 export const claudeSteer = {
   message: (text) => `${JSON.stringify({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null })}\n`,
@@ -945,10 +948,11 @@ export const claudeSteer = {
     if (!line.startsWith("{")) return false;
     try { const e = JSON.parse(line); return e?.type === "system" && e.subtype === "init"; } catch { return false; }
   },
-  // The main session's assistant message that ends its turn; a subagent's (a string parent_tool_use_id) does not end the run.
+  // The main session's assistant message that ends its turn: one with a final stop reason (CLAUDE_FINAL_STOP_REASONS). tool_use and
+  // pause_turn do not end it, and a subagent's message (a string parent_tool_use_id) does not end the run.
   turnEnded: (line) => {
-    if (!line.startsWith("{") || !line.includes('"end_turn"')) return false;
-    try { const e = JSON.parse(line); return e?.type === "assistant" && typeof e.parent_tool_use_id !== "string" && e.message?.stop_reason === "end_turn"; } catch { return false; }
+    if (!line.startsWith("{") || !line.includes('"stop_reason"')) return false;
+    try { const e = JSON.parse(line); return e?.type === "assistant" && typeof e.parent_tool_use_id !== "string" && CLAUDE_FINAL_STOP_REASONS.has(e.message?.stop_reason); } catch { return false; }
   },
   // The main session's text with no tool call and no stop reason, as claude streams it with stdin open: maybe the end of its turn.
   turnQuiet: (line) => {
@@ -2909,6 +2913,7 @@ const helperStatusFile = () => join(cacheDir(), "status.json");
  * @property {{ version: string, at: number, reason: string }} [refused]  the server refused this helper version
  * @property {{ at: number, from: string, to: string }} [update]  the last update `work` or `update` made
  * @property {{ version: string, at: number, reason: string }} [updateAvailable]  a newer runner exists that `work` did not apply (git checkout, opt-out) or is about to
+ * @property {{ path: string, at: number }} [updateSource]  the server path the last update or update check downloaded the runner from (downloadHelper)
  * @property {{ until: number, reason: string }} [cooloff]  the server gives this token no calls until then (repeated lost leases)
  * @property {Hold} [hold]  a `work` process holds its claims: a run's stop, or calls failed in a row
  * @property {{ pid: number, since: number, runner: number }} [awake]  macOS: `work` process `runner` keeps the Mac awake while calls run, through caffeinate `pid` (stayAwake); the hold counts only while both are alive
@@ -4210,6 +4215,8 @@ async function cmdLogin(argv) {
   saveCredentials({ ...loadCredentials(), pending: p });
   console.log(`To add this Task Runner, open ${r.verifyUrl}`);
   console.log(`and check that it shows the code ${r.userCode} (valid for ${Math.round(r.expiresIn / 60)} minutes).`);
+  // A Discord member an operator allows connects a restricted Task Runner by typing the code to the bot instead.
+  if (typeof r.discordConnect === "string" && /^\/autocraft runner connect [A-Z]{4}-[A-Z]{4}$/.test(r.discordConnect)) console.log(`Or, if you are allowed to connect from Discord, send there: ${r.discordConnect}`);
   if (flags.has("--no-wait")) { console.log("then run: autocraft login --wait"); return 0; }
   return awaitApproval(p, p.expiresAt ?? Date.now() + WAIT_MS);
 }
@@ -4896,6 +4903,7 @@ async function cmdStatus() {
   console.log(`reserve kept free: 5-hour ${st.reserve.fiveHour}%, weekly ${st.reserve.weekly}% (server ${server ? `${server.fiveHour}%/${server.weekly}%` : "not heard yet, default 20%/20%"}${cfg.reserve ? `, local ${cfg.reserve.fiveHour}%/${cfg.reserve.weekly}%` : ""})`);
   if (s.update) console.log(`updated from ${s.update.from} to ${s.update.to} at ${clock(s.update.at)}`);
   if (s.updateAvailable) console.log(`update to ${s.updateAvailable.version} pending: ${s.updateAvailable.reason}`);
+  console.log(s.updateSource ? `${updateSourceLine(s.updateSource.path)} (checked ${clock(s.updateSource.at)})` : "update source: not checked yet (`autocraft doctor` checks it)");
   if (c.pause) console.log(`paused ${c.pause.until === null ? "until `autocraft runner resume`" : `until ${clock(c.pause.until)}`}`);
   if (c.park) console.log(`held after a refusal ${c.park.until === null ? "until a usage reading shows headroom" : `until ${clock(c.park.until)}`}: ${c.park.reason}`);
   if (s.awake && alive(s.awake.pid) && alive(s.awake.runner)) console.log(`keeping the Mac awake (idle and system sleep) since ${clock(s.awake.since)} while calls run; the display may sleep`);
@@ -5030,11 +5038,26 @@ async function cmdDoctor() {
   const token = credentialOf(cfg);
   check(!!cfg.server && !!token, cfg.server ? `server ${cfg.server}${token ? ", credential stored" : ", no credential: run `autocraft login <server-url>`"}` : "not logged in: run `autocraft login <server-url>`");
   if (cfg.server) {
+    /** @type {string | null} */
+    let updated = null;
     try {
       let res = await fetch(`${cfg.server}${ROUTES.helperMcp}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
-      if (!res.ok || isHtml(res)) res = await fetch(`${cfg.server}${ROUTES.helper}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+      let path = res.ok && !isHtml(res) ? ROUTES.helperMcp : undefined;
+      // The paths downloadHelper tries, in its order.
+      for (const p of [ROUTES.helper, ROUTES.legacyHelper]) {
+        if (path) break;
+        res = await fetch(`${cfg.server}${p}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+        if (res.ok && !isHtml(res)) path = p;
+      }
       check(res.ok && !isHtml(res), res.ok && !isHtml(res) ? "server reachable" : isHtml(res) ? ACCESS_PROXY_MESSAGE : `server answered HTTP ${res.status}`);
+      // Which update path applies: the one past the access gate, the dashboard's own, or none (a manual update from the release).
+      console.log(`${path === ROUTES.helperMcp ? "ok  " : "warn"} ${updateSourceLine(path)}`);
+      updated = path ?? "";
     } catch (e) { check(false, `server unreachable: ${msg(e)}`); }
+    // Not part of the server check: a status file that cannot be written is no unreachable server.
+    if (updated !== null) {
+      try { updateHelperStatus((s) => ({ ...s, updateSource: { path: updated, at: Date.now() } })); } catch (e) { console.log(`warn the update source was not recorded: ${msg(e)}`); }
+    }
   }
   const tiers = Object.entries({ ...adapter.defaultTiers, ...cfg.tiers });
   check(tiers.length > 0, tiers.length ? `tiers: ${tiers.map(([t, m]) => `${t}=${m}`).join(", ")}` : `no tiers set: add "tiers" with ${adapter.id} model ids to the config`);
@@ -5914,6 +5937,7 @@ export const CLI_COMMANDS = [
   { path: ["notes", "read"], tool: "mark_notes_read", args: ["item"], usage: "<item>", summary: "mark the notes to you on an item read", example: `autocraft notes read designcraft#1557` },
   { path: ["items"], tool: "my_items", usage: "", summary: "items waiting for your answer, and the ones you started or approved", example: `autocraft items` },
   { path: ["items", "search"], tool: "search_items", usage: "[--query Q] [--view V] [--repo R] [--kind K] [--state S] [--step S] [--label L] [--author A] [--since D] [--limit N] [--cursor C]", summary: "issues and PRs as the Items page lists them: a view, state, step, label, author or title words", example: `autocraft items search --repo designcraft --view waiting` },
+  { path: ["items", "export"], tool: "export_items", jsonFormat: true, usage: "--repo R [--since T] [--cursor C] [--format json]", summary: "every open issue and PR of a repository, plus those closed or merged since T (a day, or an ISO time with Z or an offset), up to 1,000 per page with the facts a dashboard shows; --json prints the JSON alone", example: `autocraft items export --repo designcraft --since 2026-12-01T00:00:00Z --json` },
   { path: ["items", "show"], tool: "read_item", args: ["item"], usage: "<item> [--refresh | --max-age-minutes M] [--wait-seconds S]", summary: "one issue or PR as GitHub shows it; --refresh reads it from GitHub again first, --max-age-minutes only when the copy is older", example: `autocraft items show designcraft#1557` },
   { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you", example: `autocraft commands` },
   { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their switch; for maintainers and operators, their settings" },
@@ -5936,6 +5960,8 @@ export const CLI_COMMANDS = [
   { path: ["runners", "revoke"], tool: "revoke_runner", args: ["id"], usage: "<id>", summary: "remove one: its credential ends" },
   { path: ["limits"], tool: "list_agent_limits", usage: "[--format json]", summary: "agents' per-login limits: the instance settings for live workspaces and build pods at once, and each login an operator set its own for", why: OPERATOR_WHY, needs: N_OPERATOR },
   { path: ["limits", "set"], tool: "set_agent_limits", args: ["login"], usage: "<login> [--workspaces N] [--builds N]", summary: "set one login's own limit of live agent workspaces or agent build pods at once (0 clears it: the instance setting applies); audited", why: OPERATOR_WHY, needs: N_OPERATOR_COMMAND, example: `autocraft limits set kiri-n --workspaces 2 --builds 2` },
+  { path: ["discord", "channel"], tool: "set_discord_channel", args: ["channel_id"], usage: "<channel id> [--watched on|off] [--review on|off] [--runner on|off]", summary: "set a Discord channel's switches: watched, review (a review channel, where people without write access have their own pull requests and issues reviewed) and runner (allowed members connect their own restricted Task Runner there); audited", why: () => "only operators change the Discord settings (with a credential that sends commands)", needs: N_OPERATOR_COMMAND, example: `autocraft discord channel 1234567890 --review on` },
+  { path: ["discord", "runner-roles"], tool: "set_discord_runner_roles", args: ["guild_id"], rest: "role_ids", usage: "<guild id> <role id>... | <guild id> --role-ids \"\"", summary: "set the Discord roles that allow connecting a restricted Task Runner (exactly these; none: nobody can connect); audited", why: () => "only operators change the Discord settings (with a credential that sends commands)", needs: N_OPERATOR_COMMAND, example: `autocraft discord runner-roles 1234567890 2345678901` },
   { path: ["jobs"], tool: "list_jobs", usage: "[--state S] [--step S] [--limit N] [--cursor C]", summary: "pipeline jobs as on the Pipeline page", example: `autocraft jobs --state failed --limit 20` },
   { path: ["jobs", "cancel"], tool: "cancel_job", args: ["id"], usage: "<id>", summary: "cancel a pipeline job", why: repoWhy, needs: N_REPO, example: `autocraft jobs cancel 4711` },
   { path: ["tasks"], tool: "list_tasks", usage: "[--repo R] [--state S] [--limit N] [--cursor C]", summary: "build tasks as on the Tasks page (--state active: queued or running)", example: `autocraft tasks --repo designcraft --state active` },
@@ -5951,9 +5977,10 @@ export const CLI_COMMANDS = [
 
 /**
  * Server tools without a command: the task tools tell an MCP agent to run this runner's own commands, and create_token is
- * refused to a Task Runner credential, the one these commands use. `autocraft call <tool>` still reaches the task tools.
+ * refused to a Task Runner credential, the one these commands use; find_related_items has no command yet.
+ * `autocraft call <tool>` still reaches the task tools.
  */
-export const MCP_ONLY = ["next_task", "task_status", "create_token"];
+export const MCP_ONLY = ["next_task", "task_status", "create_token", "find_related_items"];
 
 const SERVER_GROUPS = new Set(CLI_COMMANDS.map((c) => c.path[0]));
 
@@ -6521,7 +6548,7 @@ Exit codes
   (workspace gone or refused); 2 for a wrong command line. The output still lists each line's exit
   code. items search exits 0 with no results.`;
 
-const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result (`monitor`: the report as JSON). Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
+const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result (`monitor` and `items export`: the tool's JSON alone). Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
 
 const COMMAND_WORDS = `Write them as you would on GitHub. A command runs only on an unambiguous instruction; otherwise
 nothing runs and the reply says what AutoCraft understood.
@@ -6669,7 +6696,7 @@ function commandHelp(words) {
   };
   const subs = docs.filter((c) => !shown.includes(c) && c.path.length > used);
   return [shown.map(block).join("\n\n"), ...(subs.length ? ["", `More under ${shown[0].path.slice(0, used).join(" ")}:`, ...subs.map((c) => `  ${usageOf(c)}`)] : []),
-    ...(shown[0].server ? ["", "Add --json for the raw result (`monitor`: the report as JSON). Exit 0 done, 1 refused or failed, 2 wrong command line."] : [])].join("\n");
+    ...(shown[0].server ? ["", "Add --json for the raw result (`monitor` and `items export`: the tool's JSON alone). Exit 0 done, 1 refused or failed, 2 wrong command line."] : [])].join("\n");
 }
 
 /** `help [<topic> | <command> | --all]`. @param {string[]} words */
@@ -6708,15 +6735,19 @@ const ACCESS_PROXY_MESSAGE = "the server answered with a web page (a login page)
 /** Whether a response is an HTML page, which is what an access proxy's login answers with. @param {Response} res */
 const isHtml = (res) => /html/i.test(res.headers.get("content-type") ?? "");
 
-/** Downloads the server's current runner from /mcp/autocraft.mjs (the path an access proxy lets through), then the earlier paths. @param {string} server */
+/**
+ * Downloads the server's current runner from /mcp/autocraft.mjs (the path an access proxy lets through), then the earlier paths;
+ * `path` is the one it came from, which the status file keeps (HelperStatusFile.updateSource). @param {string} server
+ */
 async function downloadHelper(server) {
   let res = null;
   let html = false;
+  let from = "";
   for (const path of [ROUTES.helperMcp, ROUTES.helper, ROUTES.legacyHelper]) {
     let r;
     try { r = await fetch(`${server}${path}`, { signal: AbortSignal.timeout(60_000) }); } catch (e) { if (res) continue; throw e; }
     if (r.ok && isHtml(r)) { html = true; continue; }
-    if (r.ok) { res = r; break; }
+    if (r.ok) { res = r; from = path; break; }
     res ??= r;
     if (r.status !== 404 && r.status !== 401 && r.status !== 403 && r.status < 500) break;
   }
@@ -6727,7 +6758,20 @@ async function downloadHelper(server) {
   if (/^\s*<(!doctype|html)/i.test(text)) throw new Error(ACCESS_PROXY_MESSAGE);
   const version = /export const HELPER_VERSION = "([^"]+)"/.exec(text)?.[1];
   if (!version) throw new Error("the download is not an AutoCraft Task Runner");
-  return { text, version };
+  // Only a record of the path: a status file that cannot be written does not fail the download.
+  try { updateHelperStatus((s) => ({ ...s, updateSource: { path: from, at: Date.now() } })); } catch { /* the next download notes it */ }
+  return { text, version, path: from };
+}
+
+/**
+ * Where this runner's updates come from, as one line: the path past the access gate (/mcp/autocraft.mjs), which every runner reaches;
+ * the dashboard's /worker path, which the access gate in front of a dashboard blocks for people outside the team; or neither, when the
+ * update is installed by hand from the published release. @param {string | undefined} path
+ */
+export function updateSourceLine(path) {
+  if (path === ROUTES.helperMcp) return `updates download from ${ROUTES.helperMcp}, which the access gate leaves open`;
+  if (path === ROUTES.helper || path === ROUTES.legacyHelper) return `updates download from ${path}, behind the access gate: a runner outside the team cannot reach it, so install updates by hand from the published release`;
+  return "no update path of the server answers: install updates by hand from the published release";
 }
 
 /** Writes `text` beside this file and checks that it parses; returns the staged path (the caller renames or removes it). @param {string} text */

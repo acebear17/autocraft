@@ -257,12 +257,21 @@ test("the time an item session's turn already waited counts against its queue li
   await db.close();
 });
 
-test("an item session's turn is kept for a hold's end only when a runner of the login that would take it reported it: one offering its tier, and claude for a workspace session", async () => {
+test("an item session's turn is kept for a hold's end only when a runner of the login that would take it reported it: one offering its tier, not its refused credential, and claude on a helper recent enough for workspaces", async () => {
   const MIN = 60_000;
   const codex = { harness: "codex", models: { top: "gpt-6-astra" } };
-  const others = [{ ...codex, workspace: true, kept: false }, { harness: "claude", models: { small: "haiku" }, workspace: false, kept: false }, { ...codex, workspace: false, kept: true }];
+  const claudeTop = { harness: "claude", models: { top: "opus" } };
+  const others: { label: string; harness: string; models: Record<string, string>; helperVersion?: string; refused?: boolean; workspace: boolean; kept: boolean }[] = [
+    { label: "codex, a workspace call", ...codex, workspace: true, kept: false },
+    { label: "claude without tier", harness: "claude", models: { small: "haiku" }, workspace: false, kept: false },
+    { label: "codex, a call without tools", ...codex, workspace: false, kept: true },
+    { label: "old helper, a workspace call", ...claudeTop, helperVersion: "1.3.2", workspace: true, kept: false },
+    { label: "old helper, a call without tools", ...claudeTop, helperVersion: "1.3.2", workspace: false, kept: true },
+    { label: "refused credential, a workspace call", ...claudeTop, refused: true, workspace: true, kept: false },
+    { label: "refused credential, a call without tools", ...claudeTop, refused: true, workspace: false, kept: false },
+  ];
   for (const other of others) {
-    const what = `${other.harness}, ${other.workspace ? "a workspace call" : "a call without tools"}`;
+    const what = other.label;
     const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-held-other-")), "t.db"));
     await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
     await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
@@ -271,12 +280,13 @@ test("an item session's turn is kept for a hold's end only when a runner of the 
     // Dave's claude runner holds for its reserve with no known end; his other runner's login refresh ends in 25 minutes.
     const report = async (at: number) => {
       await storeStatus(db, held, "dave", parseStatus({ slots: 1, busy: 0, readiness: "quota-held", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
-      await storeStatus(db, refreshing, "dave", parseStatus({ slots: 1, busy: 0, readiness: "login-refresh", until: new Date(until).toISOString(), harness: other.harness, models: other.models, reserve: { fiveHour: 0, weekly: 0 } }), at);
+      await storeStatus(db, refreshing, "dave", parseStatus({ slots: 1, busy: 0, readiness: "login-refresh", until: new Date(until).toISOString(), harness: other.harness, models: other.models, ...(other.helperVersion && { helperVersion: other.helperVersion }), reserve: { fiveHour: 0, weekly: 0 } }), at);
     };
     await report(t0);
     // A workspace call that only names its workspace, as a read-only sibling does.
     const id = await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 7 }], level: 0, maxAttempts: 1, forLogin: "dave", boundSlot: true, ...(other.workspace && { workspaceId: 1 }),
       bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: other.workspace ? [WORKSPACE_SERVER] : [], keepSession: true, itemSession: true, hints: {} } }, t0);
+    if (other.refused) await db.run(db.k.updateTable("remote_calls").set({ refused_token: refreshing }).where("id", "=", id));
     const sweep = async (at: number): Promise<number> => { await report(at); await db.run(db.k.updateTable("remote_calls").set({ seen_at: at }).where("id", "=", id)); return await sweepTakers(db, at); };
     const marked = async () => (await db.get(db.k.selectFrom("remote_calls").select(["state", "no_taker_since"]).where("id", "=", id)))!;
 

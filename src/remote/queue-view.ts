@@ -13,7 +13,7 @@ import type { Tier } from "./protocol.ts";
 import { CALLER_STALE_MS } from "./room.ts";
 import type { Db } from "../db/index.ts";
 import { loadQueue, pickerLoginsOf, readyRunnersOf, type QueueSnapshot } from "../data/runners/index.ts";
-import { canWriteOf as roomCanWrite, freshReady, heldUntil, itemFilterIn, loadView, takesCalls, tiersOf, type RemoteView } from "./view.ts";
+import { canWriteOf as roomCanWrite, freshReady, heldUntil, itemFilterIn, loadView, takesCalls, tiersOf, tooOldForWorkspaces, type RemoteView } from "./view.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
 import { interactivePoolHasRoom, poolHasRoom, startedOf } from "./started.ts";
 import { scaled } from "./time-scale.ts";
@@ -157,7 +157,7 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
     const own = followUp ? r.sticky_login : r.forLogin;
     const renewsAt = asked && picked === null && own ? loginRenewalOf(v, own) : null;
     const waitedMs = r.queuedMs + (r.queuedSince === null ? 0 : Math.max(0, nowMs - r.queuedSince));
-    const held = renewsAt === null && asked && picked === null && own ? usageHoldOf(v, own, r.tier, r.repos, waitedMs, canWrite) : null;
+    const held = renewsAt === null && asked && picked === null && own ? usageHoldOf(v, own, r.tier, r.repos, waitedMs, canWrite, r.refusedToken) : null;
     const pool = waits === null && asked && !followUp && picked === null && r.forLogin === null ? poolWaitOf(v, r, nowMs, showPicker) : null;
     const why = whyWaiting({ released: released && { ...released, shown: showPicker }, renews: renewsAt === null ? null : { login: own!, at: renewsAt, shown: showPicker }, held: held && { ...held, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker }, waits, pool }, runners, n, canWrite);
     // A call of repos or a task no ready runner takes is passed over, so it is no call ahead of the next; nor is one bound to a user.
@@ -179,17 +179,18 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
  * give-back check reads it: the login may write to every repo of the call (`canWrite`), none of its fresh runners that take calls
  * is ready, their reason is quota-held (loginState's rule, core-route.ts unreadyWhy), and the end the turn waits for (heldUntil)
  * keeps a call queued `queuedMs` so far within the turn's queue limit (keepsForHold, TURN_QUEUE_WAIT_MS). Like the check, the end
- * comes only from the runners that would take the turn: the claude harness, offering its `tier`. It is named only when that end is
+ * comes only from the runners that would take the turn: the claude harness, recent enough for workspace calls, not `refusedToken`,
+ * offering its `tier`. It is named only when that end is
  * a usage hold's: one that is another runner's login refresh or renewal is not. A hold the turn gives the call back
  * for is not named.
  */
-function usageHoldOf(v: RemoteView, login: string, tier: Tier, repos: readonly string[], queuedMs: number, canWrite: (login: string, repo: string) => boolean): RunnerWait | null {
+function usageHoldOf(v: RemoteView, login: string, tier: Tier, repos: readonly string[], queuedMs: number, canWrite: (login: string, repo: string) => boolean, refusedToken: number | null): RunnerWait | null {
   const key = login.toLowerCase(), s = v.snapshot, nowMs = v.now;
   if (!repos.every((repo) => canWrite(login, repo))) return null;
   const fresh = s.runners.filter((r) => r.login.toLowerCase() === key && takesCalls(r) && r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS);
   if (!fresh.length || fresh.some((r) => freshReady(s, r, nowMs)) || unreadyWhy(s, fresh) !== "quota-held") return null;
-  const until = heldUntil(s, login, nowMs, { tier, accepted: v.accepted, workspace: true });
-  const takers = fresh.filter((r) => r.harness === "claude" && tiersOf(r.models, v.accepted).has(tier));
+  const until = heldUntil(s, login, nowMs, { tier, accepted: v.accepted, workspace: true, refusedToken });
+  const takers = fresh.filter((r) => r.harness === "claude" && !tooOldForWorkspaces(r) && r.tokenId !== refusedToken && tiersOf(r.models, v.accepted).has(tier));
   const quotaEnds = takers.flatMap((r) => (r.readiness === "quota-held" && r.until !== null && Date.parse(r.until) > nowMs ? [Date.parse(r.until)] : []));
   if (until === null || !quotaEnds.length || Math.min(...quotaEnds) !== until) return null;
   return keepsForHold(until, nowMs, queuedMs, TURN_QUEUE_WAIT_MS) ? { login, hold: "usage-limit", until } : null;

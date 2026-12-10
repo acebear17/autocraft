@@ -52,10 +52,14 @@ test("every audited write in write.ts takes its identity from a grant", () => {
   const calls = src.split("\n").filter((l) => /\b(recorded|viaGh)\(w, /.test(l) && !/function /.test(l));
   assert.ok(calls.length >= 25, `found ${calls.length} audited calls`);
   for (const l of calls) assert.match(l, /\b(recorded|viaGh)\(w, (idOf\(w, g(, "close")?\)|identity|"legacy"|`user:\$\{w\.login\}`), /, l.trim().slice(0, 80));
-  // The rows started with begin() directly (labels) carry the identity in their details.
+  // The rows started with begin() or beginMany() directly (labels) carry the identity in their details.
   const begins = src.split("\n").filter((l) => /\bbegin\(w, /.test(l) && !/function /.test(l));
   assert.equal(begins.length, 2);
-  for (const l of begins) assert.match(l, /begin\(w, (action, target, details(, owner)?|"labels-apply", .*det\(it\)(, undefined, unsent)?)\)/);
+  for (const l of begins) assert.match(l, /begin\(w, (action, target, details(, owner)?|action, r\.target, r\.details, undefined, beforePark)\)/);
+  const many = src.split("\n").filter((l) => /\bbeginMany\(w, /.test(l) && !/function /.test(l));
+  assert.equal(many.length, 1);
+  assert.match(many[0]!, /beginMany\(w, "labels-apply", .*details: dets\[k\]!/);
+  assert.match(src, /const dets = await mapSeq\(items, det\);/);
   assert.match(src, /identity: await idOf\(w, it\.g\)/);
 });
 

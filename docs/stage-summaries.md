@@ -60,7 +60,7 @@
 
 ## Label
 
-**What.** Writes each settled type and flag to GitHub.
+**What.** Writes each settled type and flag, and the priority of pull requests, to GitHub.
 
 **When.** In batches, for repos that are On.
 
@@ -68,7 +68,7 @@
 
 **You see.** Labels on the GitHub item.
 
-**Can go wrong.** In an Off repo, the stage only plans. A label a person set is skipped and reported.
+**Can go wrong.** In an Off repo, the stage only plans. An item with a type label a person set gets no type label or flags and is reported, though a pull request still gets its priority label.
 
 ## Item work
 

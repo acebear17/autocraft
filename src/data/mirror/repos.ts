@@ -11,11 +11,17 @@ const mark = (db: Db, rows: readonly Record<string, string | null>[], cols: Reco
 /** Repo rows by name. A scoped handle shows tracked repos only; `all` reads every repo. */
 export async function loadRepos(db: Db, o: { names?: string[]; all?: boolean } = {}): Promise<Map<string, RepoRow>> {
   if (o.names && !o.names.length) return new Map();
-  const q = queryDb(db);
-  const base = q.k.selectFrom((o.all ? "main.repos" : "repos") as "repos").select(kx.cols("repos"));
-  const rows = await q.all((o.names ? base.where(kx.inList(db, "name", o.names)) : base).orderBy("name"));
-  return new Map(rows.map((r) => [r.name, r]));
+  return reposOf(await queryDb(db).all(reposQuery(db, o)));
 }
+
+/** The query of loadRepos, for a statement that reads it beside its own; reposOf maps its rows. */
+export function reposQuery(db: Db, o: { names?: readonly string[]; all?: boolean } = {}) {
+  const base = queryDb(db).k.selectFrom((o.all ? "main.repos" : "repos") as "repos").select(kx.cols("repos"));
+  return (o.names ? base.where(kx.inList(db, "name", [...o.names])) : base).orderBy("name");
+}
+
+/** Repo rows by name, as loadRepos gives them. Pure. */
+export const reposOf = (rows: readonly Record<string, unknown>[]): Map<string, RepoRow> => new Map((rows as RepoRow[]).map((r) => [r.name, r]));
 
 /** Repo names (visible-repo lists, the public set). */
 export async function loadRepoNames(db: Db, o: { names?: string[]; all?: boolean } = {}): Promise<string[]> {

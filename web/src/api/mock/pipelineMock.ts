@@ -31,7 +31,7 @@ const STEPS: Omit<PipelineStep, "lastJob">[] = [
   },
   {
     name: "labels-apply", title: "Apply labels on GitHub", stage: 4, requires: "operator", unavailable: null,
-    description: "Puts the settled type label and flags of the current classification run onto the open items of one repo on GitHub, in a repo approved for labelling.",
+    description: "Puts the settled type label and flags of the current classification run, and the priority label of rated pull requests, onto the open items of one repo on GitHub, in a repo approved for labelling.",
     params: [{ name: "repo", label: "Repo", kind: "repo", options: REPOS, required: true }, { name: "limit", label: "At most", kind: "int", min: 1, max: 5000, default: 500, help: "items to label in this job", required: false }],
   },
   {

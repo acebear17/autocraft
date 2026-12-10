@@ -31,6 +31,16 @@ export const liveJobOfFinding = (db: Db, eb: kx.AnyEb, steps: string[], repoRef:
 export const jobEnded = (eb: kx.AnyEb, jobIdRef: kx.Ex): AliasableExpression<SqlBool> =>
   eb.exists(kx.schemaEb(eb).selectFrom("main.jobs as je").select(one(eb)).where("je.id", "=", kx.exprOf(eb, jobIdRef)).where("je.state", "in", ENDED));
 
+/**
+ * The job in `jobIdRef` is a core task job (step `task`) that ended, and the item task it ran (its params' `task`) is no longer
+ * queued or running: no later job of that task comes back for what it left.
+ */
+export const endedTaskJob = (db: Db, eb: kx.AnyEb, jobIdRef: kx.Ex): AliasableExpression<SqlBool> => {
+  const t = kx.schemaEb(eb);
+  return eb.exists(t.selectFrom("main.jobs as jt").select(one(eb)).where("jt.id", "=", kx.exprOf(eb, jobIdRef)).where("jt.step", "=", "task").where("jt.state", "in", ENDED)
+    .where((e) => e.not(e.exists(t.selectFrom("main.tasks as tt").select(one(eb)).where("tt.id", "=", kx.jsonNum(db, "jt.params", "$.task") as any).where("tt.state", "in", ["queued", "running"])))));
+};
+
 /** The job in `jobIdRef` is of the approved lane: a person started or approved the PR it works on (src/runner/concurrency.ts). */
 export const approvedLaneJob = (db: Db, eb: kx.AnyEb, jobIdRef: kx.Ex): AliasableExpression<SqlBool> =>
   eb.exists(kx.schemaEb(eb).selectFrom("main.jobs as ja").select(one(eb)).where("ja.id", "=", kx.exprOf(eb, jobIdRef)).where((e) => approvedOf(db, e, "ja.params")));

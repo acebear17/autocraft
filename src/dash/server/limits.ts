@@ -3,7 +3,7 @@
 // bounded wait (for upstream image fetches and embeddings).
 import { LIMITER_KEYS, trimKeys } from "./util.ts";
 
-/** Refills `perSec` tokens a second up to `burst`; `take` spends one. */
+/** Refills `perSec` tokens a second up to `burst`; `take` spends one, or `amount` at once. */
 export class TokenBucket {
   #buckets = new Map<string, { tokens: number; at: number }>();
   #burst: number;
@@ -13,8 +13,11 @@ export class TokenBucket {
     this.#burst = burst;
     this.#perSec = perSec;
   }
-  /** Seconds to wait before a token is available, or 0 when one was taken. */
-  take(key: string, now = Date.now()): number {
+  /**
+   * Seconds to wait before `amount` tokens are available, or 0 when they were taken; nothing is taken while it says wait.
+   * An amount above the burst spends a full bucket, so it waits for one instead of never fitting.
+   */
+  take(key: string, amount = 1, now = Date.now()): number {
     if (this.#buckets.size >= LIMITER_KEYS && !this.#buckets.has(key)) {
       // A full bucket is the same as no entry; a walk at most once per refill time.
       this.#swept = trimKeys(this.#buckets, now, this.#swept, (this.#burst / this.#perSec) * 1000, (b) => b.tokens + ((now - b.at) / 1000) * this.#perSec >= this.#burst);
@@ -25,11 +28,12 @@ export class TokenBucket {
     // Re-inserted, so the map stays in order of last use and the least recent go first.
     this.#buckets.delete(key);
     this.#buckets.set(key, b);
-    if (b.tokens >= 1) {
-      b.tokens -= 1;
+    const need = Math.min(Math.max(amount, 0), this.#burst);
+    if (b.tokens >= need) {
+      b.tokens -= need;
       return 0;
     }
-    return Math.max(1, Math.ceil((1 - b.tokens) / this.#perSec));
+    return Math.max(1, Math.ceil((need - b.tokens) / this.#perSec));
   }
 }
 

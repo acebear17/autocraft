@@ -99,6 +99,19 @@ test("ask author keeps the person's words for the author, unless they speak abou
   const p = parse("ask the author to wire the group editor into the tab bar");
   assert.deepEqual(p.kind === "commands" && p.parts, [{ word: "ask-author", args: "wire the group editor into the tab bar" }]);
   assert.equal(parse("ask the author to rebase, then merge when they push").kind, "ambiguous");
+  // A model's recommendation means its words for the author as written, conditions and questions included.
+  for (const words of ["Once lib#12 merges, point the rev at it", "Which version do you run?"]) {
+    const r = parse(`ask author ${words}`, { titles: true, repo: "org/app" });
+    assert.deepEqual(r.kind === "commands" && r.parts, [{ word: "ask-author", args: words }], words);
+  }
+  // A command after a model's words, or on a later addressed line after a person's colon, is not part of the author's message.
+  for (const text of ["ask author Which version do you run?, close", "ask author, then merge", "ask author Which?, implement"]) {
+    assert.equal(parse(text, { titles: true, repo: "org/app" }).kind, "ambiguous", text);
+  }
+  assert.equal(parseComment("@app ask author: rebase please\n@app merge", "app", { repo: "org/app" })?.kind, "ambiguous");
+  // A person's colon form: the words after the colon are the author's, unscanned.
+  const colon = parse("ask the author: once #12 merges, rebase, maybe?");
+  assert.deepEqual(colon.kind === "commands" && colon.parts, [{ word: "ask-author", args: "once #12 merges, rebase, maybe?" }]);
 });
 
 test("politeness around a whole command keeps it an exact match; a leading no or a trailing for now only beside a hold", () => {

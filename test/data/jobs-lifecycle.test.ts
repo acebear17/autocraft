@@ -78,7 +78,8 @@ both("recordResult adds a run's sites to the record of earlier runs, keeps the t
   // Site i has i round trips and i + 1 statements; the second run sends more of five of them.
   const run = (from: number, n: number) => new Map(Array.from({ length: n }, (_, j) => [`site ${from + j}`, { statements: from + j + 1, roundTrips: from + j, rows: 2, ms: 0.5 }]));
   const total = (m: Map<string, { statements: number; roundTrips: number }>) => [...m.values()].reduce((t, s) => ({ statements: t.statements + s.statements, roundTrips: t.roundTrips + s.roundTrips }), { statements: 0, roundTrips: 0 });
-  const first = run(0, 25), second = run(20, 5);
+  // More sites than the record keeps, and a second run that adds to five of the ranked ones.
+  const first = run(0, TOP_SITES + 5), second = run(TOP_SITES, 5);
   const record = async () => (await loadJobs(db, [id!])).get(id!)!;
   await recordResult(db, id!, { stats: { ...total(first), ms: 12, effects: 0, sites: [first], sitesBefore: (await record()).db_sites } });
   const between = parseDbSites((await record()).db_sites);

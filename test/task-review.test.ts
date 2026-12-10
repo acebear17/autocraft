@@ -7,6 +7,7 @@ import { test } from "node:test";
 import type { ItemEvent, ItemKey, ItemRow } from "../src/item/contract.ts";
 import type { RunEnd, SessionInput, SessionReport, Task } from "../src/task/contract.ts";
 import { applyIntent } from "../src/item/reduce.ts";
+import { commentPieces, GITHUB_COMMENT_MAX, noteLine } from "../src/github/note.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
 import { planPrompt } from "../src/task/kinds/plan.ts";
 import { implementPrompt } from "../src/task/kinds/implement.ts";
@@ -113,7 +114,7 @@ test("an issue review's recommendation is one decision: a close beside the imple
   assert.ok(mixed.end === "outcome" && mixed.outcome === "failed", "work beside a backlog is no single decision: the review runs again");
 });
 
-test("an issue review whose recommendation does not read fails the try instead of coming back as a question", () => {
+test("an issue review whose recommended commands do not read asks a maintainer with its text; one without a recommendation or text fails the try", () => {
   const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
   const report = (recommendation?: unknown) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", ...(recommendation !== undefined && { recommendation }) })) as SessionReport;
   const plain = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement: store it per document" }));
@@ -122,10 +123,18 @@ test("an issue review whose recommendation does not read fails the try instead o
   const thenMerge = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement: store it per document, then merge" }));
   assert.ok(thenMerge.end === "outcome" && thenMerge.outcome === "replied", "words after the colon are the instructions, however they read");
   assert.deepEqual(thenMerge.result?.recommendation?.commands.map((c) => c.word), ["implement"]);
-  const unread = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement it, maybe later" }));
-  assert.ok(unread.end === "outcome" && unread.outcome === "failed", "an implement the parser cannot read runs the review again");
-  assert.match(unread.end === "outcome" ? unread.result?.summary ?? "" : "", /bug is real/, "the summary is kept");
-  assert.equal(unread.end === "outcome" && unread.outcome === "failed" ? unread.why : "", "an issue review gave no recommendation whose commands read: `implement it, maybe later`");
+  const asks = reviewKind.end(issueTask, report({ text: "Ask which version they run.", commands: "ask author Which version do you run?" }));
+  assert.ok(asks.end === "outcome" && asks.outcome === "replied");
+  assert.deepEqual(asks.result?.recommendation?.commands, [{ word: "ask-author", words: "Which version do you run?" }], "the words after ask author go to the reporter");
+  const unread = reviewKind.end(issueTask, report({ text: "Implement the smaller fix first.", commands: "implement it, maybe later" }));
+  assert.ok(unread.end === "outcome" && unread.outcome === "needs-decision", "an implement the parser cannot read asks a maintainer");
+  assert.match(unread.result?.summary ?? "", /bug is real/, "the summary is kept");
+  const q = unread.result?.question;
+  assert.ok(q?.text.includes("Implement the smaller fix first.") && q.text.includes("`implement it, maybe later`"), "the question shows the text and the commands as written");
+  assert.deepEqual(q?.recommendation, [], "a yes runs nothing");
+  assert.deepEqual(q?.options.map((o) => o.commands.map((c) => c.word)), [["ask-author"], ["implement"], ["backlog"], ["close"]]);
+  const said = (unread.result?.reply ?? "").split("\n").find((l) => l.startsWith("Recommendation:")) ?? "";
+  assert.match(said, /Implement the smaller fix first/, "the posted review ends with the recommendation's text");
   const noText = reviewKind.end(issueTask, report({ commands: "implement" }));
   assert.ok(noText.end === "outcome" && noText.outcome === "failed", "a recommendation without text runs the review again");
   assert.equal(noText.end === "outcome" && noText.outcome === "failed" ? noText.why : "", "an issue review's recommendation had no text", "the reason does not blame commands that read");
@@ -133,7 +142,7 @@ test("an issue review whose recommendation does not read fails the try instead o
   assert.ok(none.end === "outcome" && none.outcome === "failed", "an issue review with no recommendation runs again");
 });
 
-test("a full review whose recommendation does not read fails the try instead of coming back as a plain merge", () => {
+test("a full review whose recommended commands do not read asks a maintainer with its text instead of coming back as a plain merge", () => {
   const fullTask: Task = { ...task, scope: "full", trigger: {} };
   const report = (o: Record<string, unknown>) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "One small finding.", ...o })) as SessionReport;
   const at = (goal: "review" | "merge") => ({ standing: { goal, started: null, approved: null }, parts: [], ownerStatements: [] }) as unknown as SessionInput;
@@ -147,9 +156,19 @@ test("a full review whose recommendation does not read fails the try instead of 
   assert.ok(approved.end === "outcome" && approved.outcome === "replied", "a merge goal asks nothing from the recommendation");
   const clean = end({ outcome: "nothing-to-do" });
   assert.ok(clean.end === "outcome" && clean.outcome === "replied", "a clean review may leave it out");
-  const unread = end({ recommendation: { text: "Fix it.", commands: "fix it, maybe later" } });
-  assert.ok(unread.end === "outcome" && unread.outcome === "failed");
-  assert.match(unread.why, /^a full review gave no recommendation whose commands read/, "the reason names the full review");
+  const waits = "Once lib#12 merges, point the rev at it";
+  const waitsFor = end({ recommendation: { text: "Wait for the library fix.", commands: `ask author ${waits}` } });
+  assert.ok(waitsFor.end === "outcome" && waitsFor.outcome === "replied");
+  assert.deepEqual(waitsFor.result?.recommendation?.commands, [{ word: "ask-author", words: waits }], "the words after ask author go to the author");
+  const unread = end({ recommendation: { text: "Fix the bound before the merge.", commands: "fix it, maybe later" } });
+  assert.ok(unread.end === "outcome" && unread.outcome === "needs-decision");
+  const q = unread.result?.question;
+  assert.ok(q?.text.includes("Fix the bound before the merge.") && q.text.includes("`fix it, maybe later`"), "the question shows the text and the commands as written");
+  assert.deepEqual(q?.options.map((o) => o.commands.map((c) => c.word)), [["ask-author"], ["fix", "merge"], ["close"]]);
+  assert.match((unread.result?.reply ?? "").split("\n").find((l) => l.startsWith("Recommendation:")) ?? "", /Fix the bound before the merge/);
+  const noText = end({ recommendation: { commands: "fix it, maybe later" } });
+  assert.ok(noText.end === "outcome" && noText.outcome === "failed", "without text nothing says what the review recommends: it runs again");
+  assert.match(noText.why, /^a full review gave no recommendation whose commands read/, "the reason names the full review");
   const asks = end({ outcome: "needs-decision", question: { text: "Keep the new format?", options: [{ label: "Keep it", commands: "merge" }, { label: "Close", commands: "close" }] } });
   assert.ok(asks.end === "outcome" && asks.outcome === "needs-decision", "a decision needs no recommendation");
 });
@@ -179,8 +198,7 @@ test("an issue review's implement instructions longer than the display limits re
   }
 
   const line = (end.result.reply ?? "").split("\n").find((l) => l.startsWith("Recommendation:")) ?? "";
-  assert.ok(line.endsWith("…"), "the posted review still shortens its recommendation");
-  assert.ok(!(end.result.reply ?? "").includes(words.trim()));
+  assert.equal(line, `Recommendation: ${words.trim()}`, "the posted review gives the whole recommendation");
 });
 
 test("an issue review whose recommended commands are over the limit a command takes fails the try instead of passing on cut instructions", () => {
@@ -212,4 +230,56 @@ test("a full review's breaks keep the listed consumers with a positive whole num
   }
   const unlisted = reviewKind.end(fullTask, report([{ consumer: "photocraft", uses: 12 }]), { ...input, consumers: undefined });
   assert.ok(unlisted.end === "outcome" && unlisted.outcome === "replied" && !("breaks" in unlisted.result), "a task that listed no consumers keeps no breaks");
+});
+
+/** Model prose of about `n` characters, with no "…" and single spaces, as a report's text is kept. */
+const prose = (tag: string, n: number): string => Array.from({ length: Math.ceil(n / 12) }, (_, i) => `${tag}w${i}`).join(" ");
+
+test("a full review posts its summary and every finding in full, and keeps the details the model wrote", () => {
+  const fullTask: Task = { ...task, scope: "full", trigger: {} };
+  const summary = prose("sum", 3000), details = [prose("one", 2600), prose("two", 2600)];
+  const report = JSON.parse(JSON.stringify({
+    outcome: "replied", summary, recommendation: { text: prose("rec", 1200), commands: "fix 1, then merge" },
+    findings: details.map((detail, i) => ({ title: `Finding ${i + 1}`, detail, file: "src/lib.rs", line: i + 1, class: i ? null : "regression" })),
+  })) as SessionReport;
+  const end = reviewKind.end(fullTask, report);
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  const reply = end.result.reply ?? "";
+  for (const whole of [summary, ...details]) assert.ok(reply.includes(whole), "the posted review holds the text whole");
+  assert.ok(!reply.includes("…"), "nothing is cut");
+  assert.deepEqual(end.result.findings?.map((f) => f.detail), details, "the stored findings keep the reported details");
+  assert.equal(end.result.summary, summary);
+});
+
+test("a review over GitHub's comment limit is posted in several comments that together hold every line", () => {
+  const fullTask: Task = { ...task, scope: "full", trigger: {} };
+  const findings = Array.from({ length: 30 }, (_, i) => ({ title: `Finding ${i + 1}`, detail: prose(`f${i}`, 5000), file: "src/lib.rs", line: i + 1, class: null }));
+  const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "Many findings.", recommendation: { text: "Fix them all.", commands: "fix 1, then merge" }, findings })) as SessionReport;
+  const end = reviewKind.end(fullTask, report);
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  const reply = end.result.reply ?? "";
+  assert.ok(reply.length > GITHUB_COMMENT_MAX);
+  const out = applyIntent(row, { item, at: T0, kind: "run-ended", taskId: 1, runId: 9 } as ItemEvent, { facts: null, task: fullTask, end });
+  const comments = out.effects.filter((e) => e.kind === "comment" && e.key?.startsWith("task-reply:"));
+  assert.equal(comments.length, 1, "one effect posts the pieces one after the other, so they come out in order");
+  const effect = comments[0]!;
+  assert.ok(effect.kind === "comment" && effect.more?.length, "the reply is split");
+  const note = noteLine({ by: "model", kind: "review", model: null });
+  const bodies = effect.kind === "comment" ? [effect.body, ...(effect.more ?? [])] : [];
+  for (const b of bodies) assert.ok(`${note}\n\n${b}`.length <= GITHUB_COMMENT_MAX, "each comment fits with its note line");
+  assert.equal(bodies.join("\n"), reply, "the pieces hold every line, in order");
+
+  const line = prose("long", GITHUB_COMMENT_MAX * 2);
+  const pieces = commentPieces(line);
+  assert.ok(pieces.length > 1 && pieces.every((p) => p.length < GITHUB_COMMENT_MAX), "a line over the limit is split");
+  assert.equal(pieces.join(" "), line, "no word of it is lost");
+  const unbroken = `a${"😀".repeat(GITHUB_COMMENT_MAX)}`;
+  const split = commentPieces(unbroken);
+  assert.equal(split.join(""), unbroken, "a line without spaces is split at the limit");
+  assert.ok(split.every((p) => !/[\uD800-\uDBFF]$/.test(p)), "never inside a character");
+
+  const code = ["```ts", ...Array.from({ length: 40 }, (_, i) => `const v${i} = ${i};`), "```"].join("\n");
+  const fenced = commentPieces(`intro\n${code}\noutro`, 200);
+  assert.ok(fenced.length > 1);
+  for (const p of fenced) assert.ok(p.length <= 200 && (p.match(/^```/gm) ?? []).length % 2 === 0, "each piece opens and closes its code block");
 });

@@ -7,24 +7,20 @@
 // running beside it commits late.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { createEnv } from "../src/build/envs.ts";
 import { withSettingsSnapshot } from "../src/data/control/index.ts";
 import type { Exec } from "../src/github/exec.ts";
-import { AUTO_RULE } from "../src/item/contract.ts";
 import { openBatch, updateBatches } from "../src/data/merge/index.ts";
 import { emit } from "../src/item/events.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { withSharedReads } from "../src/item/pass-reads.ts";
-import { runQueue, type ApplyMergeEvent, type MergeAdapter } from "../src/merge/adapter.ts";
+import type { ApplyMergeEvent } from "../src/merge/adapter.ts";
 import { queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
 import { forgetTold } from "../src/merge/train/pass.ts";
-import type { CarCi, TrainDeps } from "../src/merge/train/types.ts";
-import type { Querier } from "../src/mirror.ts";
 import { queueStatusEffects, writeStatusComment } from "../src/prstatus/write.ts";
 import { EFFECTS_AT_ONCE, enqueue, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
 import { effectsStep, effectsWork, emitPass, MERGE_PASSES_AT_ONCE, mergeStep, mergeWork, statusDue, statusStep } from "../src/runner/core-steps.ts";
 import { loadLastJobPerStep } from "../src/data/jobs/index.ts";
-import { scheduleCore } from "../src/runner/core-schedule.ts";
+import { QUEUE_POLL_MS, scheduleCore } from "../src/runner/core-schedule.ts";
 import { dueEffects } from "../src/data/effects/index.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import type { Effect, EffectRow } from "../src/effects/contract.ts";
@@ -33,40 +29,32 @@ import { setRepoSwitches } from "../src/data/control/index.ts";
 import { applyPlaces, type PlaceEvent } from "../src/item/place.ts";
 import { openBurst } from "../src/data/merge/train.ts";
 import { expectFlat } from "./helpers/query-count.ts";
-import { T0, T1, tmpdir, world, type World } from "./world-db.ts";
+import { queuedSetup, setup, trainMerge } from "./helpers/queue-world.ts";
+import { T0, T1, type World } from "./world-db.ts";
 
 /** T1 as the service writes times: the outbox moves its `now` on as it runs and compares times as text, milliseconds included. */
 const AT = new Date(T1).toISOString();
 
-let current: World[] = [];
-afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); installEffectWriters({}); forgetTold(); });
-
-/** Tracked repo "app" with its merge check on and PRs 1..n approved for merge and queued, the item core on. */
-async function setup(n: number): Promise<World> {
-  const w = await (await world()).repo();
-  current.push(w);
-  installFactsDeps({ sensitive: async () => [] });
-  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1'), ('merge_check:app', 'on')").run();
-  for (let i = 1; i <= n; i++) {
-    const head = `${i}`.padEnd(40, "a");
-    await w.pr(i, { head });
-    await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(i);
-    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, wait_detail, merge_head, merge_mode, merge_queued_at, updated_at)
-      VALUES ('app', ?, 'pr', 'waiting', 'merge', ?, ?, ?, 'ci', 'queue:app', ?, ?, ?, 'direct', ?, ?)`).run(i, AUTO_RULE, T0, head, T0, JSON.stringify({ head, running: 0, total: 1 }), head, T0, T0);
-  }
-  return w;
-}
+afterEach(() => { installFactsDeps({}); installEffectWriters({}); forgetTold(); });
 
 /** A fake GitHub for both writes, which records each write's target (`comment` or `check` and the PR number). */
 function fakeGitHub(): { exec: Exec; seen: string[] } {
   const seen: string[] = [];
   let id = 0;
   const exec: Exec = async (_cmd, args, opts) => {
+    // A status comment's writer reads the item's update time just before it posts: a read, not a write.
+    if (args.includes(".updated_at")) return { code: 0, stdout: "2026-01-01T00:00:00Z\n", stderr: "" };
     const check = args.some((a) => a.includes("check-runs"));
     const body = (check ? JSON.parse(opts?.input ?? "{}") : {}) as { head_sha?: string };
-    // `gh pr comment <number> ...` for a status comment, `gh api ... check-runs` with the head in its body for a check.
-    seen.push(check ? `check ${body.head_sha?.replace(/a+$/, "")}` : `comment ${args[args.indexOf("comment") + 1]}`);
-    return check ? { code: 0, stdout: JSON.stringify({ id: ++id }), stderr: "" } : { code: 0, stdout: `https://github.com/x/app/pull/1#issuecomment-${++id}\n`, stderr: "" };
+    // `gh api -X POST repos/<owner>/<repo>/issues/<number>/comments` for a status comment, answered with the comment, `gh api ...
+    // check-runs` with the head in its body for a check.
+    const posted = /\/issues\/(\d+)\/comments$/.exec(args.find((a) => a.startsWith("repos/")) ?? "")?.[1];
+    seen.push(check ? `check ${body.head_sha?.replace(/a+$/, "")}` : `comment ${posted ?? args[args.indexOf("comment") + 1]}`);
+    if (check) return { code: 0, stdout: JSON.stringify({ id: ++id }), stderr: "" };
+    const url = `https://github.com/x/app/pull/1#issuecomment-${++id}`;
+    return posted
+      ? { code: 0, stdout: JSON.stringify({ id, node_id: `IC_${id}`, body: opts?.input ?? "", created_at: "2026-01-01T00:00:01Z", html_url: url, user: { login: "app[bot]", type: "Bot" } }), stderr: "" }
+      : { code: 0, stdout: `${url}\n`, stderr: "" };
   };
   return { exec, seen };
 }
@@ -87,8 +75,12 @@ function install(exec: Exec): void {
  */
 const PER_WRITE = 6;
 
-/** A status comment's writer also reads the PR's status row and item row and its repo's grant (two), and saves the status row. */
-const PER_STATUS = PER_WRITE + 5;
+/**
+ * A status comment's writer also reads the PR's status row and item row and its repo's grant (two), saves the status row, and
+ * stores the comment it posted in the mirror with the item's comment count and update time (two) after reading the names a comment
+ * addresses the pipeline by (three), so its webhook delivery reads nothing again.
+ */
+const PER_STATUS = PER_WRITE + 10;
 /** A merge check's writer also reads what the check is wanted for (five) and its repo's grant (two); its check run is not paced. */
 const PER_CHECK = PER_WRITE + 7;
 
@@ -124,9 +116,10 @@ test("a merge check costs a fixed number of statements, however many one run sen
 
 /**
  * Statements one write sent alone may cost: the read of what was posted, the guard, the audit around the call and the save. A
- * comment's audit also reads its earlier tries and the write pace (src/github/write.ts); neither reads the item's state or view.
+ * comment's audit also reads its earlier tries and the write pace (src/github/write.ts), and a new status comment is stored in
+ * the mirror (two, after three reads of the names a comment addresses the pipeline by); neither reads the item's state or view.
  */
-const ONE_WRITE = { "merge-check": 8, "status-comment": 12 } as const;
+const ONE_WRITE = { "merge-check": 8, "status-comment": 16 } as const;
 
 /** Item #1's pending row of `kind`, as the outbox reads it. */
 async function rowOf(w: World, kind: "merge-check" | "status-comment"): Promise<EffectRow> {
@@ -242,16 +235,17 @@ test("a merge job whose time is up starts no merge pass past each worker's first
     await w.db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 'op', ?, 1)").run(repo, T0);
     await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, goal, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at) VALUES (?, ?, 'pr', 'waiting', 'merge', 'ci', ?, ?, 'h', 'direct', ?, ?)").run(repo, i + 1, `queue:${repo}`, T0, T0, T0);
   }
-  const passOf = (late: boolean) => async (): Promise<string[]> => {
+  const passOf = (late: boolean, at: string) => async (): Promise<string[]> => {
     const passed: string[] = [];
     const merge = { run: async (_db: unknown, repo: string) => { passed.push(repo); await new Promise((r) => setTimeout(r, 1)); return { events: [], batches: [] }; } } as never;
-    await mergeStep(w.db, T1, { querier: null, merge }, { timeUp: async () => late });
+    await mergeStep(w.db, at, { querier: null, merge }, { timeUp: async () => late });
     return passed;
   };
-  const late = await passOf(true)();
+  const late = await passOf(true, T1)();
   assert.ok(late.length <= MERGE_PASSES_AT_ONCE && late.length < repos.length, `${late.length} of ${repos.length} repos passed once time was up`);
   assert.equal(await mergeWork(w.db, T1, { queues: true, ci: false }), true);
-  const all = await passOf(false)();
+  // A repo passed is due again once its queue's poll comes round.
+  const all = await passOf(false, new Date(Date.parse(T1) + QUEUE_POLL_MS + 1000).toISOString())();
   assert.deepEqual([...all].sort(), repos, "with time left every due repo is passed");
 });
 
@@ -512,53 +506,6 @@ test("a stop waits until a sent comment's audit row and its effect's settle are 
     resumeWritesForTests();
   }
 });
-
-/**
- * Repo "app" with PRs 1..n queued as setup() has them, approved by a maintainer, whose final review covers each head, in a repo
- * with a workspace environment: next() keeps each in the queue after the train tells it its place, so a later pass sees it again.
- */
-async function queuedSetup(n: number): Promise<World> {
-  const w = await setup(n);
-  await w.db.prepare("UPDATE item_state SET approved_by = 'maint' WHERE repo = 'app'").run();
-  for (let i = 1; i <= n; i++) {
-    await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
-      VALUES ('app', ?, 'review', 'final', 0, '{}', ?, 'done', 'replied', ?, ?)`).run(i, `${i}`.padEnd(40, "a"), T0, T0);
-  }
-  await createEnv(w.db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test" } }, "op");
-  return w;
-}
-
-/**
- * The train's outside world for the real merge pass (runQueue and the train, src/merge/adapter.ts): the default branch head reads,
- * nothing else does, so no car is built, the close rule waits (the clock is at the PRs' approval) and every queued PR is told its
- * place, as a `car-place` event.
- */
-function trainDeps(): TrainDeps {
-  const ci: CarCi = {
-    start: async () => ({ ok: false, error: "not in this test" }),
-    read: async () => { throw new Error("not in this test"); },
-    failing: async () => [],
-    rerunFailed: async () => "used" as const,
-    cancel: async () => true,
-    close: async () => {},
-    tipGreen: async () => ({ green: false, why: "not in this test", pending: true }),
-  };
-  return {
-    exec: async () => ({ code: 1, stdout: "", stderr: "not in this test" }), querier: {} as Querier, now: () => new Date(T0), root: tmpdir("effects-job-git"),
-    mainHead: async () => "m".repeat(40), ci,
-  };
-}
-
-/** The real merge pass as mergeStep's merge dep; `told` counts the `car-place` events it applies, by PR number. */
-function trainMerge(): MergeAdapter & { told: Map<number, number> } {
-  const train = trainDeps();
-  const told = new Map<number, number>();
-  const counted = (apply: ApplyMergeEvent): ApplyMergeEvent => async (e) => {
-    if (e.kind === "car-place") told.set(e.item.number, (told.get(e.item.number) ?? 0) + 1);
-    await apply(e);
-  };
-  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}) }) };
-}
 
 const total = (m: ReadonlyMap<number, number>): number => [...m.values()].reduce((a, b) => a + b, 0);
 

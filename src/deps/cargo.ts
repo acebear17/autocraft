@@ -128,12 +128,15 @@ export function cargoTreePins(manifests: readonly string[], lock: string | undef
     const k = keyOf(f);
     const p = byKey.get(k) ?? byKey.set(k, { repo: f.repo, how: f.how, ref: f.ref, commit: null, crates: [], patch: false }).get(k)!;
     if (!p.crates.includes(f.crate)) p.crates.push(f.crate);
-    if (f.patch) p.patch = true;
+    if (f.patch) {
+      p.patch = true;
+      if (!p.patched?.includes(f.crate)) (p.patched ??= []).push(f.crate);
+    }
     if (commit && !p.commit) p.commit = commit;
   };
   for (const manifest of manifests) for (const f of manifestPins(manifest)) add(f, null);
   for (const f of lockPins(lock ?? "")) add(f, f.commit);
-  for (const p of byKey.values()) p.crates.sort();
+  for (const p of byKey.values()) { p.crates.sort(); p.patched?.sort(); }
   return [...byKey.values()];
 }
 
@@ -218,7 +221,8 @@ export const cargoReader: DepReader = {
     manifest: isManifest,
     pins: (files) => cargoTreePins([...files].filter(([path]) => isManifest(path)).map(([, text]) => text), files.get("Cargo.lock")),
     setPin: setCargoRev,
-    // Only the moved packages are updated; cargo adds what the new commit brings with them.
-    lockCommand: (names) => ["cargo", "update", ...[...new Set(names)].sort().flatMap((n) => ["-p", n])],
+    // Only the moved packages are updated; cargo adds what the new commit brings with them. With none named (every moved crate
+    // comes through [patch]), `--workspace` re-resolves the moved sources without updating every other package.
+    lockCommand: (names) => (names.length ? ["cargo", "update", ...[...new Set(names)].sort().flatMap((n) => ["-p", n])] : ["cargo", "update", "--workspace"]),
   },
 };
