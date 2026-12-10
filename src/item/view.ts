@@ -7,11 +7,14 @@ import { ciMedianMsOf, eventLinesMany, fullReviewedAtHeads, issuesOfPrs, loadIte
 import { latestBreaksOf, liveTasksMany, planTasksMany, runsOfTasks } from "../data/task/index.ts";
 import { currentPlan, planRevisions } from "../task/plan.ts";
 import { newestInvestigation } from "../task/investigate.ts";
-import { liveBoundCalls, loadWorkspaces, type BoundCall, type WorkspaceRow } from "../data/build/index.ts";
+import { loadCalls } from "../data/runners/index.ts";
+import type { CallSummary } from "../data/runners/types.ts";
+import { BUILD_CHECK_STEP, liveBoundCalls, loadOpenTasks, loadWorkspaces, type BoundCall, type TaskLite, type WorkspaceRow } from "../data/build/index.ts";
+import { LICENCES_STEP, LINT_STEP } from "../task/build-check.ts";
 import { loadQueue } from "../data/runners/index.ts";
 import { queueViewIn, type QueuedCall } from "../remote/queue-view.ts";
 import { waitRecords, type CallReading } from "../sched/wait-read.ts";
-import { waitLineText, type WaitRecord } from "../sched/wait-line.ts";
+import { runNowText, waitLineText, type RunNow, type WaitRecord } from "../sched/wait-line.ts";
 import { loadView } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";
 import { queueOf, type MergeQueue } from "../merge/adapter.ts";
@@ -34,8 +37,15 @@ function openRunOf(task: Task | null, runs: ReadonlyMap<number, TaskRun[]>): Tas
 /** The queued call a running task's run waits on: a call bound to its run's workspace (its turn, or a review's pass) that no Task Runner took yet. */
 type HeldCall = { callId: number; runner: string | null };
 
-/** What a running task's run waits on: its queued call (HeldCall), and its workspace while that waits for the launcher to start it. */
-type RunHold = { held: HeldCall | null; workspace: { id: number; envId: string } | null };
+/**
+ * What a running task's run waits on: its queued call (HeldCall), its workspace while that waits for the launcher to start it, and
+ * (read only with ViewOptions.waits) its gate's queued build task (`build`) and what runs for it now (`now`): a build task of its
+ * gate, a call a Task Runner leased, or its own call bound to no workspace while queued. `claimedAt`: when the run was claimed.
+ */
+type RunHold = {
+  held: HeldCall | null; workspace: { id: number; envId: string } | null;
+  build?: { id: number; step: string; queuedAt: string } | null; now?: RunNow | null; claimedAt?: string | null;
+};
 
 /** The workspace a running task's open run holds (or, with `waits`, the one it requested): what runHoldOf reads. */
 const holdWorkspaceId = (run: TaskRun | null, waits: boolean): number | null => {
@@ -44,15 +54,37 @@ const holdWorkspaceId = (run: TaskRun | null, waits: boolean): number | null => 
 };
 
 /** What the open run waits on, from the loaded workspaces and their live bound calls. */
-function runHoldOf(run: TaskRun | null, o: { waits: boolean; workspaces: ReadonlyMap<number, WorkspaceRow>; bound: ReadonlyMap<number, BoundCall[]> }): RunHold {
+function runHoldOf(run: TaskRun | null, o: { waits: boolean; workspaces: ReadonlyMap<number, WorkspaceRow>; bound: ReadonlyMap<number, BoundCall[]>; builds: readonly TaskLite[]; calls: ReadonlyMap<number, CallSummary> }): RunHold {
   const id = holdWorkspaceId(run, o.waits);
-  if (!run || !id) return { held: null, workspace: null };
+  const gate = run && o.waits ? gateBuildsOf(o.builds) : null;
+  // A call of the run bound to no workspace: what runs for it while its gate runs nothing.
+  const own = run?.callId && !run.workspaceId ? o.calls.get(Number(run.callId)) : undefined;
+  const direct: RunNow | null = own?.state === "leased" ? { kind: "call", since: own.leasedAt ?? own.since }
+    : own?.state === "queued" ? { kind: "call-queued", since: own.queuedSince ?? own.since } : null;
+  const extra = gate ? { build: gate.queued, now: gate.now ?? direct, claimedAt: run!.claimedAt } : {};
+  if (!run || !id) return { held: null, workspace: null, ...extra };
   const ws = o.workspaces.get(id);
   const workspace = o.waits && ws?.state === "requested" ? { id: Number(ws.id), envId: ws.env_id } : null;
-  if (!run.workspaceId) return { held: null, workspace };
+  if (!run.workspaceId) return { held: null, workspace, ...extra };
   const live = ws ? o.bound.get(Number(ws.id)) ?? [] : [];
   const queued = live.find((c) => c.state === "queued");
-  return { held: queued ? { callId: queued.id, runner: run.runner?.login ?? null } : null, workspace };
+  const leased = live.find((c) => c.state === "leased");
+  const now = gate?.now ?? (leased ? { kind: "call" as const, since: leased.leasedSince ?? null } : null);
+  return { held: queued ? { callId: queued.id, runner: run.runner?.login ?? null } : null, workspace, ...extra, ...(gate && { now }) };
+}
+
+/** The build steps a running task's gate queues on its item and waits for (src/task/build-check.ts). */
+const GATE_STEPS: ReadonlySet<string> = new Set([LINT_STEP, LICENCES_STEP, BUILD_CHECK_STEP]);
+
+/** Of an item's open build tasks, the oldest queued gate task (what the run waits on) and the gate task that runs now. */
+function gateBuildsOf(builds: readonly TaskLite[]): { queued: { id: number; step: string; queuedAt: string } | null; now: RunNow | null } {
+  const gate = builds.filter((b) => GATE_STEPS.has(b.step));
+  const queued = gate.find((b) => b.state === "queued");
+  const running = gate.find((b) => b.state === "claimed" || b.state === "running");
+  return {
+    queued: queued ? { id: queued.id, step: queued.step, queuedAt: queued.queuedAt } : null,
+    now: running ? { kind: "build", id: running.id, step: running.step, since: Date.parse(running.startedAt ?? running.queuedAt) } : null,
+  };
 }
 
 /**
@@ -81,7 +113,7 @@ async function heldWhy(db: Db, held: ReadonlyMap<string, { item: ItemKey; call: 
 /**
  * Options of a views() read. `history: false`: the views leave out the item's event history (and who answered last), which its readers
  * do not show. `waits`: the views read each waiting task's place in its resource's queue (View.wait); only the surfaces that show one
- * item (the item page, get_item) ask, so lists and the status comment pay nothing.
+ * item (the item page, get_item) or a few (the monitor's list of the reader's own work, at most YOUR_ITEMS) ask, so lists and the status comment pay nothing.
  */
 export type ViewOptions = { ciMedianMs?: number | null; now?: string; history?: boolean; waits?: boolean };
 
@@ -109,13 +141,16 @@ type ChunkInputs = {
   questions: Map<string, Question>; tasks: Map<string, Task[]>; history: Map<string, EventLine[]>; planned: Map<string, Task[]>; breaks: Map<string, Break[]>;
   issues: Map<string, ItemKey>; reviewed: Set<string>; descriptions: Map<string, Description>; runs: Map<number, TaskRun[]>;
   workspaces: Map<number, WorkspaceRow>; bound: Map<number, BoundCall[]>;
+  /** The open build tasks of the items with a running task, and the open runs' own calls bound to no workspace, read only with ViewOptions.waits. */
+  builds: Map<string, TaskLite[]>; calls: Map<number, CallSummary>;
 };
 
 /**
  * Reads the view inputs of `rows` in four waves whose loaders take a fixed number of statements per chunk of keys (one each, but
  * two for the live calls), and none when no item needs them: the items' own rows in one `together` scope (questions, live tasks,
- * history, plans, breaks, linked issues, reviews at head, descriptions), then the runs of the running tasks shown, then the
- * workspaces their open runs hold, then those workspaces' live calls.
+ * history, plans, breaks, linked issues, reviews at head, descriptions), then the runs of the running tasks shown (with waits, also
+ * their items' open build tasks), then the workspaces their open runs hold (with waits, also the runs' own calls bound to no
+ * workspace), then those workspaces' live calls.
  */
 async function loadChunk(db: Db, rows: readonly ItemRow[], o: ViewOptions): Promise<ChunkInputs> {
   const items = rows.map((r) => r.item);
@@ -132,13 +167,21 @@ async function loadChunk(db: Db, rows: readonly ItemRow[], o: ViewOptions): Prom
     if (got) descriptions.set(itemId(item), { title: got.title ?? null, body: got.body ?? null });
   }
   const running = rows.map((r) => shownTask(tasks.get(itemId(r.item)) ?? [])).filter((t): t is Task => t?.state === "running");
-  const runs = await runsOfTasks(db, running.map((t) => t.id));
+  const [runs, builds] = await db.together(() => Promise.all([
+    runsOfTasks(db, running.map((t) => t.id)),
+    o.waits && running.length ? loadOpenTasks(db, running.map((t) => t.item)) : Promise.resolve(new Map<string, TaskLite[]>()),
+  ]));
   const open = running.map((t) => openRunOf(t, runs));
   const ids = [...new Set(open.map((r) => holdWorkspaceId(r, o.waits === true)).filter((id): id is number => id !== null))];
-  const workspaces = await loadWorkspaces(db, { ids });
+  // With waits, the open runs' own latest calls too (a call bound to no workspace, as a review's), for what runs for them now.
+  const callIds = o.waits ? [...new Set(open.flatMap((r) => (r?.callId && !r.workspaceId ? [Number(r.callId)] : [])))] : [];
+  const [workspaces, calls] = await db.together(() => Promise.all([
+    loadWorkspaces(db, { ids }),
+    callIds.length ? loadCalls(db, callIds) : Promise.resolve(new Map<number, CallSummary>()),
+  ]));
   const held = new Set(open.flatMap((r) => (r?.workspaceId ? [Number(r.workspaceId)] : [])));
   const bound = await liveBoundCalls(db, [...workspaces.values()].filter((w) => held.has(Number(w.id))));
-  return { questions, tasks, history, planned, breaks, issues: issueOf, reviewed, descriptions, runs, workspaces, bound };
+  return { questions, tasks, history, planned, breaks, issues: issueOf, reviewed, descriptions, runs, workspaces, bound, builds, calls };
 }
 
 /**
@@ -165,8 +208,23 @@ function gather(row: ItemRow, o: ViewOptions, c: ChunkInputs, queues: ReadonlyMa
       reviewed: readsReviewed(row) && c.reviewed.has(id),
       description: readsDescription(row) ? c.descriptions.get(id) ?? null : null,
     },
-    hold: runHoldOf(run, { waits: o.waits === true, workspaces: c.workspaces, bound: c.bound }),
+    hold: runHoldOf(run, { waits: o.waits === true, workspaces: c.workspaces, bound: c.bound, builds: c.builds.get(id) ?? [], calls: c.calls }),
   };
+}
+
+/**
+ * A working item's wait line when no queue places it: what runs for its task's open run now (runNowText), or that nothing does.
+ * Null for an item that is not working, a run whose call waits in the model queue (`held`: the state line says why), a
+ * running task with no open run, and a run no Task Runner claimed with nothing live.
+ */
+function nowOf(row: ItemRow, hold: RunHold, o: { held: boolean; runner: string | null }, nowMs: number): View["wait"] {
+  if (row.state !== "working" || o.held || !hold.claimedAt || hold.workspace) return null;
+  // A run no Task Runner claimed (an update) does its work in its job: no live call or build is no sign of a stop there.
+  if (!hold.now && !hold.build && o.runner === null) return null;
+  // The gate's task is queued but no queue reading placed it (past the claim's candidates, or a failed read): it is not "nothing".
+  const queued: RunNow | null = hold.build ? { kind: "build-queued", id: hold.build.id, step: hold.build.step, since: Date.parse(hold.build.queuedAt) } : null;
+  const a: RunNow = hold.now ?? queued ?? { kind: "none", since: Date.parse(hold.claimedAt) };
+  return { resource: a.kind === "build" || a.kind === "build-queued" ? "build" : "runner", ...runNowText(a, nowMs) };
 }
 
 export async function view(db: Db, item: ItemKey, o: ViewOptions = {}): Promise<View | null> {
@@ -202,12 +260,13 @@ export async function views(db: Db, items: ItemKey[], o: ViewOptions = {}, loade
   const nowMs = Date.now();
   const why = await heldWhy(db, held, nowMs);
   const waits = o.waits
-    ? await waitRecords(db, [...got].map(([id, g]) => ({ id, row: g.input.row, call: why.calls.get(id) ?? null, workspace: g.hold.workspace })), { nowMs, calls: why.reading })
+    ? await waitRecords(db, [...got].map(([id, g]) => ({ id, row: g.input.row, call: why.calls.get(id) ?? null, workspace: g.hold.workspace, build: g.hold.build ?? null })), { nowMs, calls: why.reading })
     : new Map<string, WaitRecord>();
   const out = new Map<string, View>();
   for (const [id, g] of got) {
     const rec = waits.get(id);
-    out.set(id, viewOf({ ...g.input, held: why.why.get(id) ?? null, wait: rec ? { resource: rec.resource, ...waitLineText(rec, nowMs) } : null }));
+    const now = !rec && o.waits ? nowOf(g.input.row, g.hold, { held: why.why.has(id), runner: g.input.runner }, nowMs) : null;
+    out.set(id, viewOf({ ...g.input, held: why.why.get(id) ?? null, wait: rec ? { resource: rec.resource, ...waitLineText(rec, nowMs) } : now }));
   }
   return out;
 }

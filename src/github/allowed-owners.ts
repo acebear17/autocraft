@@ -51,18 +51,33 @@ export function rowFor(rows: AllowedOwner[], inst: Pick<Installation, "owner" | 
  * filing-only repos, and the account the app belongs to.
  */
 export async function keptOwners(db: Db, appOwner: string | null): Promise<Map<string, { login: string; why: string }>> {
+  return keptOwnersOf(await keptRepos(db), appOwner);
+}
+
+type KeptRepo = { owner: string; name: string; kind: "tracked" | "filing-only" };
+
+function keptOwnersOf(repos: readonly KeptRepo[], appOwner: string | null): Map<string, { login: string; why: string }> {
   const out = new Map<string, { login: string; why: string }>();
   const put = (login: string, why: string): void => { if (!out.has(lower(login))) out.set(lower(login), { login, why }); };
   if (appOwner) put(appOwner, `${appOwner} owns the GitHub App`);
-  for (const r of await keptRepos(db)) put(r.owner, `${r.owner} owns the ${r.kind} repo ${r.name}`);
+  for (const r of repos) put(r.owner, `${r.owner} owns the ${r.kind} repo ${r.name}`);
   return out;
 }
 
-async function keptRepos(db: Db): Promise<{ owner: string; name: string; kind: "tracked" | "filing-only" }[]> {
-  const [tracked, repos, filing] = await db.together(() => Promise.all([control.loadTrackedRepos(db), mirror.loadRepos(db, { all: true }), discord.listFilingRepos(db)]));
+async function keptRepos(db: Db): Promise<KeptRepo[]> {
+  return (await enforceView(db, null)).keptRepos;
+}
+
+/** What enforcement decides by, read in one wave: the list, and the tracked and filing-only repos whose owners stay allowed. */
+type EnforceView = { owners: AllowedOwner[]; keptRepos: KeptRepo[]; kept: Map<string, { login: string; why: string }> };
+
+async function enforceView(db: Db, appOwner: string | null): Promise<EnforceView> {
+  const [listed, tracked, repos, filing] = await db.together(() => Promise.all([access.listAllowedOwners(db), control.loadTrackedRepos(db), mirror.loadRepos(db, { all: true }), discord.listFilingRepos(db)]));
+  const owners = listed.map((r) => ({ login: r.login, accountId: r.account_id === null ? null : Number(r.account_id), addedBy: r.added_by, addedAt: r.added_at }));
   // A tracked repo without a `repos` row has no owner to keep.
-  return [...[...tracked.keys()].flatMap((name) => { const owner = repos.get(name)?.owner; return owner ? [{ name, owner, kind: "tracked" as const }] : []; }),
+  const keptRepos = [...[...tracked.keys()].flatMap((name) => { const owner = repos.get(name)?.owner; return owner ? [{ name, owner, kind: "tracked" as const }] : []; }),
     ...filing.map((f) => ({ owner: f.owner, name: f.name, kind: "filing-only" as const }))];
+  return { owners, keptRepos, kept: keptOwnersOf(keptRepos, appOwner) };
 }
 
 /** Whether `login` is on the list; true for every login while the list is empty (nothing is enforced). */
@@ -154,7 +169,7 @@ export async function removeOwner(db: Db, by: string, login: string, app: AppSec
       if (acct?.id === row.accountId) throw new AllowedOwnerError(`${k.why}, so it stays an allowed owner.`);
     }
     const inst = list.find((i) => i.accountId === row.accountId);
-    const covered = inst ? await readGithub(() => coveredKeptRepo(db, app, inst.id, deps)) : null;
+    const covered = inst ? await readGithub(async () => coveredKeptRepo(await enforceView(db, null), app, inst.id, deps)) : null;
     if (covered) throw new AllowedOwnerError(`${row.login}'s installation covers ${covered}, so it stays an allowed owner.`);
   }
   await db.write(async () => {
@@ -168,18 +183,24 @@ export type Verdict = "off" | "allowed" | { kept: string } | "foreign";
 
 /** What enforcement does with an installation. A matching row takes GitHub's current login and, when it had none, the account id. */
 export async function verdictFor(db: Db, inst: Pick<Installation, "owner" | "accountId">, appOwner: string | null): Promise<Verdict> {
-  const owners = await allowedOwners(db);
-  if (!owners.length) return "off";
-  const row = rowFor(owners, inst);
+  return await verdictIn(db, await enforceView(db, appOwner), inst);
+}
+
+/** verdictFor on a view read before (enforceView); a matching row's rename is written, and kept in the view. */
+async function verdictIn(db: Db, view: EnforceView, inst: Pick<Installation, "owner" | "accountId">): Promise<Verdict> {
+  if (!view.owners.length) return "off";
+  const row = rowFor(view.owners, inst);
   if (row) {
     if (row.login !== inst.owner || (row.accountId === null && inst.accountId !== null)) {
       try {
         await access.renameAllowedOwner(db, row.login, inst.owner, { accountId: inst.accountId ?? row.accountId });
+        row.login = inst.owner;
+        row.accountId = inst.accountId ?? row.accountId;
       } catch { /* another row holds the login: left for an operator */ }
     }
     return "allowed";
   }
-  const kept = (await keptOwners(db, appOwner)).get(lower(inst.owner));
+  const kept = view.kept.get(lower(inst.owner));
   return kept ? { kept: kept.why } : "foreign";
 }
 
@@ -188,8 +209,8 @@ export async function verdictFor(db: Db, inst: Pick<Installation, "owner" | "acc
  * name alone: names are unique across owners, and `repos` keeps an owner's old login after a rename. A list cut at
  * installationRepos's cap throws, so an installation too large to read is kept.
  */
-async function coveredKeptRepo(db: Db, app: AppSecrets, id: number, deps: AppDeps): Promise<string | null> {
-  const kept = new Set((await keptRepos(db)).map((r) => lower(r.name)));
+async function coveredKeptRepo(view: EnforceView, app: AppSecrets, id: number, deps: AppDeps): Promise<string | null> {
+  const kept = new Set(view.keptRepos.map((r) => lower(r.name)));
   return (await installationRepos(app, id, deps, true)).find((n) => kept.has(lower(n.slice(n.indexOf("/") + 1)))) ?? null;
 }
 
@@ -199,9 +220,10 @@ export type EnforceDeps = AppDeps & { log?: (line: string) => void };
  * Uninstalls the app from `inst`'s account when the account is not allowed and the installation covers no tracked or
  * filing-only repo. Returns whether it is gone. A failed removal is audited and logged, not thrown.
  */
-export async function enforceOne(db: Db, app: AppSecrets, inst: Inst, found: "webhook" | "sweep", deps: EnforceDeps = {}): Promise<boolean> {
+export async function enforceOne(db: Db, app: AppSecrets, inst: Inst, found: "webhook" | "sweep", deps: EnforceDeps = {}, view?: EnforceView): Promise<boolean> {
   const log = deps.log ?? ((l: string) => console.log(l));
-  const v = await verdictFor(db, inst, app.owner?.login ?? null);
+  const seen = view ?? await enforceView(db, app.owner?.login ?? null);
+  const v = await verdictIn(db, seen, inst);
   if (v === "off" || v === "allowed") return false;
   if (typeof v === "object") {
     log(`github app: installation ${inst.id} on ${inst.owner} is not on the allowed owners list but kept: ${v.kept}`);
@@ -209,7 +231,7 @@ export async function enforceOne(db: Db, app: AppSecrets, inst: Inst, found: "we
   }
   let covered: string | null;
   try {
-    covered = await coveredKeptRepo(db, app, inst.id, deps);
+    covered = await coveredKeptRepo(seen, app, inst.id, deps);
   } catch (e) {
     log(`github app: installation ${inst.id} on ${inst.owner} not removed: its repos could not be read: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
     return false;
@@ -239,7 +261,10 @@ async function recordRefusal(db: Db, inst: Inst, found: string, covered: string)
 
 /** Lists the app's installations and removes those on accounts not allowed. Returns how many were removed; nothing is read while the list is empty. */
 export async function sweepInstallations(db: Db, app: AppSecrets, deps: EnforceDeps = {}): Promise<number> {
-  const owners = await allowedOwners(db);
+  // The list and the kept repos are read once for every installation; only a rename, a kept installation's refusal or a
+  // removal writes on its own.
+  const view = await enforceView(db, app.owner?.login ?? null);
+  const owners = view.owners;
   if (!owners.length) return 0;
   const list = await installations(app, deps);
   // Rows listed while GitHub could not tell their account id get it now, so they stop matching by login.
@@ -253,8 +278,9 @@ export async function sweepInstallations(db: Db, app: AppSecrets, deps: EnforceD
     }
   }
   await access.setAllowedOwnerAccounts(db, found);
+  for (const f of found) for (const o of owners) if (o.login === f.login) o.accountId = f.accountId;
   let n = 0;
-  for (const i of list) if (await enforceOne(db, app, i, "sweep", deps)) n++;
+  for (const i of list) if (await enforceOne(db, app, i, "sweep", deps, view)) n++;
   return n;
 }
 

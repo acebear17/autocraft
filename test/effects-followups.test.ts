@@ -371,6 +371,11 @@ test("follow-ups without lines in one file are all filed; one left out for its p
   assert.deepEqual(lows, ["Rename the helper"], "once, and not the one that repeats a listed part");
   assert.deepEqual(samePlaces, ["Lease expiry repeats the batch (src/a.ts:12)"]);
   assert.equal(locationOf(issueBody({ number: 1, body: "long ".repeat(2000), file: "src/a.ts", line: 3 }))?.line, 3, "a long body keeps its Location line");
+  const detail = Array.from({ length: 1700 }, (_, i) => `w${i}`).join(" ");
+  assert.ok(issueBody({ number: 1, body: detail, file: null, line: null }).includes(detail), "a finding's detail of 20,000 characters is filed whole");
+  const huge = "long ".repeat(9000);
+  const cut = issueBody({ number: 1, body: huge, file: "src/a.ts", line: 3 });
+  assert.ok(cut.length < huge.length && /cut here/.test(cut) && locationOf(cut)?.line === 3, "a body over the limit says it is cut and keeps its Location line");
   await tdb.close();
 });
 

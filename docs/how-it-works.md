@@ -20,7 +20,7 @@ Rates each item from P0 (critical) to P4 and orders the work, highest first. Sec
 
 ## Label
 
-Writes each settled type and flag to GitHub as a label. A label a person set is never changed. It runs only in repos where an operator approved labels.
+Writes each settled type and flag, and the priority of pull requests, to GitHub as a label. A label a person set is never changed. It runs only in repos where an operator approved labels.
 
 ## Starting and answering
 

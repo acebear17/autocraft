@@ -9,29 +9,35 @@ import { loadClaimInputs, loadEnvs, loadWorkspacePass, type ClaimInputs, type En
 import { loadPaceRooms, readConfig, SETTINGS, type Config } from "../data/control/index.ts";
 import { loadWaitRows } from "../data/sched/index.ts";
 import { envSettings, workspaceSlotsOf } from "../build/envs.ts";
-import { claimable, claimConfigKeys, kubeOf } from "../build/choose.ts";
+import { claimable, claimConfigKeys, claimRefusal, kubeOf, refusalText } from "../build/choose.ts";
 import { itemSessionOf, POD_STATES } from "../build/workspaces.ts";
 import { workspacePool } from "../item/facts.ts";
 import { sessionEnvs } from "../build/slot-promises.ts";
 import type { QueuedCall, ReadyRunner } from "../remote/queue-view.ts";
 import type { RemoteView } from "../remote/view.ts";
+import { t } from "../i18n/index.ts";
 import { aheadOf, cachedAhead, keepAhead, loadRouteView, queuedCands, type AheadView } from "../runner/core-route.ts";
 import {
-  budgetKey, buildRecord, callRecord, callRoom, claimRecord, githubRecord, launchRecord, routeRecord, type BuildRoom, type LaunchRow, type WaitRecord,
+  budgetKey, buildRecord, buildTaskRecord, callRecord, callRoom, claimRecord, githubRecord, launchRecord, routeRecord, type BuildRoom, type LaunchRow, type WaitRecord,
 } from "./wait-line.ts";
 
-/** One item to place: its row, its running task's queued model call (as queueViewIn read it) and its run's workspace while that is requested. */
-export type WaitAsk = { id: string; row: ItemRow; call: QueuedCall | null; workspace: { id: number; envId: string } | null };
+/**
+ * One item to place: its row, its running task's queued model call (as queueViewIn read it), its run's workspace while that is
+ * requested, and the queued build task its run's gate waits on (`build`, absent when none).
+ */
+export type WaitAsk = { id: string; row: ItemRow; call: QueuedCall | null; workspace: { id: number; envId: string } | null; build?: { id: number; step: string; queuedAt: string } | null };
 /** The model queue reading the views made: the runners and the calls queueViewIn gave. */
 export type CallReading = { v: RemoteView; runners: readonly ReadyRunner[] };
 
 type Need =
-  | { kind: "runner" } | { kind: "build" } | { kind: "claim" } | { kind: "github"; ref: string }
+  | { kind: "runner" } | { kind: "build" } | { kind: "build-task"; task: { id: number; step: string; queuedAt: string } } | { kind: "claim" } | { kind: "github"; ref: string }
   | { kind: "launch"; workspace: { id: number; envId: string } } | { kind: "call"; call: QueuedCall };
 
 /** What an item waits on that has a queue: from its wait while waiting, from its run while working; null for anything else (an author, CI, a pause). */
-export function needOf(a: { row: Pick<ItemRow, "state" | "wait">; call: QueuedCall | null; workspace: WaitAsk["workspace"] }): Need | null {
+export function needOf(a: { row: Pick<ItemRow, "state" | "wait">; call: QueuedCall | null; workspace: WaitAsk["workspace"]; build?: WaitAsk["build"] }): Need | null {
   const { row } = a;
+  // A run whose gate waits on its own queued build task waits on that task, whatever Task Runner claimed the run.
+  if (row.state === "working" && a.build) return { kind: "build-task", task: a.build };
   // A working item's other queued tasks wait in the routing pass too (aheadOf takes the tasks of working items): routeRecord gives none for an item with no task in the pass.
   if (row.state === "working") return a.workspace ? { kind: "launch", workspace: a.workspace } : a.call ? { kind: "call", call: a.call } : { kind: "runner" };
   if (row.state !== "waiting" || !row.wait) return null;
@@ -69,14 +75,14 @@ export async function waitRecords(db: Db, asks: readonly WaitAsk[], o: { nowMs: 
   const [ahead, rows, envs, launches, park, rooms] = await db.together(() => Promise.all([
     has("runner") ? settled("routing pass", () => routingPass(db, nowMs)) : null,
     has("claim") || has("github") ? settled("queues", () => loadWaitRows(db, { claims: has("claim"), paced: has("github") })) : null,
-    has("build") || has("claim") || has("launch") ? settled("environments", () => loadEnvs(db, { nowMs })) : null,
+    has("build") || has("build-task") || has("claim") || has("launch") ? settled("environments", () => loadEnvs(db, { nowMs })) : null,
     launchEnvs.length ? settled("workspaces", async () => new Map(await Promise.all(launchEnvs.map(async (env) => [env, await loadWorkspacePass(db, env, nowMs)] as const)))) : null,
     has("launch") ? settled("settings", () => readConfig(db, [SETTINGS.workspaceWaitPark.name])) : null,
     budgets.length ? settled("write budgets", () => loadPaceRooms(db, budgets.flatMap((r) => budgetKey(r) ?? []), nowMs)) : null,
   ]));
   const [claimRoom, builds] = await db.together(() => Promise.all([
     has("claim") && envs ? settled("workspace pool", () => poolRoom(db, envs, nowMs)) : null,
-    has("build") && envs ? settled("build claim", () => buildQueue(db, envs, nowMs)) : null,
+    (has("build") || has("build-task")) && envs ? settled("build claim", () => buildQueue(db, envs, nowMs)) : null,
   ]));
   const build = envs ? buildRoom(envs) : null;
   for (const { a, n } of needs) {
@@ -84,7 +90,14 @@ export async function waitRecords(db: Db, asks: readonly WaitAsk[], o: { nowMs: 
     const rec = ((): WaitRecord | null => {
       switch (n.kind) {
         case "runner": return ahead ? routeRecord(ahead, item, sinceOf(a.row)) : null;
-        case "build": return builds ? buildRecord(builds, item, build) : null;
+        case "build": return builds ? buildRecord(builds.claimable, item, build) : null;
+        case "build-task": {
+          // No environment taking builds at all: every queued build task waits for one.
+          if (!builds) return envs && !envs.some(takesBuilds) ? buildTaskRecord([], n.task, { reason: noBuildEnv(), priority: null }, build) : null;
+          const at = builds.candidates.find((x) => x.id === n.task.id);
+          const reason = at ? builds.refused.get(at.id) : undefined;
+          return buildTaskRecord(builds.claimable, n.task, at && reason !== undefined ? { reason, priority: at.priority } : null, build);
+        }
         case "claim": return rows ? claimRecord(rows.claims, item, claimRoom) : null;
         case "github": {
           if (!rows) return null;
@@ -123,8 +136,11 @@ async function routingPass(db: Db, nowMs: number): Promise<AheadView> {
   return ahead;
 }
 
-/** The environments that take builds: enabled, not paused, with reported capabilities, and not the warm producer. */
-const takesBuilds = (e: EnvRecord): boolean => e.enabled && !e.pausedReason && !!e.capabilities && !(e.kind === "kubernetes" && envSettings(e).warmWriter);
+/** The environments that take builds: enabled, online (called recently), not paused, with reported capabilities, and not the warm producer. */
+export const takesBuilds = (e: EnvRecord): boolean => e.enabled && e.online && !e.pausedReason && !!e.capabilities && !(e.kind === "kubernetes" && envSettings(e).warmWriter);
+
+/** The warm producers: enabled, online, unpaused, with reported capabilities, and a kubernetes environment set as the warm writer; the only environments that claim warm builds. */
+export const takesWarm = (e: EnvRecord): boolean => e.enabled && e.online && !e.pausedReason && !!e.capabilities && e.kind === "kubernetes" && envSettings(e).warmWriter;
 
 /**
  * The claim's candidates (`inputs.candidates`, the queued tasks in claim order) that at least one environment taking builds would
@@ -136,15 +152,44 @@ export function claimableBuilds(envs: readonly EnvRecord[], inputs: ClaimInputs,
 }
 
 /**
- * The build queue as the claim sees it: the candidates, tracked repos, started refs and batches loadClaimInputs reads do not depend
- * on the environment, so one read for the first that takes builds serves all; null when none does.
+ * Why no environment taking builds would take each of `tasks`: the distinct refusals of those environments (claimRefusal), joined;
+ * a task some environment takes is left out. With no such environment, every task gets that reason. Pure.
  */
-async function buildQueue(db: Db, envs: readonly EnvRecord[], nowMs: number): Promise<TaskRecord[] | null> {
+export function refusedBuilds(envs: readonly EnvRecord[], inputs: Pick<ClaimInputs, "tracked" | "startedRefs" | "batches" | "repinMovers">, config: Config, tasks: readonly TaskRecord[]): Map<number, string> {
+  const take = envs.filter(takesBuilds).map((e) => ({ e, kube: kubeOf(e) }));
+  const out = new Map<number, string>();
+  for (const task of tasks) {
+    const why = new Set<string>();
+    let taken = false;
+    for (const { e, kube } of take) {
+      const r = claimRefusal(e, task, inputs, config, kube);
+      if (r === null) { taken = true; break; }
+      why.add(refusalText(r, task.repo));
+    }
+    if (!taken) out.set(task.id, take.length ? [...why].join("; ") : noBuildEnv());
+  }
+  return out;
+}
+
+/** The reason of every queued build task while no environment takes builds (takesBuilds). */
+export const noBuildEnv = (): string => t("no build environment is enabled, unpaused and reporting");
+
+/**
+ * The build queue as the claim sees it: its candidates (the queued tasks in claim order, up to the claim's limit), those some
+ * environment taking builds would take, and why none takes each of the others. The candidates, tracked repos, started refs and
+ * batches loadClaimInputs reads do not depend on the environment, so one read for the first that takes builds serves all; null
+ * when none does.
+ */
+export type BuildReading = { candidates: TaskRecord[]; claimable: TaskRecord[]; refused: Map<number, string> };
+
+async function buildQueue(db: Db, envs: readonly EnvRecord[], nowMs: number): Promise<BuildReading | null> {
   const first = envs.find(takesBuilds);
   if (!first) return null;
   const inputs = await loadClaimInputs(db, first.id, nowMs);
   const config = await readConfig(db, claimConfigKeys(inputs));
-  return claimableBuilds(envs, inputs, config);
+  const claimable = claimableBuilds(envs, inputs, config);
+  const taken = new Set(claimable.map((t) => t.id));
+  return { candidates: inputs.candidates, claimable, refused: refusedBuilds(envs, inputs, config, inputs.candidates.filter((t) => !taken.has(t.id))) };
 }
 
 /**

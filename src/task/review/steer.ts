@@ -149,12 +149,13 @@ export type SteerTracker = { wrap(turn: SessionDeps["turn"]): SessionDeps["turn"
  * missed, no call ran past it uninformed, every steered call's message was delivered to the lease that produced the call's reply
  * (a call run again on a later lease did not read it), and at least one call took the new commits.
  */
-export function steerTracker(db: Db, task: Task, runId: number): SteerTracker {
+export function steerTracker(db: Db, task: Task, runId: number, read: () => Promise<ReviewSteer | null> = () => loadSteerRecord(db, runId)): SteerTracker {
   // The record (its `at`) each call of this executor took the note of, for a follow-up that continues one of them.
   const informed = new Map<number, number>();
   let unsure = false;
+  // `read`: the record as it is now (the run's kept rows, src/task/run-rows.ts, look again for each read).
   const active = async (): Promise<ReviewSteer | null> => {
-    const r = await loadSteerRecord(db, runId).catch(() => { unsure = true; return undefined; });
+    const r = await read().catch(() => { unsure = true; return undefined; });
     return r && !r.unchanged ? r : null;
   };
   const steered = (r: ReviewSteer, id: number): boolean => r.calls.some((c) => c.id === id);
@@ -168,7 +169,11 @@ export function steerTracker(db: Db, task: Task, runId: number): SteerTracker {
     const r = await active();
     const adopted = o.adopt === undefined ? null : Number(o.adopt);
     const ids: number[] = adopted === null ? [] : [adopted];
-    let req: TurnRequest = { ...o, queued: async (id) => { ids.push(Number(id)); await o.queued?.(id); } };
+    const noted = o.noted;
+    let req: TurnRequest = {
+      ...o, queued: async (id) => { ids.push(Number(id)); await o.queued?.(id); },
+      ...(noted && { noted: async (id: string) => { ids.push(Number(id)); return await noted(id); } }),
+    };
     // The record each call of this turn is informed of; null: none.
     let at: number | null = null;
     if (r && adopted !== null) req = { ...req, freshNote: steerNote(r, task.scope) };

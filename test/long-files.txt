@@ -9,3 +9,5 @@ sim/train.test.ts
 runner.test.ts
 mcp-workspaces.test.ts
 migration.test.ts
+budgets/comment-command.test.ts
+budgets/inbox-drain.test.ts

@@ -21,6 +21,7 @@ import type { Db } from "../db/index.ts";
 import { dbEnv } from "../db/open.ts";
 import { EXCLUSIVE_AT_ONCE, POOL_MAX } from "../db/postgres.ts";
 import { forwardListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
+import { receivePaths } from "../db/path-meter.ts";
 import { envVar } from "../env.ts";
 import type { JobLease } from "./job-scope.ts";
 import { BEAT_MS, HOST_CLOSE_MS, isPoolMessage, POOL_KIND, WORKER_LAG_MAX_MS, type FromWorker, type ToWorker } from "./worker-main.ts";
@@ -327,6 +328,8 @@ export class WorkerPool {
     child.on("message", (m: unknown) => {
       if (isPoolMessage(m)) this.#onMessage(w, m as FromWorker);
     });
+    // The per-path rows of its jobs, sent after each job and each minute (src/runner/worker-main.ts); this process writes them.
+    receivePaths(child);
     w.exited = new Promise<void>((resolve) => {
       child.on("close", (code, signal) => {
         if (this.#workers.get(n) === w) this.#workers.delete(n);

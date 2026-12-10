@@ -73,6 +73,9 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question; a
     write: async (_db, fn) => await fn(),
     slug: async () => [],
   };
+  // The set reads and writes readMessage makes, over the stubs above.
+  store.factsOf = async (db, items, now) => new Map(await Promise.all(items.map(async (i) => [`${i.repo}#${i.number}`, (await store.facts!(db, i, now))!] as const)));
+  store.reduceEach = async (db, es) => { for (const e of es) await store.reduce!(db, e); };
   return { store, events, notes, queued, tasks, now: () => state };
 }
 
@@ -794,4 +797,25 @@ test("instructions sent on an issue whose implementation PR is open are planned 
   const onPr = events.find((e) => e.item.number === 31);
   assert.ok(onPr?.kind === "command" && onPr.commands.length === 0 && onPr.handed?.length === 1, `the PR gets the instructions: ${JSON.stringify(events)}`);
   assert.equal(issue.parts.find((p) => p.source === "person")?.handedTo, 31, "the issue's part is handed to the PR");
+});
+
+test("a review-only request runs one plain review without the sender's write access, and nothing else", async () => {
+  const noWrite: Partial<RequestStore> = { refusal: async () => ({ code: "no-write-access", line: "no write access", noWrite: true }) };
+  for (const commands of [[{ word: "merge", fullReview: false }], [{ word: "review" }, { word: "merge", fullReview: true }], [{ word: "review", investigate: true }]] as const) {
+    const w = world(rowOf(), null);
+    const r = await send("review", w, { commands: [...commands] }, { reviewOnly: true, store: { ...w.store, ...noWrite } });
+    assert.equal(r.kind, "refused", JSON.stringify(commands));
+    assert.equal(w.events.length, 0);
+  }
+  const w = world(rowOf(), null);
+  const r = await send("review", w, { commands: [{ word: "review" }] }, { reviewOnly: true, store: { ...w.store, ...noWrite } });
+  assert.equal(r.kind, "applied");
+  assert.deepEqual([w.now().row.goal, w.now().row.approved], ["review", null]);
+  // What a maintainer decided stays: an open question, an approval for merge, a hold.
+  for (const [row, q] of [[rowOf({ state: "asking", goal: "review" }), recommendation()], [rowOf({ goal: "merge", approved: { login: "mira", at: AT, via: "github" } }), null]] as const) {
+    const kept = world(row, q);
+    const k = await send("review", kept, { commands: [{ word: "review" }] }, { reviewOnly: true, store: { ...kept.store, ...noWrite } });
+    assert.equal(k.kind, "refused");
+    assert.equal(kept.events.length, 0);
+  }
 });

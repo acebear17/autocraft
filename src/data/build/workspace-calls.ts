@@ -6,9 +6,11 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { callSince, leasedRunOf, leasedRunsOf, runOfCall } from "../runners/fragments.ts";
 import { runsOfCall } from "../inference/fragments.ts";
-import { streamDomain } from "../../db/domains.ts";
+import { domainLocks, streamDomain } from "../../db/domains.ts";
+import { leaseHeldExpr } from "../runners/cross.ts";
 import { patchRows } from "./row-patch.ts";
 import type { CallAccounting, NewWorkspaceCall, ToolCallQuery, WorkspaceCallRow } from "./types.ts";
+import { LIVE_STATES } from "./types.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
 /** Tools whose results carry images. */
@@ -63,6 +65,91 @@ export async function addWorkspaceCalls(db: Db, rows: NewWorkspaceCall[]): Promi
   });
 }
 
+/** The workspace whose tools call `callId` uses, as callWorkspaceId finds it, as a scalar subquery. */
+const boundIdOf = (eb: any, callId: number) => eb.fn.coalesce(
+  eb.selectFrom("main.remote_calls as bc").select("bc.workspace_id").where("bc.id", "=", callId),
+  eb.selectFrom("main.workspaces as bw").select("bw.id").where("bw.remote_call_id", "=", callId).orderBy("bw.id", "desc").limit(1));
+
+/**
+ * The live workspace whose tools remote call `callId` uses (its own, or one it is a read-only sibling call in: `sibling` when the
+ * workspace's remote_call_id is not the call), or null. 1 statement.
+ */
+export async function loadBoundWorkspace(db: Db, callId: number): Promise<{ id: number; sibling: boolean } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.workspaces as w").select(["w.id", "w.remote_call_id"]).where("w.state", "in", LIVE_STATES)
+    .where((eb) => eb("w.id", "=", boundIdOf(eb, callId))));
+  return r ? { id: Number(r.id), sibling: r.remote_call_id === null || Number(r.remote_call_id) !== callId } : null;
+}
+
+/**
+ * Queues one tool call of remote call `callId` in workspace `workspaceId`, while that is still the call's live workspace, and wakes
+ * the process that serves it with `channel` (payload: the workspace id). On Postgres one round trip: the workspace's call-stream
+ * insert lock (Db.lockStreams), the insert and its NOTIFY in one transaction. Returns the row's id, null when the workspace is no
+ * longer the call's or not live.
+ */
+export async function queueToolCall(db: Db, callId: number, workspaceId: number, row: { run_id: number | null; tool: string; args: string; created_at: string }, channel: string): Promise<number | null> {
+  const q = queryDb(db);
+  const v = kx.valuesTable(db, [{ workspace_id: workspaceId, ...row }], { workspace_id: "bigint", run_id: "bigint", tool: "text", args: "text", created_at: "text" }, "v");
+  const insert = (k: any) => k.insertInto("main.workspace_calls").columns(["workspace_id", "run_id", "tool", "args", "state", "created_at"])
+    .expression(k.selectFrom(v).select(["v.workspace_id", "v.run_id", "v.tool", "v.args", kx.literal("queued").as("state"), "v.created_at"])
+      .where((eb: any) => eb.exists(eb.selectFrom("main.workspaces as w").select(eb.lit(1).as("one")).whereRef("w.id", "=", "v.workspace_id").where("w.state", "in", LIVE_STATES)
+        .where((x: any) => x("w.id", "=", boundIdOf(x, callId))))));
+  if (db.dialect === "postgres") {
+    const lock = domainLocks([streamDomain("workspace_calls", workspaceId)])[0]!;
+    const k = q.k as any;
+    const [, out] = await q.batch([
+      k.selectNoFrom(kx.advisoryXactLock(lock).as("locked")),
+      k.with("ins", (c: any) => insert(c).returning(["id", "workspace_id"])).selectFrom("ins").select(["ins.id", kx.pgNotifyOf(channel, "ins.workspace_id").as("n")]),
+    ], { rows: true });
+    const id = (out!.rows[0] as { id?: unknown } | undefined)?.id;
+    return id === undefined ? null : Number(id);
+  }
+  const r = await atomically(db, 1, async () => await q.get(insert(q.k).returning("id")) as { id: number } | undefined);
+  if (!r) return null;
+  await db.notify(channel, String(workspaceId));
+  return Number(r.id);
+}
+
+/**
+ * One read of a queued tool call for the dashboard's wait: its state, result and deadline, with `live` (with `lease`, while the call
+ * is open: 1 when the lease is held as leaseHeldExpr reads it, 0 when the caller must ask loadLiveLease) and `kept` (once it has a
+ * result whose first image has its bytes: the image calls of its run before it that still keep their bytes, as countKeptImages
+ * counts them). 1 statement; callers wrap it in `db.fresh`.
+ */
+export async function loadCallPoll(db: Db, id: number, o: { lease?: { secret: string; callId: number }; now: number }): Promise<{ state: string; result: string | null; deadline_at: string | null; live: number | null; kept: number | null; workspaceId: number; runId: number | null } | null> {
+  const q = queryDb(db);
+  const ended = (eb: any) => eb("c.state", "in", ["done", "failed"]);
+  const r = await q.get(q.k.selectFrom("main.workspace_calls as c").select((eb) => [
+    "c.state", "c.result", "c.deadline_at", "c.workspace_id", "c.run_id",
+    (o.lease ? eb.case().when(ended(eb)).then(eb.lit(null)).when(leaseHeldExpr(db, eb, o.lease.secret, o.lease.callId, o.now)).then(1).else(0).end() as any : eb.lit(null)).as("live"),
+    eb.case().when(eb.and([ended(eb), eb(kx.jsonType(db, "c.result", "$.images[0].data"), "=", "text")])).then(
+      eb.selectFrom("main.workspace_calls as p").select((x) => x.fn.countAll().as("n")).whereRef("p.workspace_id", "=", "c.workspace_id").whereRef("p.id", "<", "c.id")
+        .where(kx.inList(db, "p.tool", IMAGE_TOOLS)).where((x) => x.or([x.and([x("c.run_id", "is", null), x("p.run_id", "is", null)]), x("p.run_id", "=", x.ref("c.run_id"))]))
+        .where(kx.jsonType(db, "p.result", "$.images[0].data"), "=", "text")).end().as("kept"),
+  ] as any).where("c.id", "=", id)) as Record<string, unknown> | undefined;
+  if (!r) return null;
+  const n = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
+  return { state: r.state as string, result: r.result as string | null, deadline_at: r.deadline_at as string | null, live: n(r.live), kept: n(r.kept), workspaceId: Number(r.workspace_id), runId: n(r.run_id) };
+}
+
+/**
+ * Settles tool call `id` while it is still in one of `where` (compare-and-set) and wakes the dashboard's wait on it with `channel`
+ * (payload: the id) whether or not it moved. On Postgres one round trip. Returns whether it moved.
+ */
+export async function settleToolCall(db: Db, id: number, where: string[], set: Partial<Omit<WorkspaceCallRow, "id">>, channel: string): Promise<boolean> {
+  const q = queryDb(db);
+  if (db.dialect === "postgres" && !db.inTransaction()) {
+    const [out] = await retryRows(db, () => q.batch([
+      q.k.updateTable("main.workspace_calls").set(set).where("id", "=", id).where("state", "in", where).returning("id"),
+      q.k.selectNoFrom(kx.pgNotifies(channel, [String(id)])),
+    ], { rows: true }));
+    return out!.rows.length > 0;
+  }
+  const moved = (await markCalls(db, [{ id, where, set }])).has(id);
+  await db.notify(channel, String(id));
+  return moved;
+}
+
 /**
  * Batched settle, start or refuse by id, with compare-and-set on `where` (the states the row must be in) and on `heldBy` (the
  * holder the row must still name); returns the ids changed. Values are set as given.
@@ -87,6 +174,52 @@ export async function claimQueuedCalls(db: Db, workspaceId: number, callId: numb
   return rows.map((r) => ({ id: Number(r.id), tool: r.tool, args: r.args, runId: r.run_id === null ? null : Number(r.run_id) })).sort((a, b) => a.id - b.id);
 }
 
+/**
+ * claimQueuedCalls for the job that serves the call, inside its write transaction, with what the session needs to start the rows
+ * without reading them again: each row's start time and the workspace's state as of the claim (null: no row claimed). On
+ * Postgres one statement.
+ */
+export async function claimToolCalls(db: Db, workspaceId: number, callId: number, holder: string, deadlineAt: string | null): Promise<{ rows: { id: number; tool: string; args: string; runId: number | null; startedAt: string }[]; workspaceState: string | null }> {
+  const q = queryDb(db);
+  const startedAt = new Date().toISOString();
+  const update = (k: any) => k.updateTable("main.workspace_calls").set({ state: "running", started_at: startedAt, held_by: holder, deadline_at: deadlineAt })
+    .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", leasedRunOf(db, callId)).where(unhosted(db, workspaceId)).returning(["id", "tool", "args", "run_id"]);
+  const k = q.k as any;
+  const rows: { id: unknown; tool: string; args: string; run_id: unknown; ws_state?: string | null }[] = db.dialect === "postgres"
+    ? await q.all(k.with("up", update).selectFrom("up").select(["up.id", "up.tool", "up.args", "up.run_id", (eb: any) => eb.selectFrom("main.workspaces as w").select("w.state").where("w.id", "=", workspaceId).as("ws_state")]))
+    : await q.all(update(k));
+  const claimed = rows.map((r) => ({ id: Number(r.id), tool: r.tool, args: r.args, runId: r.run_id === null ? null : Number(r.run_id), startedAt })).sort((a, b) => a.id - b.id);
+  if (!claimed.length) return { rows: [], workspaceState: null };
+  const state = db.dialect === "postgres" ? rows[0]!.ws_state ?? null : (await q.get(q.k.selectFrom("main.workspaces").select("state").where("id", "=", workspaceId)))?.state ?? null;
+  return { rows: claimed, workspaceState: state };
+}
+
+/**
+ * Writes tool call `id`'s row while it is in one of `where` (compare-and-set), stamps the workspace's last call at `touch` (`always`,
+ * or only when the row moved) and, with `wake`, wakes the dashboard's wait on the row with that channel (payload: the id) whether or
+ * not it moved. On Postgres one statement. Returns whether the row moved.
+ */
+export async function writeToolCall(db: Db, workspaceId: number, id: number, where: string[], set: Partial<Omit<WorkspaceCallRow, "id">>, o: { touch: string; touchWhen: "always" | "moved"; wake?: string }): Promise<boolean> {
+  const q = queryDb(db);
+  const touch = { last_call_at: o.touch, updated_at: o.touch };
+  if (db.dialect === "postgres" && !db.inTransaction()) {
+    const k = q.k as any;
+    const stmt = k.with("c", (c: any) => c.updateTable("main.workspace_calls").set(set).where("id", "=", id).where("state", "in", where).returning("id"))
+      .with("t", (c: any) => c.updateTable("main.workspaces").set(touch).where("id", "=", workspaceId)
+        .$if(o.touchWhen === "moved", (b: any) => b.where((eb: any) => eb.exists(eb.selectFrom("c").select("c.id")))).returning("id"))
+      .selectNoFrom((eb: any) => [eb.selectFrom("c").select("c.id").as("id"), ...(o.wake ? kx.pgNotifies(o.wake, [String(id)]) : [])]);
+    const [out] = await retryRows(db, () => q.batch([stmt], { rows: true }));
+    return (out!.rows[0] as { id?: unknown } | undefined)?.id != null;
+  }
+  const moved = await retryRows(db, () => atomically(db, 2, async () => {
+    const m = (await markCalls(db, [{ id, where, set }])).has(id);
+    if (m || o.touchWhen === "always") await patchRows(db, "workspaces", [{ id: workspaceId, set: touch }], []);
+    return m;
+  }));
+  if (o.wake) await db.notify(o.wake, String(id));
+  return moved;
+}
+
 /** The shell calls of one model run in the workspace that the pod ran (they have a call number). 1 statement. */
 export async function loadRunShells(db: Db, workspaceId: number, runId: number): Promise<number[]> {
   const q = queryDb(db);
@@ -101,11 +234,20 @@ export async function loadFailedRunOf(db: Db, callId: number): Promise<number | 
   return r?.run_id == null || (r as { state?: string }).state !== "failed" ? null : Number(r.run_id);
 }
 
-/** The workspaces of `pairs` with a call claimQueuedCalls would claim. 1 statement. */
-export async function loadQueuedWorkspaces(db: Db, pairs: { workspaceId: number; callId: number }[]): Promise<Set<number>> {
+/**
+ * The workspaces of `pairs` with a call claimQueuedCalls would claim; for a pair with `queuedBefore` (ISO), only a call queued
+ * before then. 1 statement.
+ */
+export async function loadQueuedWorkspaces(db: Db, pairs: { workspaceId: number; callId: number; queuedBefore?: string }[]): Promise<Set<number>> {
   if (!pairs.length) return new Set();
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select("workspace_id").distinct().where(kx.inList(db, "workspace_id", pairs.map((p) => p.workspaceId), "bigint"))
+  const any = pairs.filter((p) => p.queuedBefore === undefined).map((p) => p.workspaceId);
+  const late = pairs.filter((p) => p.queuedBefore !== undefined);
+  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select("workspace_id").distinct()
+    .where((eb) => eb.or([
+      ...(any.length ? [kx.inList(db, "workspace_id", any, "bigint")] : []),
+      ...late.map((p) => eb.and([eb("workspace_id", "=", p.workspaceId), eb("created_at", "<", p.queuedBefore!)])),
+    ]))
     .where("state", "=", "queued").where((eb) => eb("run_id", "in", leasedRunsOf(db, pairs.map((p) => p.callId)))));
   return new Set(rows.map((r) => Number(r.workspace_id)));
 }

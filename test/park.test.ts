@@ -18,7 +18,7 @@ const { insertRun, insertTask, loadRun, loadTask, moveTask } = await import("../
 const { saveSettings, readSettingsSnapshot } = await import("../src/data/control/settings.ts");
 const { adoptCall, expireLeases, loadQueue, CALLER_GONE_MS } = await import("../src/data/runners/index.ts");
 const { allocation } = await import("../src/agents/call.ts");
-const { awaitCall, claimCall, submitCall } = await import("../src/remote/calls.ts");
+const { awaitCall, claimCall, leaseHeartbeat, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
 const { CALLER_STALE_MS } = await import("../src/remote/room.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
@@ -33,7 +33,8 @@ const { failQueuedTasks, loadTasks } = await import("../src/data/build/index.ts"
 const { awaitBuildTask, gateTaskOnce, LINT_STEP } = await import("../src/task/build-check.ts");
 const { JobScope } = await import("../src/runner/job-scope.ts");
 const { SAVED_STATE_VERSION } = await import("../src/runner/saved-state.ts");
-const { JOBS_READY_CHANNEL, wakeJobs } = await import("../src/data/jobs/index.ts");
+const { JOBS_READY_CHANNEL, WAKE_CHANNEL, wakeJobs, wakeKeysOf, wakePayloads } = await import("../src/data/jobs/index.ts");
+const { withLocalNotify } = await import("./helpers/local-notify.ts");
 type TurnRequest = import("../src/task/session.ts").TurnRequest;
 type SessionDeps = import("../src/task/session.ts").SessionDeps;
 type KindModule = import("../src/task/contract.ts").KindModule;
@@ -119,6 +120,28 @@ test("a task run waiting for a Task Runner parks its job; it sleeps through the 
   assert.equal(after.length, 1, "no second call");
   assert.notEqual(after[0]!.consumed_at, null, "the reply was read");
   assert.equal((await loadRun(s.db, s.run.id))!.end?.end, "outcome");
+  await s.t.close();
+});
+
+test("a progress heartbeat of a running call sends its wake to waiting processes but leaves the job parked on it waiting", async () => {
+  const s = await setup(true);
+  const thrown = await firstRun(s).then(() => null, (e: unknown) => e);
+  assert.ok(thrown instanceof ParkedError, `the run parked: ${String(thrown)}`);
+  assert.equal(await parkJob(s.db, s.jobId, thrown.req), "waiting");
+  const lease = await s.lease();
+  const h = withLocalNotify(s.db);
+  const heard: string[] = [];
+  const sub = h.listen(WAKE_CHANNEL, (p) => { if (p !== null) heard.push(...wakeKeysOf(p)); });
+  try {
+    await leaseHeartbeat(h, lease.secret, { phase: "running", progress: "reading files" });
+    await leaseHeartbeat(h, lease.secret, { phase: "running", progress: "reading files" });
+    await leaseHeartbeat(h, lease.secret, { phase: "running", progress: "editing" });
+    await sleep(50);
+  } finally {
+    sub?.off();
+  }
+  assert.deepEqual(heard, [`call:${lease.id}`, `call:${lease.id}`], "a new line sends the wake, a repeated one does not");
+  assert.equal((await s.job()).state, "waiting", "the job parked on the running call is not woken by its progress");
   await s.t.close();
 });
 
@@ -450,6 +473,40 @@ test("a call of the job that ends while the park waits for its row lock is not l
   await s.t.close();
 });
 
+test("a build task that ends while a park holds its row wakes the job the park left waiting on it", { skip: needsPg }, async () => {
+  const s = await setup(true);
+  const { createEnv, hello } = await import("../src/build/envs.ts");
+  const { claim, createTaskSet, finishTask, startTask } = await import("../src/build/tasks.ts");
+  const { putRepos } = await import("./helpers/repos.ts");
+  const caps = { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["node-24"] };
+  await s.db.run(s.db.k.insertInto("tracked_repos").values({ name: item.repo, pipeline: 1 }).onConflict((oc) => oc.column("name").doNothing()));
+  await putRepos(s.db, { name: item.repo, visibility: "public" });
+  await createEnv(s.db, { id: "env", label: "env", kind: "local-sandbox", slots: 1 }, "op");
+  await hello(s.db, "env", { version: "1.0", capabilities: caps, slots: 1 });
+  const [id] = await createTaskSet(s.db, [{ step: "verify", repo: item.repo, headSha: HEAD, plan: [{ name: "t", cmd: ["true"], network: "none" as const, timeoutSec: 10 }] }]);
+  assert.equal((await claim(s.db, "env", 1)).tasks.length, 1);
+  await startTask(s.db, "env", id!);
+  // Another connection parks the job: it reads the task's row for share, as a park does, and leaves the job waiting on it.
+  const other = await s.t.open({ app: true });
+  let release!: () => void, holding!: () => void;
+  const held = new Promise<void>((r) => { release = r; }), locked = new Promise<void>((r) => { holding = r; });
+  const parking = other.write(async () => {
+    await other.all(other.k.selectFrom("build_tasks").select("id").where("id", "=", id!).forShare());
+    await other.run(other.k.updateTable("jobs").set({ state: "waiting", wake_key: `|build:${id}|`, wake_at: new Date(Date.now() + 3600_000).toISOString(), pid: null }).where("id", "=", s.jobId));
+    holding();
+    await held;
+  });
+  await locked;
+  const finishing = finishTask(s.db, "env", id!, { results: [{ step: "t", exitCode: 0, durationMs: 1, timedOut: false }], summary: "ok" });
+  await sleep(300);
+  release();
+  await parking;
+  assert.equal((await finishing).state, "done");
+  assert.equal((await s.job()).state, "queued", "the end woke the job the park left waiting");
+  await other.close();
+  await s.t.close();
+});
+
 test("the runner tick wakes a parked job whose time came, and only that one", async () => {
   const s = await setup(true);
   const now = new Date().toISOString();
@@ -492,6 +549,29 @@ for (const take of ["claim", "adoption"] as const) {
     await s.t.close();
   });
 }
+
+test("every wake goes out on the wake channel for the waits of running jobs, also when no job is parked on it, at its write's commit", async () => {
+  const t = await testDatabase();
+  // SQLite has no NOTIFY: an in-process bus carries the handle's notifications as Postgres would.
+  const db = withLocalNotify(await t.open({ app: true }));
+  const heard: string[] = [];
+  const sub = db.listen(WAKE_CHANNEL, (p) => { if (p !== null) heard.push(...wakeKeysOf(p)); })!;
+  for (let end = Date.now() + 10_000; !sub.listening() && Date.now() < end;) await sleep(20);
+  assert.equal(await wakeJobs(db, ["call:5", "task:9", "not a key"]), 0, "no job is parked");
+  for (let end = Date.now() + 10_000; heard.length < 2 && Date.now() < end;) await sleep(20);
+  assert.deepEqual(heard.sort(), ["call:5", "task:9"], "the keys go out, a malformed one not");
+  // Inside a write that rolls back nothing goes out.
+  await assert.rejects(db.write(async () => { await wakeJobs(db, ["call:6"]); throw new Error("rolled back"); }), /rolled back/);
+  await sleep(100);
+  assert.ok(!heard.includes("call:6"), "a rolled-back wake sends nothing");
+  sub.off();
+  await t.close();
+  // A wake of many keys is split into payloads Postgres takes, every key in one of them.
+  const many = Array.from({ length: 2000 }, (_, i) => `call:${i}`);
+  const parts = wakePayloads(many);
+  assert.ok(parts.length > 1 && parts.every((p) => p.length < 8000));
+  assert.deepEqual(parts.flatMap(wakeKeysOf), many);
+});
 
 test("a wake of a dispatched parked job, by its key or at its time, keeps it dispatched at its rank and tells the job workers", async () => {
   const s = await setup(true);

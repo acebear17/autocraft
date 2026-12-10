@@ -24,7 +24,7 @@ export const BODY_CHARS = 8000;
 
 const TITLE: Record<ReviewScope, string> = {
   full: "Review of a pull request", delta: "Review of new commits", final: "Check before the merge", "post-merge": "Review after the merge", issue: "Review of an issue",
-  investigate: "Investigation of a bug", "pre-merge": "Review before the merge", "fix-check": "Check of AutoCraft's fix-up",
+  investigate: "Investigation of a bug", "pre-merge": "Review before the merge", "fix-check": "Check of AutoCraft's change for the listed parts",
 };
 
 /** Untrusted text placed as data: `<` escaped, so it cannot close its block or pose as instructions. */
@@ -168,7 +168,7 @@ export function reviewBlock(scope: ReviewScope, input: SessionInput, context: st
     ...extra,
     ...(standing.length ? [`## What a person settled\n\n${standing.join("\n")}`] : []),
     ...(context ? [`## The change to judge\n\n${context}`] : []),
-    ...(narrow ? [`## The parts the fix-up was meant to make\n\n${input.parts.filter((p) => (task.trigger.parts ?? []).includes(p.n)).map(partWithDetail).join("\n") || "(none listed)"}\n\n${DESCRIPTION_PARTS_NOTE}`] : []),
+    ...(narrow ? [`## The parts the change was meant to make\n\n${input.parts.filter((p) => (task.trigger.parts ?? []).includes(p.n)).map(partWithDetail).join("\n") || "(none listed)"}\n\n${DESCRIPTION_PARTS_NOTE}`] : []),
     ...((scope === "full" || scope === "final") && input.context?.investigation ? [`${BUG_SECTION}\n\n${data(input.context.investigation)}`] : []),
     ...(input.context?.upstreams?.length ? [`## Upstream repositories\n\n${task.item.repo} depends on these tracked repositories: ${input.context.upstreams.join(", ")}. A placement finding names one of them.`] : []),
     ...(files.length ? [`## Input files\n\n${files.join("\n")}`] : []),

@@ -12,7 +12,7 @@
 // - `ciMinutes`: wall minutes, start to completion (or now while running), of the car runs created in the window.
 // `carCiMs` is exported for a reader that already holds the runs. One call reads 5 statements.
 import { ciMedianMsOf, medianMs } from "../../data/item/index.ts";
-import { countQueueEntries, loadBatchedEjected, loadRecentCarRuns, type CarRunStat } from "../../data/merge/index.ts";
+import { countQueueEntries, loadBatchedEjected, loadQueueEntryTimes, loadRecentCarRuns, type CarRunStat } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
 import { TRAIN_CI_FALLBACK_MS } from "../../stages/registry.ts";
 import type { TrainMetrics } from "./types.ts";
@@ -23,6 +23,10 @@ export const RECENT_RUNS = 300;
 export const CI_CARS = 20;
 /** The approval-rate window is max(2C, this). */
 export const RATE_WINDOW_MIN_MS = 60 * 60_000;
+/** How far back the pass reads queue entry times beside its other metrics: the rate window of a repo whose CI takes up to 2 hours. */
+const ENTRIES_AHEAD_MS = 4 * 3_600_000;
+/** At most this many entry times are read; a window with more is counted by the database. */
+const ENTRIES_AHEAD_MAX = 500;
 export const EJECTION_CARS = 100;
 export const EJECTION_DAYS = 14;
 /** Fewer batched PRs than this say nothing about the ejection share. */
@@ -53,16 +57,19 @@ export function carCiMs(runs: readonly CarRunStat[]): number | null {
 
 export async function loadMetrics(db: Db, repo: string, now: Date): Promise<TrainMetrics> {
   const t = now.getTime();
-  const [runs, mainMs, ended] = await db.together(() => Promise.all([
+  // The queue entries of the likely window come in the same wave; a window that reaches further is counted once it is known.
+  const [runs, mainMs, ended, recent] = await db.together(() => Promise.all([
     loadRecentCarRuns(db, repo, RECENT_RUNS),
     ciMedianMsOf(db, repo),
     loadBatchedEjected(db, repo, new Date(t - EJECTION_DAYS * 86_400_000).toISOString(), EJECTION_CARS),
+    loadQueueEntryTimes(db, repo, new Date(t - ENTRIES_AHEAD_MS).toISOString(), ENTRIES_AHEAD_MAX),
   ]));
   const carMs = carCiMs(runs);
   const [ciMs, ciFrom]: [number, TrainMetrics["ciFrom"]] = carMs !== null ? [carMs, "cars"] : mainMs !== null ? [mainMs, "main"] : [TRAIN_CI_FALLBACK_MS, "fallback"];
   const windowMs = Math.max(2 * ciMs, RATE_WINDOW_MIN_MS);
   const since = t - windowMs;
-  const entries = await countQueueEntries(db, repo, new Date(since).toISOString());
+  const sinceAt = new Date(since).toISOString();
+  const entries = since >= t - ENTRIES_AHEAD_MS && recent.length < ENTRIES_AHEAD_MAX ? recent.filter((at) => at >= sinceAt).length : await countQueueEntries(db, repo, sinceAt);
   const queued: number[] = [];
   let ciMinutes = 0;
   for (const r of runs) {

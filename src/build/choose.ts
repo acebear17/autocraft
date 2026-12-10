@@ -6,6 +6,7 @@ import type { Config } from "../data/control/index.ts";
 import { envSettings } from "./envs.ts";
 import { taskInScope } from "../core/scope.ts";
 import { warmClaim } from "./warm-queue.ts";
+import { t } from "../i18n/index.ts";
 
 /** A task as the fit check and the head's hold see it: `plan` is the one the environment would run. */
 export type FitTask = { id: number; priority: number; repo: string; step: string; warmKey: string | null; requires: Requires; plan: TaskStep[] };
@@ -51,18 +52,23 @@ export type Chosen = {
   head: { id: number; held: boolean } | null;
 };
 
-/** Whether an environment with these capabilities can run a task with these requirements. */
-export function satisfies(caps: Capabilities, req: Requires): boolean {
-  if (req.os && caps.os !== req.os) return false;
-  if (req.arch && caps.arch !== req.arch) return false;
-  if (req.display && !caps.display) return false;
-  if (req.gpu && !caps.gpu) return false;
-  if (req.toolchains && !req.toolchains.every((t) => caps.toolchains.includes(t))) return false;
-  if (req.minMemGb !== undefined && caps.memGb < req.minMemGb) return false;
-  if (req.minDiskGb !== undefined && caps.diskGb < req.minDiskGb) return false;
-  if (req.services && !req.services.every((x) => caps.services?.includes(x))) return false;
-  return true;
+/** The first requirement an environment with these capabilities lacks, in words; null when it meets them all. */
+export function missingOf(caps: Capabilities, req: Requires): string | null {
+  if (req.os && caps.os !== req.os) return `OS ${req.os}`;
+  if (req.arch && caps.arch !== req.arch) return `architecture ${req.arch}`;
+  if (req.display && !caps.display) return "a display";
+  if (req.gpu && !caps.gpu) return "a GPU";
+  const tool = req.toolchains?.find((x) => !caps.toolchains.includes(x));
+  if (tool) return `toolchain ${tool}`;
+  if (req.minMemGb !== undefined && caps.memGb < req.minMemGb) return `${req.minMemGb} GB of memory`;
+  if (req.minDiskGb !== undefined && caps.diskGb < req.minDiskGb) return `${req.minDiskGb} GB of disk`;
+  const service = req.services?.find((x) => !caps.services?.includes(x));
+  if (service) return `service ${service}`;
+  return null;
 }
+
+/** Whether an environment with these capabilities can run a task with these requirements. */
+export const satisfies = (caps: Capabilities, req: Requires): boolean => missingOf(caps, req) === null;
 
 const SWITCHED = [["pr-build", "pr-builds"], ["nightly", "nightly"]] as const;
 
@@ -87,35 +93,69 @@ type KubeSettings = ReturnType<typeof envSettings>;
 export const kubeOf = (env: EnvRecord): KubeSettings | null => (env.kind === "kubernetes" ? envSettings(env) : null);
 
 /**
- * Whether the environment would take the task by the claim's own per-task rules: its requirements, the warm producer's and
- * private tasks' lanes, the crate mirror, the build switches and the task's scope. The warm build's interval and the environment's
- * room are not part of it: they change from pass to pass. False without reported capabilities. Pure: chooseTasks applies it to
- * every candidate, and the wait line counts the queued tasks some environment passes.
+ * Why an environment would not take a task by the claim's own per-task rules (its requirements, the warm producer's and private
+ * tasks' lanes, the crate mirror, the build switches and the task's scope), or null when it would. The warm build's interval and the
+ * environment's room are not part of it: they change from pass to pass. Pure: claimable is its null, and the wait line and the
+ * build-queue check name the refusal of a task no environment takes.
  */
-export function claimable(env: EnvRecord, t: TaskRecord, inputs: Pick<ClaimInputs, "tracked" | "startedRefs" | "batches" | "repinMovers">, config: Config, kube: KubeSettings | null = kubeOf(env)): boolean {
+export type ClaimRefusal =
+  | { code: "requirements"; missing: string }
+  | { code: "no-capabilities" | "warm-lane" | "warm-dirs" | "no-mirror" | "signer" | "confidential" | "private" | "no-base" | "untracked" }
+  | { code: "feature-off"; feature: string }
+  | { code: "out-of-scope"; notStarted: string[] };
+
+export function claimRefusal(env: EnvRecord, t: TaskRecord, inputs: Pick<ClaimInputs, "tracked" | "startedRefs" | "batches" | "repinMovers">, config: Config, kube: KubeSettings | null = kubeOf(env)): ClaimRefusal | null {
   const caps = env.capabilities;
-  if (!caps) return false;
-  if (!satisfies(caps, t.requires)) return false;
+  if (!caps) return { code: "no-capabilities" };
+  const missing = missingOf(caps, t.requires);
+  if (missing !== null) return { code: "requirements", missing };
   // The warm producer builds trusted default-branch heads with the cache's write credentials: it takes nothing else, and nothing else takes its builds.
-  if (!!kube?.warmWriter !== (t.step === WARM_STEP)) return false;
+  if (!!kube?.warmWriter !== (t.step === WARM_STEP)) return { code: "warm-lane" };
   // A worker's warm build fills its own warm dirs; build pods have none.
-  if (kube && t.warmRole === "build" && t.step !== WARM_STEP) return false;
-  if (t.plan.some((s) => s.network === "mirror") && !kube?.crateMirror) return false;
+  if (kube && t.warmRole === "build" && t.step !== WARM_STEP) return { code: "warm-dirs" };
+  if (t.plan.some((s) => s.network === "mirror") && !kube?.crateMirror) return { code: "no-mirror" };
   // A worker that holds the warm-snapshot signing key runs only default-branch code as it is: no PR, no patch, no merge batch.
-  if (caps.warmSigner && (runsPrCode(t) || t.hasPatch)) return false;
+  if (caps.warmSigner && (runsPrCode(t) || t.hasPatch)) return { code: "signer" };
   // A security finding's private tasks go only to environments an operator marked confidential, which take no PR code.
-  if (env.confidential ? runsPrCode(t) : PRIVATE_STEPS.includes(t.step)) return false;
+  if (env.confidential ? runsPrCode(t) : PRIVATE_STEPS.includes(t.step)) return { code: env.confidential ? "confidential" : "private" };
   // The CI gate of a PR build comes from its base commit.
-  if (t.step === "pr-build" && t.baseSha === null) return false;
+  if (t.step === "pr-build" && t.baseSha === null) return { code: "no-base" };
   // Untrusted-code builds run only while their feature's switch is on for the repo.
   const feature = SWITCHED.find(([step]) => step === t.step)?.[1];
-  if (feature && !config.repo(t.repo).buildFeature(feature)) return false;
+  if (feature && !config.repo(t.repo).buildFeature(feature)) return { code: "feature-off", feature };
   // Operator smoke tests, the security fix's builds and a repo's CI (src/autoci, on by the repo's own setting) run anywhere,
   // and a warm build in any tracked repo: warmPass queued it for a covered repo (warm-queue.ts warmCoverage), whatever its switch.
   // Pipeline builds run only where taskInScope says so.
-  if (t.step === WARM_STEP ? !inputs.tracked.has(t.repo)
-    : t.step !== "smoke-test" && t.step !== "fix-check" && t.step !== AUTOCRAFT_CI_STEP && !taskInScope(inputs.tracked.get(t.repo), refsOf(t, inputs), inputs.startedRefs)) return false;
-  return true;
+  if (t.step === WARM_STEP) return inputs.tracked.has(t.repo) ? null : { code: "untracked" };
+  if (t.step !== "smoke-test" && t.step !== "fix-check" && t.step !== AUTOCRAFT_CI_STEP) {
+    const refs = refsOf(t, inputs);
+    if (!taskInScope(inputs.tracked.get(t.repo), refs, inputs.startedRefs)) return { code: "out-of-scope", notStarted: refs.filter((r) => !inputs.startedRefs.has(r)) };
+  }
+  return null;
+}
+
+/** Whether the environment would take the task by the claim's own per-task rules: claimRefusal finds no refusal. False without reported capabilities. */
+export const claimable = (env: EnvRecord, t: TaskRecord, inputs: Pick<ClaimInputs, "tracked" | "startedRefs" | "batches" | "repinMovers">, config: Config, kube: KubeSettings | null = kubeOf(env)): boolean =>
+  claimRefusal(env, t, inputs, config, kube) === null;
+
+/** A refusal as a reader reads it; `repo` is the task's. */
+export function refusalText(r: ClaimRefusal, repo: string): string {
+  switch (r.code) {
+    case "no-capabilities": return t("the environment has not reported what it can run");
+    case "requirements": return t("the task needs {missing}, which the environment lacks", { missing: r.missing });
+    case "warm-lane": return t("the warm producer and the other environments take only their own kind of build");
+    case "warm-dirs": return t("its warm build needs a worker's warm directories, which build pods lack");
+    case "no-mirror": return t("the task needs the crate mirror, which the environment lacks");
+    case "signer": return t("the environment holds the warm signing key and runs no pull request code");
+    case "confidential": return t("the environment is confidential and runs no pull request code");
+    case "private": return t("a security task runs only on a confidential environment");
+    case "no-base": return t("the pull request build has no base commit");
+    case "untracked": return t("{repo} is not tracked", { repo });
+    case "feature-off": return t("the {feature} build switch is off for {repo}", { feature: r.feature, repo });
+    case "out-of-scope": return r.notStarted.length
+      ? t("automatic work is off for {repo} and nobody started {refs}", { repo, refs: r.notStarted.join(", ") })
+      : t("automatic work is off for {repo} and the task is for no item", { repo });
+  }
 }
 
 /** `plan` with no step's `parallel` key: what an environment that runs its steps one after another runs. */

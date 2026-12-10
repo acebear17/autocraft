@@ -99,8 +99,11 @@ export function rowsOf(v: unknown): Record<string, any>[] {
   return rows;
 }
 
-/** The statement for one chunk: one JSON row set per loader. */
-function factsQuery(db: Db, keys: readonly ItemKey[], o: { taskWindow: number }) {
+/**
+ * The columns of one chunk's statement: one JSON row set per loader. Another statement may carry them as its own columns (the
+ * facts context's, src/item/facts-context.ts), so a facts load of up to FACTS_CHUNK keys needs no statement of its own for them.
+ */
+export function factsColumns(db: Db, keys: readonly ItemKey[], o: { taskWindow: number }): Record<string, kx.ColumnRead> {
   const q = queryDb(db);
   const pairs: Pairs = keys.map((k) => [k.repo, k.number] as const);
   const refs: KeySource = keys.map((k) => ({ repo: k.repo, number: k.number }));
@@ -116,7 +119,7 @@ function factsQuery(db: Db, keys: readonly ItemKey[], o: { taskWindow: number })
   const approvers = q.k.selectFrom("item_state as s").select(["s.approved_by as login", "s.repo"]).where(kx.refIn(db, "s", pairs)).where("s.approved_by", "is not", null);
   const t = triesQueries(db, want.as("k"), pairs);
   const landing = landingQueries(db, pairs);
-  const parts = {
+  return {
     rows: itemRowsQuery(db, pairs), live: liveTasksQuery(db, pairs), links: linksQuery(db, pairs), repins: liveRepinsQuery(db), latestMain: latestMainHeadsQuery(db, repos),
     prs: prMirrorQuery(db, refs), cards: itemsQuery(db, refs, "card"), impls: itemsQuery(db, namedKeys("item.factsImpls", { pairs }), "ref"),
     checks: checksQuery(db, refs), commits: commitsQuery(db, refs), files: filesQuery(db, refs), made: madePushesQuery(db, refs), approvals: runApprovalsQuery(db, refs),
@@ -128,60 +131,76 @@ function factsQuery(db: Db, keys: readonly ItemKey[], o: { taskWindow: number })
     refusals: landing.refusals, resolutions: landing.resolutions, ejections: ejectionsQuery(db).where(kx.refIn(db, "merge_ejections", pairs)),
     repoDeps: repoDepsQuery(db, { repos }), ...Object.fromEntries(repos.map((repo, i) => [`ciSignals${i}`, repoCiSignalsQuery(db, repo)])),
   };
-  return q.k.selectNoFrom(Object.entries(parts).map(([name, part]) => kx.jsonRows(db, part).as(name)));
 }
 
-/** Reads FactsRows for `keys`: one statement per FACTS_CHUNK keys, each alone (its JSON is not wrapped again by a Postgres wave). */
-export async function loadFactsRows(db: Db, keys: readonly ItemKey[], o: { taskWindow: number }): Promise<FactsRows> {
-  const out: FactsRows = {
+function factsQuery(db: Db, keys: readonly ItemKey[], o: { taskWindow: number }) {
+  return queryDb(db).k.selectNoFrom(Object.entries(factsColumns(db, keys, o)).map(([name, part]) => kx.jsonRows(db, part as never).as(name)));
+}
+
+/** FactsRows with no rows, for addFactsRows to fill. */
+export function emptyFactsRows(): FactsRows {
+  return {
     rows: new Map(), live: new Map(), links: { from: new Map(), to: new Map() }, latestMain: new Map(), prs: new Map(), cards: new Map(), impls: new Map(), checks: new Map(),
     commits: new Map(), files: new Map(), made: new Map(), approvals: new Map(), membership: new Map(), reads: new Map(), gates: new Map(), quiet: new Set(), prDeps: new Map(),
     released: new Map(), perms: new Map(), questions: new Map(), tasks: new Map(), effects: new Map(), settled: new Map(), comments: new Map(), batches: new Map(),
     tries: { tasks: [], runs: [], own: [], carry: [] }, landing: { refusals: [], resolutions: [] }, ejections: new Map(), ciSignals: new Map(), repoDeps: [],
   };
-  const deps = new Map<string, RepoDep>();
+}
+
+/** Reads FactsRows for `keys`: one statement per FACTS_CHUNK keys, each alone (its JSON is not wrapped again by a Postgres wave). */
+export async function loadFactsRows(db: Db, keys: readonly ItemKey[], o: { taskWindow: number }): Promise<FactsRows> {
+  const out = emptyFactsRows();
   const q = queryDb(db);
   for (const part of kx.chunks(keys, FACTS_CHUNK)) {
     const raw = ((await q.get(factsQuery(db, part, o), { alone: true, label: "item.loadFactsRows" })) ?? {}) as Record<string, unknown>;
-    const r = (name: string): any[] => rowsOf(raw[name]);
-    const add = <K, V>(into: Map<K, V>, from: Map<K, V>): void => { for (const [k, v] of from) into.set(k, v); };
-    itemRowsFrom(r("rows"), out.rows);
-    tasksFrom(r("live"), out.live);
-    const links = linksFrom(r("links"), r("repins"), part);
-    add(out.links.from, links.from);
-    add(out.links.to, links.to);
-    latestMainHeadsFrom(r("latestMain"), out.latestMain);
-    prMirrorFrom(r("prs"), out.prs);
-    itemsFrom(r("cards"), out.cards);
-    itemsFrom(r("impls"), out.impls);
-    checksFrom(r("checks"), out.checks);
-    add(out.commits, rowsByRef<CommitRow>(r("commits")));
-    add(out.files, rowsByRef<FileRow>(r("files")));
-    madePushesFrom(r("made"), out.made);
-    add(out.approvals, runApprovalsFrom(r("approvals")));
-    add(out.membership, batchMembershipFrom(r("membership")));
-    add(out.reads, itemReadsFrom(r("reads")));
-    gatesFrom(r("gates"), out.gates);
-    for (const ref of quietFrom(r("quiet"))) out.quiet.add(ref);
-    prDepsFrom(r("prDeps"), out.prDeps);
-    add(out.released, releasedHeadsFrom(r("released")));
-    permissionsFrom(r("perms"), out.perms);
-    openQuestionsFrom(r("questions"), out.questions);
-    tasksFrom(r("tasks"), out.tasks);
-    effectsFrom(r("effects"), out.effects);
-    add(out.settled, settledFrom(r("settled")));
-    add(out.comments, authorCommentStatsFrom(r("comments")));
-    for (const b of r("batches")) { const v = toBatchView(b); out.batches.set(v.id, v); }
-    // One at a time: a chunk's rows can outnumber the arguments a call takes.
-    for (const [into, name] of [[out.tries.tasks, "triesTasks"], [out.tries.runs, "triesRuns"], [out.tries.own, "own"], [out.tries.carry, "carry"], [out.landing.refusals, "refusals"], [out.landing.resolutions, "resolutions"]] as const) {
-      for (const row of r(name)) (into as unknown[]).push(row);
-    }
-    add(out.ejections, ejectionsFrom(r("ejections")));
-    const repos = [...new Set(part.map((k) => k.repo))];
-    repoCiSignalsFrom(repos.flatMap((_, i) => r(`ciSignals${i}`)), repos, out.ciSignals);
-    for (const d of repoDepsFrom(r("repoDeps"))) deps.set(`${d.repo}\u0000${d.upstream}`, d);
+    addFactsRows(out, part, (name) => raw[name]);
   }
-  // By repo, then upstream within a chunk, as the statement gives them; a repo's rows are whole in each chunk that names it, and the chunks follow the keys' order.
-  out.repoDeps = [...deps.values()];
   return out;
+}
+
+/**
+ * Adds one chunk's columns (factsColumns of `part`), as `col` gives each column's value, to `out`. The repo pins are kept whole
+ * per repo: a repo's rows are whole in each chunk that names it, so a later chunk's replace an earlier one's.
+ */
+export function addFactsRows(out: FactsRows, part: readonly ItemKey[], col: (name: string) => unknown): void {
+  const r = (name: string): any[] => rowsOf(col(name));
+  const add = <K, V>(into: Map<K, V>, from: Map<K, V>): void => { for (const [k, v] of from) into.set(k, v); };
+  itemRowsFrom(r("rows"), out.rows);
+  tasksFrom(r("live"), out.live);
+  const links = linksFrom(r("links"), r("repins"), part);
+  add(out.links.from, links.from);
+  add(out.links.to, links.to);
+  latestMainHeadsFrom(r("latestMain"), out.latestMain);
+  prMirrorFrom(r("prs"), out.prs);
+  itemsFrom(r("cards"), out.cards);
+  itemsFrom(r("impls"), out.impls);
+  checksFrom(r("checks"), out.checks);
+  add(out.commits, rowsByRef<CommitRow>(r("commits")));
+  add(out.files, rowsByRef<FileRow>(r("files")));
+  madePushesFrom(r("made"), out.made);
+  add(out.approvals, runApprovalsFrom(r("approvals")));
+  add(out.membership, batchMembershipFrom(r("membership")));
+  add(out.reads, itemReadsFrom(r("reads")));
+  gatesFrom(r("gates"), out.gates);
+  for (const ref of quietFrom(r("quiet"))) out.quiet.add(ref);
+  prDepsFrom(r("prDeps"), out.prDeps);
+  add(out.released, releasedHeadsFrom(r("released")));
+  permissionsFrom(r("perms"), out.perms);
+  openQuestionsFrom(r("questions"), out.questions);
+  tasksFrom(r("tasks"), out.tasks);
+  effectsFrom(r("effects"), out.effects);
+  add(out.settled, settledFrom(r("settled")));
+  add(out.comments, authorCommentStatsFrom(r("comments")));
+  for (const b of r("batches")) { const v = toBatchView(b); out.batches.set(v.id, v); }
+  // One at a time: a chunk's rows can outnumber the arguments a call takes.
+  for (const [into, name] of [[out.tries.tasks, "triesTasks"], [out.tries.runs, "triesRuns"], [out.tries.own, "own"], [out.tries.carry, "carry"], [out.landing.refusals, "refusals"], [out.landing.resolutions, "resolutions"]] as const) {
+    for (const row of r(name)) (into as unknown[]).push(row);
+  }
+  add(out.ejections, ejectionsFrom(r("ejections")));
+  const repos = [...new Set(part.map((k) => k.repo))];
+  repoCiSignalsFrom(repos.flatMap((_, i) => r(`ciSignals${i}`)), repos, out.ciSignals);
+  // In the statement's order (by repo, then upstream).
+  const deps = new Map(out.repoDeps.map((d) => [`${d.repo}\u0000${d.upstream}`, d] as const));
+  for (const d of repoDepsFrom(r("repoDeps"))) deps.set(`${d.repo}\u0000${d.upstream}`, d);
+  out.repoDeps = [...deps.values()];
 }

@@ -41,14 +41,22 @@ export function inScopeExpr(_db: Db, eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): 
 
 /**
  * The refs (`repo#number`) of every item that holds started work, and of the implementation PRs of started issues. `people`: only work
- * a person started or approved, not what the automatic merge rule took up. 1 statement.
+ * a person started or approved, not what the automatic merge rule took up. `asked`: also the items with a live task a person asked
+ * for (a `do`, an update), which runs whether or not the item has a goal. 1 statement.
  */
-export async function loadStartedRefs(db: Db, o: { repos?: readonly string[]; people?: boolean } = {}): Promise<Set<string>> {
+export async function loadStartedRefs(db: Db, o: { repos?: readonly string[]; people?: boolean; asked?: boolean } = {}): Promise<Set<string>> {
   const q = queryDb(db);
-  const rows = await q.all((q.k as any).selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.pr_number", "s.kind"])
+  const inRepos = (col: string) => (b: any) => b.where(kx.inList(db, col, [...o.repos!]));
+  const started = (q.k as any).selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.pr_number", "s.kind"])
     .where("s.goal", "is not", null).where("s.state", "not in", [...NOT_STARTED_STATES])
-    .$if(!!o.repos, (b: any) => b.where(kx.inList(db, "s.repo", [...o.repos!])))
-    .$if(!!o.people, (b: any) => b.where((eb: any) => eb.or([eb("s.started_by", "<>", AUTO_RULE), eb.and([eb("s.approved_by", "is not", null), eb("s.approved_by", "<>", AUTO_RULE)])]))), { label: "control.loadStartedRefs" }) as { repo: string; number: number; pr_number: number | null; kind: string }[];
+    .$if(!!o.repos, inRepos("s.repo"))
+    .$if(!!o.people, (b: any) => b.where((eb: any) => eb.or([eb("s.started_by", "<>", AUTO_RULE), eb.and([eb("s.approved_by", "is not", null), eb("s.approved_by", "<>", AUTO_RULE)])])));
+  // A person's task as the task routing reads it (src/runner/core-route.ts switchedOn): requested by a login other than the rule's.
+  const asked = () => (q.k as any).selectFrom("main.tasks as t")
+    .select((eb: any) => ["t.repo", "t.number", eb.lit(null).as("pr_number"), kx.literal("task").as("kind")])
+    .where(kx.literalIn("t.state", ["queued", "running"])).where("t.requested_by", "is not", null).where("t.requested_by", "<>", AUTO_RULE)
+    .$if(!!o.repos, inRepos("t.repo"));
+  const rows = await q.all(o.asked ? started.unionAll(asked()) : started, { label: "control.loadStartedRefs" }) as { repo: string; number: number; pr_number: number | null; kind: string }[];
   const out = new Set<string>();
   for (const r of rows) {
     out.add(`${r.repo}#${Number(r.number)}`);

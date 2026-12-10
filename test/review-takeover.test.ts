@@ -4,6 +4,9 @@
 // approval; the dismissal goes out through the audited write. A scope objection changes nothing and asks the maintainers, and so
 // does a point left unproven. When next() starts a takeover, and how author activity moves it, is in test/item-next.test.ts.
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { loadOwners } from "../src/owners.ts";
 import { ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
@@ -19,8 +22,9 @@ import { NO_ROOM, type GateInput, type GateResult, type RunEnd, type SessionRepo
 import { gateDeps } from "../src/task/gate.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { SessionDeps } from "../src/task/session.ts";
-import { takeoverDeps, takeoverRun, type TakeoverDeps } from "../src/task/takeover.ts";
-import { takeoverRan } from "../src/task/takeover-text.ts";
+import { takeoverDeps, takeoverRun, treeAt, type TakeoverDeps } from "../src/task/takeover.ts";
+import { pathsIn, PROOF_DIFF_CAP, PROOF_FILES_MAX, takeoverProofValue, takeoverRan, type TakeoverProofInput } from "../src/task/takeover-text.ts";
+import { exec, Git, type Exec } from "../src/github/git.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import { CancelledError, StoppedError } from "../src/agents/call.ts";
 import { insertTask } from "../src/data/task/index.ts";
@@ -52,10 +56,13 @@ const reviewText = (state = "CHANGES_REQUESTED"): ReviewText => ({
 });
 
 /** The world of one takeover: the readings, the tree at the head, and a session whose push the gate passes. */
-function world(o: { verdicts?: { proven: boolean; evidence: { path: string; line: number }[] }[]; objection?: string; state?: string; proof?: Error | null; unnamed?: boolean } = {}) {
-  const gates: GateInput[] = [], turns: string[] = [], proofs: { head: string; diff: string }[] = [];
+function world(o: {
+  verdicts?: { proven: boolean; evidence: { path: string; line: number }[] }[]; objection?: string; state?: string; proof?: Error | null; unnamed?: boolean;
+  reply?: SessionReport; tree?: TakeoverDeps["tree"]; diff?: string; reviewed?: string;
+} = {}) {
+  const gates: GateInput[] = [], turns: string[] = [], proofs: TakeoverProofInput[] = [], trees: (string | null)[] = [];
   let classified = 0;
-  const replies: SessionReport[] = [{ outcome: "pushed", summary: "Made both changes" }];
+  const replies: SessionReport[] = [o.reply ?? { outcome: "pushed", summary: "Made both changes" }];
   const session: SessionDeps = {
     async turn(r) { turns.push(r.prompt); return { callId: String(turns.length), report: replies.shift()!, cost: 0 }; },
     taskState: async () => "running",
@@ -73,22 +80,26 @@ function world(o: { verdicts?: { proven: boolean; evidence: { path: string; line
     },
   };
   const d: TakeoverDeps = {
-    read: async () => [{ ...reviewText(o.state), ...(o.unnamed && { commit: null }) }],
+    read: async () => [{ ...reviewText(o.state), ...(o.reviewed && { commit: o.reviewed }), ...(o.unnamed && { commit: null }) }],
     async classify(_db, _task, input) {
       classified++;
       assert.match(input.reviews[0]!.threads[0]!.comments[0]!.body, /Return None/, "the reading sees the reviewer's unresolved thread");
       return o.objection ? { kind: "objection", why: o.objection } : { kind: "changes", points: POINTS };
     },
     async prove(_db, _task, input) {
-      proofs.push({ head: input.head, diff: input.diff });
+      proofs.push(input);
       if (o.proof === null) return null;
       if (o.proof) throw o.proof;
       return (o.verdicts ?? POINTS.map((_, i) => ({ proven: true, evidence: [{ path: i === 0 ? "src/table.rs" : "tests/table.rs", line: 12 }] }))).map((v) => ({ text: "", ...v }));
     },
-    tree: async (_db, _task, from, head) => ({ diff: `diff from ${from} to ${head}`, lines: async (path) => (path === "src/table.rs" ? 120 : path === "tests/table.rs" ? 40 : null) }),
+    tree: o.tree ?? (async (_db, _task, from, head) => {
+      trees.push(from);
+      const lines = async (path: string) => (path === "src/table.rs" ? 120 : path === "tests/table.rs" ? 40 : null);
+      return { diff: o.diff ?? `diff from ${from} to ${head}`, lines, text: async (path) => ((await lines(path)) === null ? null : `// ${path} at ${head}\n`) };
+    }),
     session: takeoverDeps.session,
   };
-  return { d, session, gates, turns, proofs, classified: () => classified };
+  return { d, session, gates, turns, proofs, trees, classified: () => classified };
 }
 
 /** The row of an item a maintainer started and approved for merge. */
@@ -260,7 +271,7 @@ test("a proof whose reply gives no answer still asks the maintainers, with the p
   await t.close();
 });
 
-test("a stopped job leaves the proof to be run again; a retry of reviews that name no commit diffs from the takeover's start, and says when it could not check", async () => {
+test("a stopped job leaves the proof to be run again; a retry of reviews that name no commit reads the PR's whole change, and says when it could not check", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title) VALUES ('demo', 7, 'pr', 'OPEN', ?, 'lee', 'Guard empty rows')").run(PUSHED);
@@ -277,10 +288,125 @@ test("a stopped job leaves the proof to be run again; a retry of reviews that na
 
   const w = world({ unnamed: true, proof: null });
   const end = await takeoverRun(db, retry, run, doKind, { session: w.session, gate: gateDeps }, w.d);
-  assert.equal(w.proofs[0]!.diff, `diff from ${HEAD} to ${PUSHED}`);
+  assert.deepEqual(w.trees, [null], "no reviewed commit: the pull request's whole change, not a diff from the takeover's start head");
   assert.ok(end.end === "outcome" && end.outcome === "nothing-to-do" && end.result.takeover!.error, JSON.stringify(end));
   assert.match(end.result.summary, /could not be checked/);
   await t.close();
+});
+
+test("a proof whose diff was cut reads the head's files the review names, and gets the session's reported places that the head has as claims", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title) VALUES ('demo', 7, 'pr', 'OPEN', ?, 'lee', 'Guard empty rows')").run(PUSHED);
+  const proofOf = async (w: ReturnType<typeof world>): Promise<TakeoverProofInput> => {
+    await takeoverRun(db, task(), run, doKind, { session: w.session, gate: gateDeps }, w.d);
+    return w.proofs[0]!;
+  };
+
+  const cut = await proofOf(world({ diff: `${"x".repeat(PROOF_DIFF_CAP)}\nthe rest` }));
+  assert.ok(cut.files?.some((f) => f.path === "src/table.rs"), "the thread's file is read at the head when the diff is cut");
+  assert.match(takeoverProofValue(cut), /"diffCut": true/);
+  const whole = await proofOf(world());
+  assert.ok(!whole.files?.length && !/diffCut/.test(takeoverProofValue(whole)), "a diff the prompt shows whole needs no files");
+
+  const told = await proofOf(world({ reply: { outcome: "pushed", summary: "Fixed row() at src/table.rs:88 and tested it in tests/table.rs lines 400-410; notes.md:3 says why." } }));
+  assert.deepEqual(told.claims, [{ path: "src/table.rs", line: 88 }], "only a reported place that is a line at the head is a claim");
+  assert.deepEqual(told.files?.map((f) => f.path), ["src/table.rs"], "the claimed file is given to check the claim in");
+  await t.close();
+});
+
+test("a cut diff gets the files the points name first, and the files past the cap are named; places and paths in dot-directories count", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title) VALUES ('demo', 7, 'pr', 'OPEN', ?, 'lee', 'Guard empty rows')").run(PUSHED);
+  try {
+    const gone = Array.from({ length: 25 }, (_, i) => `doc/y${i}.md:${i + 1}`).join(", ");
+    const docs = Array.from({ length: 22 }, (_, i) => `doc/x${i}.md:${i + 1}`).join(", ");
+    const reply = { outcome: "pushed" as const, summary: `Touched ${gone}; fixed .github/workflows/ci.yml:5 and src/real.rs:3; also ${docs}.` };
+    const tree: TakeoverDeps["tree"] = async (_db, _task, _from, head) => {
+      const lines = async (path: string) => (/^(doc\/x\d+\.md|src\/real\.rs|\.github\/workflows\/ci\.yml|src\/table\.rs)$/.test(path) ? 100 : null);
+      return { diff: `${"x".repeat(PROOF_DIFF_CAP)}\nthe rest`, lines, text: async (path) => ((await lines(path)) === null ? null : `// ${path} at ${head}\n`) };
+    };
+    const w = world({ reply, tree });
+    await takeoverRun(db, task(), run, doKind, { session: w.session, gate: gateDeps }, w.d);
+    const proof = w.proofs[0]!;
+    assert.ok(proof.claims!.some((c) => c.path === "src/real.rs" && c.line === 3), "a place past the first 20 reported is still a claim");
+    assert.ok(proof.claims!.some((c) => c.path === ".github/workflows/ci.yml" && c.line === 5), "a place in a dot-directory is a claim");
+    assert.equal(proof.files![0]!.path, "src/table.rs", "the thread's file comes before the claimed files");
+    assert.ok(proof.files!.length <= PROOF_FILES_MAX && proof.filesLeftOut!.length > 0, "the files cut by the number of files are named");
+    assert.deepEqual(JSON.parse(takeoverProofValue(proof)).filesLeftOut, proof.filesLeftOut);
+    assert.deepEqual(pathsIn("Fix .github/workflows/ci.yml, .gitignore and src/a.rs"), [".github/workflows/ci.yml", ".gitignore", "src/a.rs"]);
+  } finally {
+    await t.close();
+  }
+});
+
+test("a review made before a large merge of the default branch is proven against the PR's own change and dismissed without a question", async () => {
+  const root = mkdtempSync(join(tmpdir(), "takeover-tree-"));
+  let t: Awaited<ReturnType<typeof testDatabase>> | undefined;
+  try {
+    // The fetches of the default branch read the local main; the commits are already in the clone.
+    const local: Exec = async (cmd, args, opts) => {
+      const i = args.indexOf("fetch"), m = /^\+refs\/heads\/main:(refs\/\S+)$/.exec(args.at(-1) ?? "");
+      return cmd === "git" && i >= 0 && m ? await exec(cmd, [...args.slice(0, i), "update-ref", m[1]!, "refs/heads/main"], opts) : await exec(cmd, args, opts);
+    };
+    const g = new Git(local, root, "demo");
+    await g.init();
+    const data = (x: string): string => `data ${Buffer.byteLength(x)}\n${x}\n`;
+    let mark = 0, at = 1_700_000_000;
+    const commit = (ref: string, parents: number[], files: Record<string, string>): { mark: number; text: string } => {
+      const m = ++mark;
+      const text = [`commit ${ref}\nmark :${m}\ncommitter T <t@invalid> ${at++} +0000\n${data("c")}`, ...parents.map((p, i) => `${i ? "merge" : "from"} :${p}\n`),
+        ...Object.entries(files).map(([path, c]) => `M 100644 inline ${path}\n${data(c)}`), "\n"].join("");
+      return { mark: m, text };
+    };
+    const table = (fix: boolean, guard: string): string => Array.from({ length: 120 }, (_, i) =>
+      i === 9 ? guard : i === 87 ? (fix ? "    if self.rows.is_empty() { return None; }" : "    if self.rows.is_empty() { return self.rows.first(); }") : `    // row ${i + 1}`).join("\n") + "\n";
+    const mainFile = (n: number): string => Array.from({ length: 50 }, (_, i) => `main file ${n}, line ${i}: ${"m".repeat(40)}`).join("\n") + "\n";
+    const stream: string[] = [];
+    const add = (ref: string, parents: number[], files: Record<string, string>): number => { const c = commit(ref, parents, files); stream.push(c.text); return c.mark; };
+    const base = add("refs/heads/main", [], { "src/table.rs": table(false, "// table") });
+    const reviewed = add("refs/heads/pr", [base], { "src/table.rs": table(false, "// table, with rows") });
+    const mainFiles: Record<string, string> = {};
+    let tip = base;
+    for (let n = 0; n < 60; n++) {
+      mainFiles[`main/f${n}.txt`] = mainFile(n);
+      tip = add("refs/heads/main", [tip], { [`main/f${n}.txt`]: mainFile(n) });
+    }
+    const merged = add("refs/heads/pr", [reviewed, tip], mainFiles);
+    const fixed = add("refs/heads/pr", [merged], { "src/table.rs": table(true, "// table, with rows"), "tests/table.rs": "#[test]\nfn row_of_empty_table() {\n    assert!(Table::default().row(0).is_none());\n}\n" });
+    for (let n = 60; n < 63; n++) tip = add("refs/heads/main", [tip], { [`main/f${n}.txt`]: mainFile(n) });
+    const marks = join(root, "marks");
+    await g.must(["fast-import", "--quiet", `--export-marks=${marks}`], { input: stream.join("") });
+    const sha = new Map(readFileSync(marks, "utf8").trim().split("\n").map((l) => { const [m, s] = l.split(" "); return [Number(m!.slice(1)), s!] as const; }));
+    const R = sha.get(reviewed)!, F = sha.get(fixed)!;
+    const raw = await g.diffText(R, F);
+    assert.ok(raw.indexOf("src/table.rs") > PROOF_DIFF_CAP, "the raw range from the reviewed commit hides the PR's change past the prompt's cut");
+
+    const w = world({
+      reviewed: R, tree: async (_db, _task, from, head) => await treeAt(g, "acme", "demo", "main", from, head),
+      reply: { outcome: "nothing-to-do", summary: "Both changes were there already: src/table.rs:88 returns None, and tests/table.rs line 3 tests it." },
+      verdicts: [{ proven: true, evidence: [{ path: "src/table.rs", line: 88 }] }, { proven: true, evidence: [{ path: "tests/table.rs", line: 3 }] }],
+    });
+    t = await testDatabase();
+    const db = await t.open({ app: true });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title) VALUES ('demo', 7, 'pr', 'OPEN', ?, 'lee', 'Guard empty rows')").run(F);
+    const end = await takeoverRun(db, task({ headAtStart: F }), run, doKind, { session: w.session, gate: gateDeps }, w.d);
+    const proof = w.proofs[0]!;
+    assert.equal(proof.head, F);
+    assert.ok(proof.diff.includes("src/table.rs") && proof.diff.includes("tests/table.rs") && proof.diff.includes("return None"), "the proof sees the PR's change since the review");
+    assert.ok(!proof.diff.includes("main/"), "and none of the default branch's merged files");
+    assert.ok(proof.diff.length < PROOF_DIFF_CAP && !/diffCut/.test(takeoverProofValue(proof)));
+    assert.deepEqual(proof.claims, [{ path: "src/table.rs", line: 88 }, { path: "tests/table.rs", line: 3 }], "the session's reported places, checked at the head");
+    assert.ok(end.end === "outcome" && end.outcome === "nothing-to-do" && end.result.takeover!.points.every((p) => p.proven), JSON.stringify(end));
+    const it = ended(task({ headAtStart: F }), end);
+    assert.equal(it.asks.length, 0, "nothing is asked");
+    const dismiss = it.effects.filter((e): e is Extract<Effect, { kind: "dismiss-review" }> => e.kind === "dismiss-review");
+    assert.ok(dismiss.length === 1 && dismiss[0]!.head === F, JSON.stringify(it.effects));
+  } finally {
+    await t?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("the dismissal write refuses a PR whose head moved, and records its failure", async () => {

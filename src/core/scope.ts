@@ -6,7 +6,7 @@
  * - `work`: the steps on items, the merge steps among them; its switch is on, or a workflow is live in it;
  * - `cards`: what people asked for one by one, closes and the action cards of conversations; as `work`, or a close is due in it;
  * - `cleanup`: taking back what the pipeline left in it, and the last word on what it did; every tracked repo;
- * - `builds`: build tasks and merge batches of items nobody started; the switch.
+ * - `builds`: build tasks and merge batches of items nobody started or asked for work on; the switch.
  */
 export type ScopeFor = "work" | "cards" | "cleanup" | "builds";
 
@@ -24,7 +24,10 @@ export function repoInScope(r: RepoScope | undefined, what: ScopeFor): boolean {
   }
 }
 
-/** Whether a build task for `refs` (its PR, or the members of its batch) runs: in a repo that is on, or when a person started every item it is for. */
+/**
+ * Whether a build task for `refs` (its PR, or the members of its batch) runs: in a repo that is on, or when every item it is for is
+ * a person's work (`started`: loadStartedRefs with `asked`, started items and items with a live task a person asked for).
+ */
 export const taskInScope = (r: Pick<RepoScope, "on"> | undefined, refs: readonly string[], started: ReadonlySet<string>): boolean =>
   !!r?.on || (refs.length > 0 && refs.every((ref) => started.has(ref)));
 

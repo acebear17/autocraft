@@ -5,13 +5,14 @@ import { createHash } from "node:crypto";
 import { currentJobId } from "../agents/call.ts";
 import type { BuildSummary, BuildTask, BuildTaskDetail, Capabilities, Requires, SandboxEnv, TaskFilter, TaskPage, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import {
-  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTaskOnce as createTaskRowOnce, createTasks, loadInputTasks, loadJobStepTasks, moveTaskToJob, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadEnvs, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
+  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTaskOnce as createTaskRowOnce, createTasks, loadInputTasks, loadJobStepTasks, moveTaskToJob, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
   loadTaskStates, loadTasks, loadWorkerTask, pruneTaskBatch, QueueFullError, reapStaleTasks, startTasks, StatusError, TaskAccessError, touchTasks, loseTasks,
   LOG_TAIL_BYTES, LOST_AFTER_MS, loadTaskSummary, MAX_CHUNK_BYTES, warmKeyOfRepo,
 } from "../data/build/index.ts";
-import type { ClaimInputs, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
+import type { ClaimInputs, EnvRecord, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
 import { WARM_TOOLCHAINS } from "../data/build/index.ts";
 import { readConfig, type Config } from "../data/control/index.ts";
+import { loadRepos } from "../data/mirror/index.ts";
 import { removeArtifactDirs } from "./artifacts.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { toolchainImage } from "./pods.ts";
@@ -222,9 +223,11 @@ export async function cloneTask(db: Db, id: number): Promise<number> {
 
 /**
  * `sourceMaxBytes`: the repo's source size limit (src/build/source-limit.ts), which the worker's unpack of the source keeps to;
- * `sourceSetting`: the setting it comes from, which a refusal over it names.
+ * `sourceSetting`: the setting it comes from, which a refusal over it names. `source: "clone"`: the repo is not public, so the
+ * worker reads the source from AutoCraft's clone with its key (src/build/clone-source.ts) instead of downloading `sourceUrl`,
+ * which is still sent for a worker of an earlier release.
  */
-export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
+export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
 export type ClaimResult = { tasks: ClaimedTask[]; cancel: number[] };
 
 /**
@@ -239,9 +242,24 @@ export async function cancelIds(db: Db, envId: string): Promise<number[]> {
 const sourceUrl = (repo: string, head: string): string => `https://codeload.github.com/${slugOf(repo)}/tar.gz/${head}`;
 
 /**
+ * How a build task of a repo with this stored visibility gets its source: `clone`, from AutoCraft's clone (src/build/clone-source.ts),
+ * unless the repo is stored as public, whose source the anonymous download reads; GitHub answers that download with a 404 for every
+ * commit of a repo that is not public. A repo with no stored visibility takes the clone, which reads any repo.
+ */
+export const cloneSourceOf = (visibility: string | null | undefined): "clone" | undefined => (visibility?.toLowerCase() === "public" ? undefined : "clone");
+
+/** Of `repos`, those whose build tasks take a clone source (cloneSourceOf), in one read. */
+export async function cloneSourceRepos(db: Db, repos: readonly string[]): Promise<Set<string>> {
+  const names = [...new Set(repos)];
+  if (!names.length) return new Set();
+  const rows = await loadRepos(db, { names, all: true });
+  return new Set(names.filter((r) => cloneSourceOf(rows.get(r)?.visibility) === "clone"));
+}
+
+/**
  * A build task's source (the commit at `headSha`, which its patch is applied on) refused for good, and what the build layer said.
- * `missing`: the download found no such commit (SOURCE_MISSING), which a private repository's commits all are to an anonymous
- * download; otherwise the tree broke the unpack rules or limits. `size`: the tree was over its unpack limit (sourceOverLimitText),
+ * `missing`: GitHub has no such commit (SOURCE_MISSING): the anonymous download of a public repo's found none, or AutoCraft's clone
+ * of a repo that is not public could not fetch it (src/build/clone-source.ts); otherwise the tree broke the unpack rules or limits. `size`: the tree was over its unpack limit (sourceOverLimitText),
  * with the lower bound of its size the unpack counted, the limit and the setting that gives it. `main`: the task's `baseSha`, the
  * default branch's head when the task was queued.
  */
@@ -273,18 +291,20 @@ export async function pickTasks(
   o: {
     fit?: ClaimFit; hold?: ChooseOptions["hold"]; holdAfterMs?: number; warm?: { version: string; rev: number; image: string | null }; inputs?: ClaimInputs; config?: Config;
     warmMinIntervalMinutes?: number;
+    /** Also look for the tasks whose worker stopped answering (ClaimInputs.stale). */
+    stale?: boolean;
   } = {},
 ): Promise<{ inputs: ClaimInputs } & Chosen> {
-  let warm = o.warm;
-  if (!o.inputs && warm === undefined) {
-    // A warm writer's claim reads the warm facts of its toolchain image.
-    const env = (await loadEnvs(db, { ids: [envId] }))[0];
+  // A warm writer's claim reads the warm facts of its toolchain image, decided from the environment the inputs read.
+  const warmOf = (env: EnvRecord | null) => {
     const s = env?.kind === "kubernetes" ? envSettings(env) : null;
-    if (s?.warmWriter) warm = { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) };
-  }
-  const read = o.inputs ?? await loadClaimInputs(db, envId, nowMs, warm);
-  const config = o.config ?? await readConfig(db, claimConfigKeys(read));
-  const warmMinIntervalMinutes = o.warmMinIntervalMinutes ?? await warmMinInterval(db);
+    return s?.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) } : undefined;
+  };
+  const read = o.inputs ?? await loadClaimInputs(db, envId, nowMs, o.warm ?? warmOf, { ...(o.stale && { stale: true }) });
+  const [config, warmMinIntervalMinutes] = await db.together(() => Promise.all([
+    o.config ?? readConfig(db, claimConfigKeys(read)),
+    o.warmMinIntervalMinutes ?? warmMinInterval(db),
+  ]));
   const out = await chooseTasks(read, { free, nowMs, fit: o.fit, hold: o.hold, holdAfterMs: o.holdAfterMs, config, warmMinIntervalMinutes });
   return { inputs: read, ...out };
 }
@@ -294,21 +314,33 @@ export async function pickTasks(
  * two environments never get the same task.
  */
 export async function claim(db: Db, envId: string, free: number, nowMs: number = Date.now(), fit?: ClaimFit): Promise<ClaimResult> {
-  await reapLost(db, nowMs);
-  const { picks, failed } = await pickTasks(db, envId, free, nowMs, { fit });
+  // The tasks whose worker stopped answering are lost first (reapLost), read with the claim's inputs; the pick is made again after.
+  let chosen = await pickTasks(db, envId, free, nowMs, { fit, stale: true });
+  if (chosen.inputs.stale?.length) {
+    await reapLost(db, nowMs, chosen.inputs.stale);
+    chosen = await pickTasks(db, envId, free, nowMs, { fit });
+  }
+  const { picks, failed, inputs } = chosen;
   const at = new Date(nowMs).toISOString();
   if (failed.length) await failQueuedTasks(db, failed, at);
   const won = new Set(picks.length ? await claimTasks(db, envId, picks, at) : []);
-  const [records, gate] = won.size ? await Promise.all([loadTasks(db, [...won], { patch: true }), gateConfig(db)]) : [new Map<number, TaskRecord>(), NO_GATE];
-  const limits = await sourceLimits(db, [...records.values()].map((t) => t.repo));
+  const repoOf = new Map(inputs.candidates.map((t) => [t.id, t.repo]));
+  const repos = [...new Set([...won].flatMap((id) => repoOf.get(id) ?? []))];
+  // What the claimed tasks need, and the tasks to cancel, in one wave.
+  const [records, gate, limits, clone, cancel] = await db.together(() => Promise.all([
+    won.size ? loadTasks(db, [...won], { patch: true }) : Promise.resolve(new Map<number, TaskRecord>()),
+    won.size ? gateConfig(db) : Promise.resolve(NO_GATE),
+    sourceLimits(db, repos), cloneSourceRepos(db, repos), cancelIds(db, envId),
+  ]));
   const tasks = picks.flatMap((p): ClaimedTask[] => {
     const t = records.get(p.id);
     return t && won.has(p.id) ? [{
-      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), sourceMaxBytes: limits.get(t.repo)!.bytes, sourceSetting: limits.get(t.repo)!.setting, owners: knownOwners(), gateConfig: gate,
+      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), ...(clone.has(t.repo) && { source: "clone" as const }),
+      sourceMaxBytes: limits.get(t.repo)!.bytes, sourceSetting: limits.get(t.repo)!.setting, owners: knownOwners(), gateConfig: gate,
       ...(t.patch ? { patch: t.patch } : {}), ...(t.warmKey && t.warmRole ? { warm: { key: t.warmKey, role: t.warmRole } } : {}),
     }] : [];
   });
-  return { tasks, cancel: await cancelIds(db, envId) };
+  return { tasks, cancel };
 }
 
 const removeFiles = async (r: { files: number[] }): Promise<void> => await removeArtifactDirs(r.files);
@@ -331,18 +363,20 @@ export async function loseTask(db: Db, id: number, reason: string, cancelled = "
 /**
  * What a build pod's API containers need of their task: the source to fetch and the largest tree it may unpack to (the repo's source
  * size limit, src/build/source-limit.ts) with the setting it comes from, the patch, and each step's name and artifact patterns.
+ * `source: "clone"`: the task stage reads the source from AutoCraft's clone with the pod key (src/build/clone-source.ts) and the
+ * source stage unpacks it; otherwise the source stage downloads `sourceUrl`.
  */
 export type PodTask = {
-  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
+  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
   /** A warm producer's task (step `warm`): its source pod also reports the CI gate's warm-command. */
   warm?: true;
 };
 
 export async function podTask(db: Db, envId: string, id: number): Promise<PodTask> {
   const [t, gate] = await Promise.all([loadWorkerTask(db, envId, id, { patch: true }).catch(mapped), gateConfig(db)]);
-  const limit = await sourceLimit(db, t.repo);
+  const [limit, clone] = await Promise.all([sourceLimit(db, t.repo), cloneSourceRepos(db, [t.repo])]);
   return {
-    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), sourceMaxBytes: limit.bytes, sourceSetting: limit.setting, owners: knownOwners(), gateConfig: gate,
+    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), ...(clone.has(t.repo) && { source: "clone" as const }), sourceMaxBytes: limit.bytes, sourceSetting: limit.setting, owners: knownOwners(), gateConfig: gate,
     ...(t.patch ? { patch: t.patch } : {}),
     steps: t.plan.map((s) => ({ name: s.name, artifacts: s.artifacts ?? [] })),
     ...(t.step === "warm" ? { warm: true as const } : {}),

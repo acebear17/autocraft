@@ -199,7 +199,7 @@ export async function callTaskTool(db: Db, lease: TaskLease, secret: string, ser
     if (server === REFERENCE_SERVER) return await reference(db, lease, name, raw);
     if (server === CONSUMERS_SERVER) return await consumers(db, lease, raw, opts.signal);
     const live = async (): Promise<boolean> => (await db.fresh(() => loadLiveLease(db, secret, Date.now())))?.id === lease.id;
-    return await relayWorkspaceCall(db, { id: lease.id, runId: lease.runId }, name, raw, { live, ...opts });
+    return await relayWorkspaceCall(db, { id: lease.id, runId: lease.runId }, name, raw, { live, secret, ...opts });
   } catch (e) {
     if (e instanceof BadArgs) return { text: e.message, isError: true };
     console.error(`task tool ${server}/${name}: ${(e as Error).stack ?? e}`);

@@ -4,7 +4,7 @@
 import type { Item } from "../classify/parse.ts";
 import { JEV_FLAG_NO, JEV_NEEDS_DECISION_YES, JEV_SECURITY_YES } from "../classify/parse.ts";
 import { needsDecisionOf, refereeClosed, securityOf, settle, topOf, SURE, type Referee, type SettledStatus } from "../classify/settled.ts";
-import { REFEREE_RETRY_MS, alreadyLabeled, isScope, labelsToAdd } from "../core/item-rules.ts";
+import { REFEREE_RETRY_MS, alreadyLabeled, isScope, labelsToAdd, sameLabel } from "../core/item-rules.ts";
 import { byScore } from "../core/work-score.ts";
 import { embedderId, modelName } from "../embed/model.ts";
 import { classifyHash, embedHash as hashOfText, SCHEME_ID } from "../itemhash.ts";
@@ -14,10 +14,12 @@ import { loadBacklogRefs, loadInScope, loadStartedRefs } from "../data/control/i
 import { loadOwnLogins } from "../data/access/index.ts";
 import { loadOwnIntegration } from "../data/merge/index.ts";
 import { loadItems, loadItemsWithHashes, openItemKeys } from "../data/mirror/index.ts";
+import { PRIORITY_LABEL_OF, PRIORITY_LABELS } from "../labels/set.ts";
+import { levelWith, type Level } from "../priority/score.ts";
 import type { KeySource } from "../data/keys.ts";
 import { listQuietPrs } from "../data/security/index.ts";
 import { loadLabeledNotes } from "../data/stages/index.ts";
-import { classifyRun, loadTriageFacts } from "../data/triage/index.ts";
+import { classifyRun, loadDupeState, loadTriageFacts } from "../data/triage/index.ts";
 import type { ClsRow } from "../data/triage/types.ts";
 import type { Db } from "../db/index.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
@@ -50,6 +52,8 @@ export type TriageFacts = {
     jevFailed: boolean;
   };
   embedHash: string; embeddedHash: string | null; priorityHash: string | null; scannedHash: string | null;
+  /** The stored priority level (of the text `priorityHash` names); null when unrated. */
+  priority: Level | null;
   pairsToCheck: number; inCompareSet: boolean;
   labels: { quietFix: boolean; existing: string[]; labeledNote: string | null };
 };
@@ -88,8 +92,20 @@ export function triageActions(f: TriageFacts): TriageAction[] {
   if (f.inCompareSet) out.push(act("dupes-compare"));
   if (f.run && live && !f.held) {
     const settled = c.status === "settled" && c.label ? { type: c.label, security: c.flags.includes("security") && !f.labels.quietFix, needsDecision: c.flags.includes("needs decision") } : null;
-    const add = labelsToAdd(settled, f.labels.existing);
-    if (add && add.length && !alreadyLabeled(f.labels.labeledNote, add)) out.push(act("label", { add }));
+    // A PR's priority label, from its rating for its current text; the security flag raises it whether or not the type is settled.
+    // Labels are add-only, so it waits while Jev or Haiku, who decide that flag, are due (the referee does not touch it), even after a
+    // classify request failed for the current input: rating still goes ahead (above), the label waits for the flag. A quiet fix gets none.
+    // None while the item has a priority label already, or a pass once added one: the mirror can lag behind that write, and a
+    // person who took it off keeps it off.
+    const note = f.labels.labeledNote;
+    const hasPriority = PRIORITY_LABELS.some(({ name }) => f.labels.existing.some((e) => sameLabel(e, name)) || alreadyLabeled(note, [name]));
+    const priority = f.kind === "pr" && !f.labels.quietFix && f.priority !== null && f.priorityHash !== null && f.priorityHash === f.embedHash
+      && !jevDue && !haikuDue && !hasPriority
+      ? PRIORITY_LABEL_OF[levelWith(f.priority, c.flags.includes("security"))] : null;
+    const add = labelsToAdd(settled, f.labels.existing, priority) ?? [];
+    // A label a pass added once is not added again (a person may have taken it off since).
+    const due = add.filter((a) => !alreadyLabeled(note, [a]));
+    if (due.length) out.push(act("label", { add: due }));
   }
   return out;
 }
@@ -139,7 +155,7 @@ export async function loadTriage(db: Db, o: TriageLoad = {}): Promise<Triaged[]>
   const keys: KeySource = refs ? [...refs].map(asRef) : openItemKeys({ tracked: true, ...(o.repo ? { repos: [o.repo] } : {}) });
   const repos = o.repo ? [o.repo] : undefined;
   const [cfg, tracked, items, triage, inScope, started, backlog, own, batchPrs, quiet, stages] = await db.together(() => Promise.all([
-    freshConfig(db, [SETTINGS.pipelineEnabled.name]), loadTrackedRepos(db, repos), loadItemsWithHashes(db, keys), loadTriageFacts(db, keys, { model, run, nowMs: now }),
+    freshConfig(db, [SETTINGS.pipelineEnabled.name]), loadTrackedRepos(db, repos), loadItemsWithHashes(db, keys), loadTriageFacts(db, keys, { model, run, nowMs: now, ...(o.repo && { dupes: () => loadDupeState(db, { repo: o.repo }) }) }),
     loadInScope(db, keys), loadStartedRefs(db, { ...(repos ? { repos } : {}), people: true }), loadBacklogRefs(db, o.repo ? { repo: o.repo } : {}), loadOwnLogins(db),
     loadOwnIntegration(db, repos), listQuietPrs(db, o.repo ? { repo: o.repo } : {}), loadLabeledNotes(db, keys),
   ]));
@@ -184,6 +200,7 @@ export async function loadTriage(db: Db, o: TriageLoad = {}): Promise<Triaged[]>
         jevFailed: classHash !== null && t.jevFailedHash === classHash,
       },
       embedHash: r.embed_hash ?? hashOfText(text!.title, text!.body), embeddedHash: t.embeddedHash, priorityHash: t.priority?.hash ?? null, scannedHash: t.scannedHash,
+      priority: t.priority?.impact ?? null,
       pairsToCheck: t.pairsToCheck, inCompareSet: t.compare !== null,
       labels: { quietFix: quiet.has(ref), existing: json<unknown[]>(r.labels, []).map(String), labeledNote: stages.get(ref) ?? null },
     };

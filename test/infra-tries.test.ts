@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { endRun, insertRun, insertTask, itemRunCost, markStop, moveTask, noteRun, runsOf, taskStops, triesAt } from "../src/data/task/index.ts";
 import type { ItemKey } from "../src/item/contract.ts";
-import { GIVEN_BACK, type RunEnd, type StoppedEnd } from "../src/task/contract.ts";
+import { GIVEN_BACK, type PackagesMissingEnd, type RunEnd, type StoppedEnd } from "../src/task/contract.ts";
 import { retryRule } from "../src/task/retry.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -153,4 +153,31 @@ test("runs whose task was cancelled while they ran count toward no infra failure
   const off = (await triesAt(db, item, "h1", null)).review;
   assert.ok((off?.infra ?? 0) > (after?.infra ?? 0) && (off?.infraBound ?? 0) > (after?.infraBound ?? 0));
   assert.equal(off?.lastLayer, "runner");
+});
+
+test("ends on packages a toolchain image lacks hold the task every time, count toward no infra failure, and name the newest image", async () => {
+  const db = await connectDb(":memory:");
+  const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
+  const run = async (min: number, end: RunEnd) => {
+    await moveTask(db, task.id, ["queued"], { state: "running", at: at(min) });
+    const r = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "m", helper: null }, callId: null, workspaceId: null, claimedAt: at(min) });
+    await endRun(db, r.id, end, { at: at(min) });
+    await moveTask(db, task.id, ["running"], { state: "queued", at: at(min) });
+  };
+  const lacks = (image: string): PackagesMissingEnd => ({ end: "packages-missing", toolchain: "rust-stable", image, packages: ["ffmpeg"], error: `lint task 7: the lint task failed before any step ran: packages missing: toolchain rust-stable, image ${image}, packages ffmpeg; build pods cannot install packages` });
+  await run(1, { end: "infra", layer: "pod", error: "pod lost" });
+  const failed = (await triesAt(db, item, "h1", null)).review!;
+  // More ends in a row than the infra bound allows: each is a hold, never a backoff, an infra wait or an infra-repeats question.
+  for (let n = 0; n < 8; n++) {
+    const before = (await triesAt(db, item, "h1", null)).review!;
+    assert.deepEqual(retryRule(before, lacks(`rust:${n}`), at(10 + n), 0, task.id), { type: "hold" });
+    await run(10 + n, lacks(`rust:${n}`));
+  }
+  const held = (await triesAt(db, item, "h1", null)).review!;
+  assert.deepEqual([held.infra, held.infraBound, held.sameInfra, held.work], [failed.infra, failed.infraBound, failed.sameInfra, failed.work]);
+  assert.deepEqual(held.lastPackages, { toolchain: "rust-stable", image: "rust:7", packages: ["ffmpeg"] });
+  assert.equal(held.lastLayer, undefined, "no infra hold reads it");
+  // Any later end clears it.
+  await run(30, { end: "infra", layer: "pod", error: "pod lost" });
+  assert.equal((await triesAt(db, item, "h1", null)).review?.lastPackages, undefined);
 });

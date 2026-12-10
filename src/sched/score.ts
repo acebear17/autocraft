@@ -20,8 +20,9 @@
 //         (resource_estimates, src/data/sched estimateOf) over the units it has now, in minutes; the largest share, at least C_FLOOR.
 //         A kept workspace volume drops the seeding stage; the item's size rating scales its session and model calls.
 //
-// With `sched_strict_people_first` on (the default), a person's task adds STRICT_SPLIT inside its band, above the tiers: people's
-// work before automatic work in each band, as the claim classes did. A score orders only the next free unit:
+// With `sched_strict_people_first` on (the default), a person's task adds STRICT_SPLIT inside its band, above the tiers, and the
+// claim order (claimRankOf) puts people's work before automatic work in bands 0 and 1: a person's band-0 task goes before an
+// automatic band-1 one. A score orders only the next free unit:
 // nothing running is pre-empted.
 import { estimateOf, type EstimateTable } from "../data/sched/index.ts";
 import { AUTO_RULE, onMergePath, WEIGHT_WORDS, type ItemRow } from "../item/contract.ts";
@@ -189,6 +190,20 @@ function runnableSince(task: { createdAt: string; notBefore?: string | null }): 
 
 /** The band of a score. */
 export const bandOfScore = (s: number): number => Math.floor(s / BAND_SPAN);
+
+/**
+ * The claim rank of a score, higher first: band 2 (a red main's work) above all; below it, with strict people-first on (a person's
+ * score carries STRICT_SPLIT), people's work before automatic work, so an automatic merge path never holds back what a person asked
+ * for, and the merge path first inside each. Without people-first, the band.
+ */
+export function claimRankOf(s: number): number {
+  const band = bandOfScore(s);
+  if (band >= 2) return 4;
+  return (s - band * BAND_SPAN >= STRICT_SPLIT ? 2 : 0) + Math.max(0, band);
+}
+
+/** Claim order of two scores (for sort): claim rank, then score, both highest first. */
+export const byClaim = (a: number, b: number): number => claimRankOf(b) - claimRankOf(a) || b - a;
 
 /**
  * A score as stored: its band, people-first split and tier, and 3 significant digits of the rest, so aging rewrites a row only now

@@ -10,10 +10,12 @@
 // on the infra series and its third failure at one head asks cannot. A session stopped at its progress limits
 // goes on once per task from its workspace; the task's next stop is a work failure. A source over its size limit holds the
 // task queued with no backoff and counts as nothing: the item's wait ends when the limit covers it or the head moves. So does a
-// commit AutoCraft's clone lacks objects of after a repair: the item's wait ends when the head moves. T1.7.
+// commit AutoCraft's clone lacks objects of after a repair: the item's wait ends when the head moves. And so does a toolchain
+// image that lacks packages the CI gate installs: the item's wait ends when the toolchain's image changes, and a failure on the
+// new image holds again rather than entering the infra series. T1.7.
 import type { Tries } from "../item/contract.ts";
 import { scrub } from "../runner/scrub.ts";
-import { DIFF_UNREAD_MAX, GIVEN_BACK, INFRA_BACKOFF_MS, NO_ROOM, REPORT_LOST, INFRA_FAILURES_MAX, INFRA_GIVE_UP_MAX, INFRA_SAME_MAX, infraErrorKey, STOPS_CONTINUED_MAX, WORK_TRIES_MAX, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type SourceSizeEnd, type CloneIncompleteEnd, type StoppedEnd, type UnreadEnd } from "./contract.ts";
+import { DIFF_UNREAD_MAX, GIVEN_BACK, INFRA_BACKOFF_MS, NO_ROOM, REPORT_LOST, INFRA_FAILURES_MAX, INFRA_GIVE_UP_MAX, INFRA_SAME_MAX, infraErrorKey, STOPS_CONTINUED_MAX, WORK_TRIES_MAX, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type StoppedEnd, type UnreadEnd } from "./contract.ts";
 
 /**
  * The rule for a run that ended without a usable outcome: `end` is the run's end (outcome `failed`, infra, or a progress
@@ -21,11 +23,13 @@ import { DIFF_UNREAD_MAX, GIVEN_BACK, INFRA_BACKOFF_MS, NO_ROOM, REPORT_LOST, IN
  * `stopsWentOn`: the task's earlier progress stops that a later run went on from (StoppedEnd.wentOn). `taskId`: the run's task,
  * which goes on with the same-error streak only when the streak is its own or carried (Tries.sameInfra). Pure.
  */
-export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd | { end: "trigger-holds" }, now: string, stopsWentOn = 0, taskId?: number): RetryDecision {
+export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd | PackagesMissingEnd | { end: "trigger-holds" }, now: string, stopsWentOn = 0, taskId?: number): RetryDecision {
   // A source over its size limit is the commit's and the setting's: another try at the same head and limit is refused again.
   if (end.end === "source-size") return { type: "hold" };
   // So is a commit AutoCraft's clone still lacks objects of after a repair: another try at the same head fails the same way.
   if (end.end === "clone-incomplete") return { type: "hold" };
+  // And a toolchain image that lacks packages the CI gate installs: build pods cannot install them, so only a new image helps.
+  if (end.end === "packages-missing") return { type: "hold" };
   // AutoCraft's own fault: no layer failed and no retry series helps; the task waits for a deploy (queuedHold).
   if (end.end === "fault") return { type: "fault" };
   // A diff neither GitHub nor git gives is this item's, not a layer's: it backs off on the infra series and then asks a person.

@@ -73,7 +73,7 @@ test("withdraw_message without a key lists the messages whose work waits when th
     return r.kind === "applied" ? r.said : "";
   };
   const env: McpEnv = {
-    db: w.db, baseUrl: null, credential: "runner", canAnswer: true, expensive: () => 0,
+    db: w.db, baseUrl: null, credential: "runner", canAnswer: true, expensive: () => 0, commandItems: () => 0,
     user: async () => ({ login: "op", role: "maintainer", canWrite: async () => true, canRead: async () => true }) as never,
   };
   const call = async (args: object) => {

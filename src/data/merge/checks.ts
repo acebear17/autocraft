@@ -3,6 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { retryRows } from "../../db/rows.ts";
 import type { ItemKey } from "../../item/contract.ts";
 
 export type MergeCheckStatus = "in_progress" | "success" | "neutral";
@@ -20,6 +21,17 @@ export async function loadMergeCheck(db: Db, repo: string, number: number): Prom
   return r ? rowOf(r) : null;
 }
 
+/** The checks as posted of `items`, by `repo#number`; an item with none is left out. 1 statement per 1,000 items. */
+export async function loadMergeChecks(db: Db, items: readonly ItemKey[]): Promise<Map<string, MergeCheckRow>> {
+  const q = queryDb(db);
+  const out = new Map<string, MergeCheckRow>();
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    const rows = await q.all(q.k.selectFrom("merge_checks").select(["repo", "number", "head", "check_id", "status", "text", "final", "updated_at"]).where(kx.refIn(db, "merge_checks", part)));
+    for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, rowOf(r));
+  }
+  return out;
+}
+
 const DENIED = { kind: "mark", step: "merge-check-denied", repo: "" } as const;
 
 /**
@@ -27,13 +39,18 @@ const DENIED = { kind: "mark", step: "merge-check-denied", repo: "" } as const;
  */
 export async function saveMergeCheck(db: Db, row: MergeCheckRow): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => {
+  // Row writes: the check's row and the mark's. In a pipelined write both are deferred (an upsert and a delete have no outcome to predict).
+  await retryRows(db, () => db.write(async () => {
     const values = { repo: row.repo, number: row.number, head: row.head, check_id: row.checkId, status: row.status, text: row.text, final: row.final ? 1 : 0, updated_at: row.updatedAt };
-    await q.run(q.k.insertInto("merge_checks").values(values).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet({
+    const upsert = q.k.insertInto("merge_checks").values(values).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet({
       head: values.head, check_id: values.check_id, status: values.status, text: values.text, final: values.final, updated_at: values.updated_at,
-    })));
-    await q.run(q.k.deleteFrom("lane_state").where("kind", "=", DENIED.kind).where("step", "=", DENIED.step).where("repo", "=", DENIED.repo));
-  });
+    }));
+    const clear = q.k.deleteFrom("lane_state").where("kind", "=", DENIED.kind).where("step", "=", DENIED.step).where("repo", "=", DENIED.repo);
+    for (const w of [upsert, clear]) {
+      if (q.defers()) await q.defer(w);
+      else await q.run(w);
+    }
+  }, { rows: true }));
 }
 
 /** Records what AutoCraft decided about a posted check without writing to GitHub: whether it is final, and when it was last looked at. */

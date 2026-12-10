@@ -31,7 +31,7 @@ export const DETECTOR_RULES: Record<Detector, string> = {
   "stale-ci-wait": "A PR waits on CI at a head whose stored checks are complete or that conflicts, read 10 minutes or more after the item last changed; or waits on CI longer than three times the repo's car CI p95 (at least 2 hours) with no check running.",
   "question-flip-flop": "One item is asked 3 or more questions of one kind in 6 hours, or two questions of one kind withdrawn within 30 minutes of being asked.",
   "infra-retries": "A live task has 6 or more infrastructure failures at its head, or 3 or more task runs end on one infrastructure layer in an hour while other runs end normally.",
-  "merge-drought": "A repo's approved PRs wait in its merge queue longer than twice its landed cars' 7-day p95 (at least 2 hours) and no car has landed since the oldest of them was queued.",
+  "merge-drought": "A repo's approved PRs wait in its merge queue longer than twice its landed cars' 7-day p95 (measured from the first car in each rebuild chain; at least 2 hours), no car has landed since the oldest of them was queued, and none of them is in a live car with CI running or a fix pending.",
 };
 
 /** The cause keys each detector groups its evidence under: they name the cause, never an item. */

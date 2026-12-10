@@ -311,6 +311,10 @@ export interface DiscordChannel {
   guildName: string | null;
   name: string | null;
   watched: boolean;
+  /** A review channel: people without write access post their own pull requests and issues there to have them reviewed (threads count under it). */
+  review: boolean;
+  /** `/autocraft runner setup` and `connect` are allowed here: members with an allowed role connect their own restricted Task Runner (threads count under it). */
+  runner: boolean;
   /** Tracked repo whose new-issue page the bot's "File a new issue" button opens; null uses the top search result's repo. */
   defaultRepo: string | null;
   /** Name of the category the channel sits in; null when it has none. The list arrives in Discord's sidebar order. */
@@ -343,6 +347,11 @@ export interface DiscordSetup {
   links: { id: string; login: string; linkedAt: string }[];
   usage: DiscordUsage;
   rolePanel: DiscordRolePanel;
+  /**
+   * Restricted Task Runners: each guild's roles by name (highest first, as Discord orders them), and the roles that allow connecting one
+   * (`allowed`). With no runner channel or no allowed role, nobody can connect one.
+   */
+  runnerRoles: { guildId: string; roles: { id: string; name: string }[]; allowed: string[] }[];
 }
 
 /** The contributor role panel: the channel its Verify button is posted in and the role it gives (null when off). `posted` is what the runner last did there. */
@@ -568,6 +577,26 @@ export interface JobUsage {
   costUsd: number | null;
 }
 
+/** A job's statements at one call site (its loader's label, or the code that sent the statement), over all its runs. */
+export interface JobDbSite {
+  /** The site; "other" sums the sites past the top ones. */
+  site: string;
+  statements: number;
+  /** Postgres round trips, a write's BEGIN and COMMIT included; 0 on SQLite. */
+  roundTrips: number;
+  rows: number;
+  ms: number;
+}
+
+/** What a job cost the database over all its runs (staff only). */
+export interface JobDb {
+  statements: number;
+  roundTrips: number;
+  ms: number;
+  /** The top sites by round trips, then statements, and "other" last; they add up to `statements` and `roundTrips`. Empty for a job that recorded none. */
+  sites: JobDbSite[];
+}
+
 export interface Job {
   id: number;
   step: string;
@@ -587,6 +616,8 @@ export interface Job {
   models: string[];
   /** Why the queued job does not start, e.g. "No Task Runner takes photocraft"; null otherwise. */
   waiting: string | null;
+  /** What the job cost the database, by call site: in a staff reader's job list asked with `db=1` and in a job's detail (null there for viewers); absent otherwise. */
+  db?: JobDb | null;
 }
 
 /** An item a job handled and what happened to it. */
@@ -602,6 +633,8 @@ export interface JobDetail extends Job {
   /** The end of the job's log, with anything token-like replaced; null for viewers. */
   log: string | null;
   logTruncated: boolean;
+  /** What the job cost the database, by call site; null for viewers. */
+  db: JobDb | null;
 }
 
 export interface JobList {
@@ -1313,7 +1346,7 @@ export type FindingSeverity = "critical" | "high" | "medium" | "low";
 export type FindingState = "new" | "dismissed" | "backlog" | "fixing" | "ready" | "landing" | "landed" | "advisory" | "awaiting-admin" | "published";
 
 /** One of the signed-in user's agent tokens for the MCP Connector; the token itself is shown only when made. `canAnswer`: the token's agent may send commands. */
-export type McpToken = { id: number; label: string | null; /** `connector`: the MCP Connector; `runner`: a Task Runner credential. */ kind: "connector" | "runner"; canAnswer: boolean; /** The token's helper may claim model calls in the user-local inference mode. */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
+export type McpToken = { id: number; label: string | null; /** `connector`: the MCP Connector; `runner`: a Task Runner credential. */ kind: "connector" | "runner"; /** A restricted Task Runner a Discord member connected: it runs only their own review-channel reviews. */ restricted?: boolean; canAnswer: boolean; /** The token's helper may claim model calls in the user-local inference mode. */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
 /** The user's live tokens, the most they may hold, and the server's MCP path (on the dashboard's own origin). */
 export type McpTokens = { tokens: McpToken[]; max: number; path: string; /** Whether a token that sends commands can be made. */ answering: boolean };
 /** After making a token: the list, the new token's id, and its value, shown this once. */

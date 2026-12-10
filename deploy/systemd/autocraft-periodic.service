@@ -1,0 +1,30 @@
+# Replace @ROOT@ (install root) and @USER@ (app user), copy to /etc/systemd/system/, then
+# systemctl daemon-reload && systemctl enable --now <unit>. All settings come from
+# @ROOT@/config/autocraft.env, which the unit loads as the app user (README, "Production install").
+# One long-lived process with the sync lanes (webhook re-reads and new items; poll, catch-up and reconcile; the chores and
+# default-branch CI). It replaces autocraft-sync.timer: disable that timer when you enable this unit. The daily snapshot stays
+# with autocraft-backup.timer, hence --no-backup.
+[Unit]
+Description=AutoCraft periodic process (sync lanes of the GitHub mirror)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@ROOT@/app
+Environment=DISABLE_AUTOUPDATER=1
+Environment=PATH=@ROOT@/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/bash -c 'set -a; . @ROOT@/config/autocraft.env; set +a; exec /usr/bin/node --no-warnings @ROOT@/app/src/cli.ts periodic --no-backup'
+Restart=always
+RestartSec=10
+# SIGTERM lets the lanes' rounds in progress finish for up to 20 s. It goes to the main process only, so the `gh` reads
+# of those rounds are not killed and their re-read requests are kept; the rest is killed after the stop timeout.
+KillMode=mixed
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

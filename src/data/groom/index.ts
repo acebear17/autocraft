@@ -170,12 +170,20 @@ export async function saveGroomMark(db: Db, repo: string, m: Partial<GroomMark>)
  * merge time older than `merged_seen`, changes the count). Without a mark, any merge.
  */
 export async function loadReposWithNewMerges(db: Db, repos: readonly string[], marks: ReadonlyMap<string, GroomMark>): Promise<Set<string>> {
-  const q = queryDb(db);
+  if (!repos.length) return new Set();
+  return newMergesOf(repos, marks, await queryDb(db).all(mergesQuery(db, repos)));
+}
+
+/** Per repo of `repos`: the latest merge into its default branch and how many there are; a repo without one has no row. */
+const mergesQuery = (db: Db, repos: readonly string[]) =>
+  queryDb(db).k.selectFrom("items as i").innerJoin("repos as r", "r.name", "i.repo").select((eb) => ["i.repo as repo", eb.fn.max("i.merged_at").as("at"), eb.fn.countAll().as("n")])
+    .where(kx.inList(db, "i.repo", [...repos])).where("i.kind", "=", "pr").where("i.state", "=", "MERGED").whereRef("i.base_ref", "=", "r.default_branch").groupBy("i.repo");
+
+function newMergesOf(repos: readonly string[], marks: ReadonlyMap<string, GroomMark>, rows: readonly { repo: string; at: unknown; n: unknown }[]): Set<string> {
+  const by = new Map(rows.map((r) => [r.repo, r]));
   const out = new Set<string>();
   for (const repo of repos) {
-    const mark = marks.get(repo);
-    const r = await q.get(q.k.selectFrom("items as i").innerJoin("repos as r", "r.name", "i.repo").select((eb) => [eb.fn.max("i.merged_at").as("at"), eb.fn.countAll().as("n")])
-      .where("i.repo", "=", repo).where("i.kind", "=", "pr").where("i.state", "=", "MERGED").whereRef("i.base_ref", "=", "r.default_branch"));
+    const mark = marks.get(repo), r = by.get(repo);
     const n = Number(r?.n ?? 0);
     if (n !== (mark?.mergedCount ?? 0) || ((r?.at as string | null | undefined) ?? "") > (mark?.mergedSeen ?? "")) out.add(repo);
   }
@@ -184,16 +192,23 @@ export async function loadReposWithNewMerges(db: Db, repos: readonly string[], m
 
 /**
  * Repos with a stored reference not checked yet whose failures are below `maxFailures`, leaving out references of issues the item
- * core holds (see loadGroomIssues): the grooming does not check those, so they must not keep the repo due.
+ * core holds (see loadGroomIssues): the grooming does not check those, so they must not keep the repo due. One statement.
  */
 export async function loadReposWithDueRefs(db: Db, maxFailures: number): Promise<Set<string>> {
+  return new Set((await queryDb(db).all(dueRefsQuery(db, maxFailures))).map((r) => r.repo));
+}
+
+const dueRefsQuery = (db: Db, maxFailures: number) =>
+  queryDb(db).k.selectFrom("groom_refs as g").select("g.repo").distinct().where("g.checked_at", "is", null).where("g.failures", "<", maxFailures)
+    .where((eb) => eb.not(eb.exists(eb.selectFrom("item_state as s").select(eb.lit(1).as("one")).whereRef("s.repo", "=", "g.repo").whereRef("s.number", "=", "g.number")
+      .where("s.kind", "=", "issue").where(kx.inList(db, "s.state", HELD_STATES)))));
+
+/**
+ * What the planner's groom lane decides on, in one wave: the marks of every repo, the repos among `repos` with merges their mark
+ * does not cover (loadReposWithNewMerges) and the repos with references due (loadReposWithDueRefs).
+ */
+export async function loadGroomDue(db: Db, repos: readonly string[], maxFailures: number): Promise<{ marks: Map<string, GroomMark>; merged: Set<string>; due: Set<string> }> {
   const q = queryDb(db);
-  const due = await q.all(q.k.selectFrom("groom_refs").select(["repo", "number"]).distinct().where("checked_at", "is", null).where("failures", "<", maxFailures));
-  if (!due.length) return new Set();
-  const repos = [...new Set(due.map((r) => r.repo))];
-  const held = new Set<string>();
-  for (const part of kx.chunks(repos)) {
-    for (const r of await q.all(q.k.selectFrom("item_state").select(["repo", "number"]).where("kind", "=", "issue").where(kx.inList(db, "repo", part)).where(kx.inList(db, "state", HELD_STATES)))) held.add(`${r.repo}\n${Number(r.number)}`);
-  }
-  return new Set(due.filter((r) => !held.has(`${r.repo}\n${Number(r.number)}`)).map((r) => r.repo));
+  const [marks, merges, due] = await db.together(() => Promise.all([loadGroomMarks(db), repos.length ? q.all(mergesQuery(db, repos)) : Promise.resolve([]), q.all(dueRefsQuery(db, maxFailures))]));
+  return { marks, merged: newMergesOf(repos, marks, merges), due: new Set(due.map((r) => r.repo)) };
 }

@@ -70,7 +70,8 @@ export function statusRest(text: string): string | null {
   return withoutRefs(m[1]!).replace(/\b(?:of|for|and|on)\b|[\s,.:;!?&]/gi, "") ? null : m[1]!;
 }
 
-function startsWithCommandWord(text: string): boolean {
+/** Whether the text starts with a command word or alias, or is `ask <question>`. */
+export function startsWithCommandWord(text: string): boolean {
   if (askedQuestion(text) !== null) return true;
   const words = text.toLowerCase().replace(/[‘’]/g, "'").split(/[\s,.:;!]+/).filter(Boolean);
   for (let n = Math.min(4, words.length); n > 0; n--) if (commandOf(words.slice(0, n).join(" "))) return true;

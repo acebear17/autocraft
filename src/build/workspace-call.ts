@@ -52,6 +52,8 @@ export type WorkspaceCallRequest = {
   boundSlot?: boolean;
   /** The interactive lane (NewCall.lane). */
   lane?: CallLane;
+  /** With forLogin: a turn of a restricted review's run (NewCall.restricted). */
+  restricted?: boolean;
   /**
    * The workspace tools the session may call, with every tool of the other servers; absent: all of them. An empty list allows no
    * tool at all (a turn that only corrects its reply); the tool list stays, so a resumed session's prompt cache still matches.
@@ -113,7 +115,7 @@ export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promi
     const id = await enqueueCall(db, {
       promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, askedModel: r.model, items: r.items, level, maxAttempts: r.maxAttempts ?? 1,
       ...(r.parentId !== undefined && { parentId: r.parentId }), ...(referenceRepo && { referenceRepo }),
-      ...(r.forLogin !== undefined && { forLogin: r.forLogin, boundSlot: r.boundSlot === true }), ...(r.lane && { lane: r.lane }),
+      ...(r.forLogin !== undefined && { forLogin: r.forLogin, boundSlot: r.boundSlot === true, ...(r.restricted && { restricted: true }) }), ...(r.lane && { lane: r.lane }),
       bundle, workspaceId: r.workspaceId,
     });
     // Bound after the enqueue: a resumed job adopts its earlier call, which is then the one bound already.

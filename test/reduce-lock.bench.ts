@@ -46,7 +46,7 @@ w.db.observe((e) => {
   const s = e.site.replace(/\(?file:\S*\/(?=src\/)/, "").replace(/\)$/, "");
   sites.set(s, (sites.get(s) ?? 0) + 1);
 }, { sites: true });
-const deps: Partial<ReduceDeps> = { lockItemRow: async (db, item) => { if (db.inTransaction("write")) inside = true; return REDUCE_DEPS.lockItemRow(db, item); }, emit: async () => {} };
+const deps: Partial<ReduceDeps> = { lockItemRowApplied: async (db, item, key) => { if (db.inTransaction("write")) inside = true; return REDUCE_DEPS.lockItemRowApplied(db, item, key); }, emit: async () => {} };
 
 async function measure(name: string, run: () => Promise<unknown>) {
   trips = 0; holdMs = 0; sites.clear();

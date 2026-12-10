@@ -1,5 +1,5 @@
-// Runs one claimed task: fresh work dir, source tarball, one container per
-// plan step, artifact collection, cleanup.
+// Runs one claimed task: fresh work dir, source (tarball, or the coordinator's clone for a repo
+// that is not public), one container per plan step, artifact collection, cleanup.
 import { randomBytes } from "node:crypto";
 import { globSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, join, relative, sep } from "node:path";
@@ -9,7 +9,12 @@ import { prepareEnvironment, type PreparedEnv, type SandboxInfo } from "./enviro
 import { removeContainer, runContainer, type RunOutcome } from "./container.ts";
 import { applyPatch } from "./patch.ts";
 import { discardDir, removeTree, STUCK_PREFIX } from "./rmtree.ts";
-import { DEFAULT_EXTRACT_LIMITS, downloadAndExtract, SOURCE_MAX_MIB_DEFAULT, SOURCE_SUMMARY_MAX, sourceDownloadCap, sourceFailure, taskSourceSetting, WORKER_SOURCE_SETTING } from "./tarball.ts";
+import { Readable } from "node:stream";
+import type { WorkerApi } from "./client.ts";
+import {
+  cloneSourceError, cloneTarCap, DEFAULT_EXTRACT_LIMITS, downloadAndExtract, extractCloneSource, SOURCE_MAX_MIB_DEFAULT, SOURCE_SUMMARY_MAX, sourceDownloadCap, sourceFailure, SourceOverLimit, TarError,
+  taskSourceSetting, WORKER_SOURCE_SETTING,
+} from "./tarball.ts";
 import { copyWarm, storeWarm, taskFieldProblem } from "./warm.ts";
 import { downloadWarm, uploadWarm } from "./warm-sync.ts";
 import { slugIn } from "../owners.ts";
@@ -120,7 +125,46 @@ export function sourceLimitOf(cfg: Pick<WorkerConfig, "maxSourceMb">, task: Pick
   return own <= limit ? { bytes: own, setting: WORKER_SOURCE_SETTING } : { bytes: limit, setting: taskSourceSetting(task.repo, task) };
 }
 
-export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: TaskSink, signal: AbortSignal, o: { fetchImpl?: typeof fetch; note?: (s: string) => void; crates?: CrateVerifier } = {}): Promise<ExecResult> {
+/** Reads a task's clone source from the coordinator (WorkerApi.source). */
+export type CloneSourceRead = (id: number) => ReturnType<WorkerApi["source"]>;
+
+/**
+ * A task's source into `dest`: the anonymous tarball download, or for a repo that is not public (`source: "clone"`) the tar of
+ * its commit the coordinator streams from its clone (src/build/clone-source.ts), unpacked as it comes by the same rules.
+ */
+async function fetchSource(task: ClaimedTask, dest: string, maxBytes: number, o: { fetchImpl?: typeof fetch; source?: CloneSourceRead }, answered: { refused: boolean }): Promise<number> {
+  const limits = { ...DEFAULT_EXTRACT_LIMITS, maxBytes };
+  if (task.source !== "clone") return await downloadAndExtract(task.sourceUrl, dest, sourceDownloadCap(maxBytes), limits, o.fetchImpl);
+  if (!o.source) throw new TarError("this worker cannot read a source from AutoCraft's clone");
+  const r = await o.source(task.id);
+  if (!r.ok) {
+    // The coordinator measured against the repo's limit, whatever this worker's own cap is: its refusal names the task's setting.
+    answered.refused = true;
+    throw cloneSourceError(r);
+  }
+  const cap = cloneTarCap(limits);
+  let got = 0;
+  const body = Readable.fromWeb(r.body as never);
+  const capped = (async function* () {
+    for await (const c of body as AsyncIterable<Buffer>) {
+      got += c.length;
+      if (got > cap) throw new SourceOverLimit(got, maxBytes);
+      yield c;
+    }
+  })();
+  try {
+    return await extractCloneSource(capped, dest, limits);
+  } catch (e) {
+    // A cut stream is the transfer's failure, which another try may not have: not a refusal of the tree.
+    if (e instanceof TarError) throw e;
+    throw new TarError(`the source stream failed: ${(e as Error).message}`);
+  } finally {
+    // The extractor stops at the end of the tar or at its first error without reading on; closing the body lets the coordinator's git stop.
+    body.destroy();
+  }
+}
+
+export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: TaskSink, signal: AbortSignal, o: { fetchImpl?: typeof fetch; note?: (s: string) => void; crates?: CrateVerifier; source?: CloneSourceRead } = {}): Promise<ExecResult> {
   const note = o.note ?? (() => {});
   const crates = o.crates ?? (defaultVerifier ??= new CrateVerifier());
   const dir = taskDir(cfg, task.id);
@@ -142,12 +186,12 @@ export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: Ta
 
     await emit("source", `fetching source for ${task.repo}@${task.headSha.slice(0, 12)}\n`);
     const limit = sourceLimitOf(cfg, task);
+    const answered = { refused: false };
     try {
-      const maxBytes = limit.bytes;
-      const files = await downloadAndExtract(task.sourceUrl, paths.src, sourceDownloadCap(maxBytes), { ...DEFAULT_EXTRACT_LIMITS, maxBytes }, o.fetchImpl);
+      const files = await fetchSource(task, paths.src, limit.bytes, o, answered);
       await emit("source", `unpacked ${files} files\n`);
     } catch (e) {
-      const why = sourceFailure(e, { repo: task.repo, sha: task.headSha, setting: limit.setting });
+      const why = sourceFailure(e, { repo: task.repo, sha: task.headSha, setting: answered.refused ? taskSourceSetting(task.repo, task) : limit.setting });
       await emit("source", `${why}\n`);
       return { results, summary: why.slice(0, SOURCE_SUMMARY_MAX), cancelled: false };
     }

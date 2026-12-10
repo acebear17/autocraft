@@ -48,7 +48,7 @@ const lease = async (extra: Record<string, unknown> = {}) => (await claimCall(db
  * Only the user read for a write has that access, as when the read user's cached permission is stale or missing.
  */
 const mcp = (login: string, role: Role, canWrite: (repo: string) => boolean = () => true): McpEnv => ({
-  db, baseUrl: null, credential: "connector", canAnswer: true, expensive: () => 0,
+  db, baseUrl: null, credential: "connector", canAnswer: true, expensive: () => 0, commandItems: () => 0,
   user: async (forWrite) => ({ login, role, canWrite: async (repo: string) => forWrite && canWrite(repo), canRead: async () => true }) as never,
 });
 const tool = async (e: McpEnv, name: string, args: unknown) => ((await handleMcp(e, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })) as { result: { isError?: boolean; content: { text: string }[] } }).result;

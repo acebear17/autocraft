@@ -31,9 +31,14 @@ export const CI_PARALLEL = "ci";
  * server-wide objects can collide.
  */
 export async function ciPlanOf(db: Db, repo: string, tc: Pick<ToolchainChoice, "toolchain" | "scripts">): Promise<TaskStep[]> {
+  return ciPlanWith(tc, isNodeToolchain(tc.toolchain) ? (await ciScriptsOf(db, [repo])).get(repo)! : []);
+}
+
+/** ciPlanOf with the repo's extra scripts read (ciScriptsOf). */
+export function ciPlanWith(tc: Pick<ToolchainChoice, "toolchain" | "scripts">, scripts: readonly ExtraScript[]): TaskStep[] {
   const base = buildTestPlanOf(tc);
   if (!isNodeToolchain(tc.toolchain)) return base;
-  const plan = [...base, ...extraScriptSteps((await ciScriptsOf(db, [repo])).get(repo)!)];
+  const plan = [...base, ...extraScriptSteps(scripts)];
   const first = plan.findIndex((s) => s.network === "none");
   if (first < 0 || plan.length - first < 2 || plan.slice(first).some((s) => s.network !== "none")) return plan;
   return plan.map((s, i) => (i >= first ? { ...s, parallel: CI_PARALLEL } : s));

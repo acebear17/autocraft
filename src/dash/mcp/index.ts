@@ -15,6 +15,7 @@ import { MAX_CALLS_MAX } from "../../remote/max-calls.ts";
 import { parseItemRef } from "../api/item-ref.ts";
 import * as v2Queue from "../api/v2/queue.ts";
 import * as adm from "../api/admin.ts";
+import * as discordApi from "../api/discord.ts";
 import { AccessError, AGENT_LIMIT, listAccess, setAgentLimits } from "../../access.ts";
 import { mergeSettingsOf, takeoverHoursText } from "../../merge/settings.ts";
 import { MERGE_CHECK_NAME } from "../../item/contract.ts";
@@ -22,6 +23,7 @@ import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { AUTOCRAFT_STATES, isDay, MAX_TOKENS, parseItemQuery, PRESETS, STEPS, tokens, withTerm, type StepValue } from "../../core/item-query.ts";
 import * as v2Items from "../api/v2/items.ts";
+import { EXPORT_PAGE, exportPage } from "../api/v2/export.ts";
 import type { ItemsRow } from "../api/v2/shapes.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { loadComments, loadItemReads, loadItems, loadPrMirror } from "../../data/mirror/index.ts";
@@ -66,13 +68,15 @@ import * as v2Github from "../api/v2/github.ts";
 import * as v2Home from "../api/v2/home.ts";
 import * as v2Overview from "../api/v2/overview.ts";
 import * as v2Monitor from "../api/v2/monitor.ts";
-import { monitorLines } from "../../eval/monitor.ts";
+import { monitorLines, pathLines, roomLines } from "../../eval/monitor.ts";
 import * as v2Stats from "../api/v2/stats.ts";
 import * as tokenApi from "../api/mcp.ts";
 import * as pipelineApi from "../api/pipeline.ts";
 import * as buildApi from "../api/build.ts";
 import * as runnersApi from "../api/runners.ts";
 import { canSeeInternals } from "../api/staff.ts";
+import { semanticSearch, SEMANTIC_QUERY_MAX } from "../api/similar.ts";
+import type { VectorIndex } from "../../embed/vectors.ts";
 import { BUILD_FEATURES } from "../../build/features.ts";
 import type { PromptDiffLine, PromptRevisionInfo, PromptSaveReply } from "../../../web/src/api/types.ts";
 
@@ -93,12 +97,16 @@ export type McpEnv = {
   mayUseWorkspaces?: boolean;
   /** The calling token's id and expiry: a token it makes ends no later, and is revoked with it. */
   token?: { id: number; expiresAt: string };
-  /** Spends one of the token's expensive calls (list_repos, list_merge_queue, read_item, search_items); the number of seconds to wait when it has none left, else 0. */
+  /** Spends one of the token's expensive calls (list_repos, list_merge_queue, read_item, search_items, find_related_items, a page of export_items); the number of seconds to wait when it has none left, else 0. */
   expensive: () => number;
+  /** Spends `n` from the login's command-item budget (command and run_skill, dry runs too; shared with the dashboard's selected rows); the number of seconds to wait when it has too few left, else 0. */
+  commandItems: (n: number) => number;
   /** One of the login's Task Runners reports in: the task tools are offered. `canWrite` reads the user's live write permission on a repo. */
   run?: { canWrite: (repo: string) => Promise<boolean> };
   /** Set for a tools/call: the workspace tools, read_item's refresh and get_item's read of a missing item wait with it. */
   wait?: McpWait;
+  /** The dashboard's item vectors, which find_related_items ranks; without them the tool answers that it is unavailable. */
+  vectors?: VectorIndex;
 };
 
 /** A long tool call's wait: `signal` is the client going away, `tick` keeps the HTTP reply open (src/dash/server waitingJson). */
@@ -112,7 +120,7 @@ export type ToolResult = { text: string; isError?: boolean; images?: readonly To
 const INSTRUCTIONS = `AutoCraft's MCP Connector. AutoCraft carries GitHub issues and pull requests of the tracked repos through review, fix-ups, implementation and merge. A maintainer starts or approves work with a command in plain words, the same on GitHub, Discord and the dashboard. You act as the signed-in dashboard user who made this token, with their role and permissions. An item is an issue or pull request, written repo#number.
 
 The loop:
-1. Find work: my_items lists your user's items and the ones waiting for an answer, search_items lists issues and PRs as the Items page does (by view, state, step, label, author, since or words in the title); list_repos gives an overview, stats the counts and the work of the last days, overview whether AutoCraft is healthy or stuck, monitor what is wrong right now and where, list_merge_queue shows the merge queue.
+1. Find work: my_items lists your user's items and the ones waiting for an answer, search_items lists issues and PRs as the Items page does (by view, state, step, label, author, since or words in the title), find_related_items ranks them by how close their meaning is to a plain-language intent, export_items gives a repository's open items and those closed since a time in large pages; list_repos gives an overview, stats the counts and the work of the last days, overview whether AutoCraft is healthy or stuck, monitor what is wrong right now and where, list_merge_queue shows the merge queue.
 2. Read one: get_item gives an item's state, the open recommendation, who it asks and how to answer it; item_history gives its whole history, or with github its GitHub conversation; read_item gives it as GitHub shows it (body, comments, CI), with refresh or max_age_minutes read from GitHub again first.`;
 
 /** Steps 3 and 4 of the loop, for a credential that sends commands. */
@@ -155,7 +163,7 @@ const MODEL_PICK_INSTRUCTIONS = ` pick_model_call reserves a call for your user'
 // ---- arguments ------------------------------------------------------------
 
 class BadArgs extends Error {}
-type Kind = "reserve" | "count" | "call" | "number" | "repos" | "repo" | "id" | "text" | "steer" | "body" | "rev" | "limit" | "cursor" | "item" | "items" | "flag" | "parts" | "head";
+type Kind = "reserve" | "count" | "call" | "number" | "repos" | "repo" | "id" | "text" | "steer" | "body" | "rev" | "limit" | "cursor" | "item" | "items" | "flag" | "parts" | "head" | "intent";
 const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 /** A pull request's head as get_item gives it: a full commit id. */
 const HEAD = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -219,6 +227,8 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
     if (t === "head" && !HEAD.test(s)) throw new BadArgs(`"${k}" must be the full commit id get_item gave as head`);
     if ((t === "id" || t === "cursor" || t === "item") && (s.length > 300 || /[\0-\x1f]/.test(s))) throw new BadArgs(`"${k}" is not valid`);
     if (t === "text" && s.length > COMMAND_TEXT_MAX) throw new BadArgs(`"${k}" is ${s.length} characters, over the ${COMMAND_TEXT_MAX} characters a command takes`);
+    // Counted in characters (code points), as the schema's maxLength counts them; a character is at most two UTF-16 units.
+    if (t === "intent" && (!s.trim() || s.length > 2 * SEMANTIC_QUERY_MAX || [...s].length > SEMANTIC_QUERY_MAX)) throw new BadArgs(`"${k}" must be a text of 1 to ${SEMANTIC_QUERY_MAX} characters`);
     if (t === "steer" && (!s.trim() || s.length > STEER_TEXT_MAX)) throw new BadArgs(`"${k}" must be a message of 1 to ${STEER_TEXT_MAX} characters`);
     if (t === "body" && Buffer.byteLength(s) > BODY_MAX_BYTES) throw new BadArgs(`"${k}" is larger than ${BODY_MAX_BYTES / 1000} KB`);
     out[k] = s;
@@ -236,7 +246,7 @@ const reqOf = (user: User, o: { method?: Req["method"]; params?: Record<string, 
 
 const ITEM_HELP = "The item: a GitHub URL, repo#number or owner/repo#number.";
 const HEAD_HELP = "With item, on a pull request: the head get_item gave, the one your user saw. A start or merge approval accepts that head, and commits pushed after it are reviewed first. Without it, the head AutoCraft has now.";
-const ITEMS_HELP = `Instead of item, up to ${ITEMS_MAX} items to send it to at once, each as item takes it: the same as selecting them on the Items page. Each item gets its own reply line.`;
+const ITEMS_HELP = `Instead of item, up to ${ITEMS_MAX} items to send it to at once, each as item takes it: the same as selecting them on the Items page. Each item gets its own reply line. Each item counts against the login's limit of about 120 command items a minute.`;
 /** The longest read_item waits for a read from GitHub it asked for. */
 const REFRESH_WAIT_MAX = 30;
 /** search_items: the Items page's views, the GitHub states and AutoCraft states it filters by, and the steps. */
@@ -281,7 +291,7 @@ export const TOOLS = [
   },
   {
     name: "monitor",
-    description: "What is wrong right now and where, across the repositories you can see, from the same detectors as the hourly self-evaluation (no model call), in a compact text: each current problem ranked by impact (the items it blocks times how long), with its key, impact, how many items it blocks and which, how long and how often it was seen, each distinct evidence note once with its count and items, and the problems it causes folded under it as one line each with their key and counts (items behind a stalled merge car, questions after a failing step). Detectors: stalled items, tasks, jobs, model calls and landing queue cars past a bound from history (waits on people left out), rate drops of model calls, tasks and jobs, repeated and flip-flopping questions, stale CI waits, infrastructure retries and merge droughts, beside the eval's own. Also each landing queue's line (last landing, open cars, oldest red car, ejections in 24 hours) and, for staff, the capacity line (Task Runners, call slots, calls waiting and the oldest, build and workspace pods). Problems tied to no repository are staff only. Format json gives the full report instead: every problem's rule, evidence with times and dashboard links, first and last seen.",
+    description: "What is wrong right now and where, across the repositories you can see, from the same detectors as the hourly self-evaluation (no model call), in a compact text: each current problem ranked by impact (the items it blocks times how long), with its key, impact, how many items it blocks and which, how long and how often it was seen, each distinct evidence note once with its count and items, and the problems it causes folded under it as one line each with their key and counts (items behind a stalled merge car, questions after a failing step). Detectors: stalled items, tasks, jobs, model calls and landing queue cars past a bound from history (waits on people left out), rate drops of model calls, tasks and jobs, repeated and flip-flopping questions, stale CI waits, infrastructure retries and merge droughts, beside the eval's own. Also each landing queue's line (last landing, open cars, oldest red car, ejections in 24 hours); your work: up to 15 of your open items (working, waiting or asking) that you started, approved or hold or that have a live task you asked for, with what it waits on now (a model call queued or running, a build task queued with its place or why no environment takes it, a question, CI, or nothing live) and since when; the Task Runner line for every reader: how many other people's runners take your work now, their free call slots, whether one is near its plan limit, and your own runners, which you need only when no shared runner takes your work; and, for staff, the capacity of all of AutoCraft (Task Runners, call slots, calls waiting and the oldest, build and workspace pods) and how fast commands in GitHub comments are carried out (p50 and p90 seconds from the comment to its command settled, over the last 24 hours or since `since`), and each path's cost and queue age (units, rounds, database round trips, statements and ms per unit against its budget, p95 and oldest queue age against its target; over the last 15 minutes or since `since`) with each process's event-loop use and idle database round trip. Use it to answer whether your work is moving and why not. One stuck item is not AutoCraft stalled: a stall of AutoCraft as a whole shows as its own problem. Problems tied to no repository are staff only. Format json gives the full report instead: every problem's rule, evidence with times and dashboard links, first and last seen.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -327,19 +337,46 @@ export const TOOLS = [
     },
     annotations: { readOnlyHint: true },
   },
+  {
+    name: "find_related_items",
+    description: "The tracked issues and pull requests you may see whose meaning is closest to a plain-language intent, best first, from the item embeddings (semantic search): each with the item, kind, title, GitHub state and why it was closed, and a score that only ranks them. Candidates only: it starts nothing. After choosing one, get_item gives its workflow, and command or run_skill with dry_run shows what would run on it. An empty list means nothing matched; when the embeddings or the model are not available the call says so.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["intent"],
+      properties: {
+        intent: { type: "string", minLength: 1, maxLength: SEMANTIC_QUERY_MAX, description: "What you are looking for, in plain words, e.g. \"exported images lose their colour profile\"." },
+        repo: { type: "string", description: "Only this repository, e.g. photocraft. Default: every repository you can see." },
+        limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
+      },
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "export_items",
+    description: `Every open issue and pull request of one repository, plus those closed or merged at or after since, from AutoCraft's own copy (no GitHub read), up to ${EXPORT_PAGE} per page by item number, for a dashboard that mirrors AutoCraft. Each row gives what search_items gives (item, kind, title, state, stateLine, step, waitsOn, updatedAt, url), the author, labels, draft, mergeable, the head's CI (green, red or pending), closingIssues and linkedIssues (a PR's), linkedPr (an issue's), discord (the mention count and lastAt, the newest mention's time, null where the dashboard cannot open the mentions), weight, recommendation (the open question's text), createdAt, closedAt and mergedAt. Items AutoCraft has no GitHub copy of are left out. A viewer sees a quiet PR as search_items shows it: key, kind and state only, and a closed or merged one not at all. One page costs one list call.`,
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["repo"],
+      properties: {
+        repo: { type: "string", description: "The repository, e.g. photocraft." },
+        since: { type: "string", description: "An ISO time with Z or an offset, such as 2026-12-01T00:00:00Z, or a day, such as 2026-12-01 (UTC midnight): also the items closed or merged at or after it. Without it, open items only." },
+        cursor: { type: "string", description: "The next value of the previous page, with the same other arguments." },
+        format: FORMAT,
+      },
+    },
+    annotations: { readOnlyHint: true },
+  },
 ] as const;
 
 /** The item tools of the workflow model, offered to every token. */
 export const WORKFLOW_READ_TOOLS = [
   {
     name: "get_item",
-    description: "One item as every surface shows it: its state and state line, the goal, whether a full review applies, its weight, who started, approved and holds it, the open question (id, kind, text, what a yes runs, and the options), the plan's parts, the current task, its place in the merge queue, a linked item, the last 10 history entries, and a pull request's head (null for an issue), to send as head of command or run_skill. Operators and maintainers also get the current task's tries, each with the link to its transcript (the running try's live). A viewer sees a quiet item's state only.",
+    description: "One item as every surface shows it: its state and state line, the goal, whether a full review applies, its weight, who started, approved and holds it, the open question (id, kind, text, what a yes runs, and the options), the plan's parts, the current task (its runner is the Task Runner that claimed the run, which may hold nothing now), what the work waits on now (wait: a queue place, a build task no environment takes and why, what runs for a running task, or nothing live), its place in the merge queue, a linked item, the last 10 history entries, and a pull request's head (null for an issue), to send as head of command or run_skill. Operators and maintainers also get the current task's tries, each with the link to its transcript (the running try's live). A viewer sees a quiet item's state only.",
     inputSchema: { type: "object", additionalProperties: false, required: ["item"], properties: { item: { type: "string", description: ITEM_HELP } } },
     annotations: { readOnlyHint: true },
   },
   {
     name: "my_items",
-    description: "Your user's items, as Home lists them. mine: their open items that they started, approved or hold (up to 25, with mineTotal); askedOfYou: every item whose open question is addressed to them. Each row has the item, its title, state, state line and weight.",
+    description: "Your user's items, as Home lists them. mine: their open items that they started, approved or hold (up to 25, with mineTotal); askedOfYou: every item whose open question is addressed to them. Each row has the item, its title, state, state line and weight. monitor says what up to 15 of the working, waiting and asking ones wait on now.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -542,6 +579,7 @@ export const WORK_READ_TOOLS = [
         step: { type: "string", description: "Only jobs of this step." },
         limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
         cursor: { type: "string", description: "The next value of the previous page." },
+        db: { type: "boolean", description: "Staff only: also each job's database statements, round trips and time, with the top call sites by round trips and the rest as \"other\" (long output)." },
       },
     },
     annotations: { readOnlyHint: true },
@@ -566,7 +604,7 @@ export const WORK_READ_TOOLS = [
 export const RUNNER_TOOLS = [
   {
     name: "list_runners",
-    description: "Your user's Task Runners as on the Connect page: id, name, machine, readiness, last seen, harness, version, Max calls at once, agent access, whether it sends commands, made and expiry.",
+    description: "Your user's own Task Runners as on the Connect page: id, name, machine, readiness, last seen, harness, version, Max calls at once, agent access, whether it sends commands, made and expiry. Work you start runs on other people's shared runners first, so none of your own is needed while one of them takes it and has a free slot: monitor's Task Runner line says which can take your work now.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -638,6 +676,36 @@ export const ACCESS_LIMIT_TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false, required: ["login"],
       properties: { login: { type: "string", description: "The GitHub login on the access list." }, workspaces: AGENT_LIMIT_ARG("live agent workspaces"), builds: AGENT_LIMIT_ARG("agent build pods at once") },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+] as const;
+
+/** Offered to operators only: a Discord channel's switches, as the Discord admin page sets them (src/dash/api/discord.ts putChannel). */
+export const DISCORD_TOOLS = [
+  {
+    name: "set_discord_channel",
+    description: "Operators only. Sets a Discord channel's switches, as the Discord page's channel list does: watched (mentions, signals, pings and maintainers' @-commands), review (a review channel: people without write access post their own pull requests and issues there to have them reviewed, and nothing else runs for them) and runner (members with an allowed role connect their own restricted Task Runner there with /autocraft runner; see set_discord_runner_roles). A thread or forum post counts under its parent channel. Audited, with via mcp.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["channel_id"],
+      properties: {
+        channel_id: { type: "string", description: "The Discord channel id, as `autocraft-server discord channels` or the Discord page lists it." },
+        watched: { type: "boolean", description: "Watch the channel (true) or stop (false); left out, it stays." },
+        review: { type: "boolean", description: "Make it a review channel (true) or not (false); left out, it stays." },
+        runner: { type: "boolean", description: "Allow connecting restricted Task Runners there (true) or not (false); left out, it stays." },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "set_discord_runner_roles",
+    description: "Operators only. Sets the Discord roles of a server that allow connecting a restricted Task Runner (a member's own Task Runner, which reviews only the pull requests and issues they post in a review channel), as the Discord page does: exactly the roles given; an empty list allows nobody. A member also needs to run the command in a runner channel (set_discord_channel runner) and a verified GitHub login. Audited, with via mcp.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["guild_id", "role_ids"],
+      properties: {
+        guild_id: { type: "string", description: "The Discord server id." },
+        role_ids: { type: "array", items: { type: "string" }, maxItems: 50, description: "The role ids that allow it (`autocraft-server discord roles` lists them by name)." },
+      },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -957,6 +1025,12 @@ const spend = (env: McpEnv): void => {
   if (wait) throw new HttpError(429, `too many list calls; wait ${wait} seconds`);
 };
 
+/** Charges a command batch's items before any of them is read or applied. */
+const spendItems = (env: McpEnv, n: number): void => {
+  const wait = env.commandItems(n);
+  if (wait) throw new HttpError(429, t("Too many command items for this login; wait {wait} seconds.", { wait }));
+};
+
 /** A BuildError as the tool's error. */
 async function asHttp<T>(f: () => Promise<T>): Promise<T> {
   try { return await f(); } catch (e) {
@@ -1215,7 +1289,7 @@ function helpText(): ToolResult {
   const lines = listed().map((e) => `${e.usage}${e.kind === "skill" && e.answer ? " (answer to a plan only)" : ""}: ${t(e.does)} ${t(e.back)} Example: ${e.example}`);
   return { text: [t("Reply to go ahead with an open recommendation, or write what to do instead. AutoCraft waits for an unambiguous instruction."), ...lines, "",
     "To see what a command or a skill would run without sending it, add dry_run to command or run_skill (--dry-run on autocraft do and autocraft skill). run_skill with only the item (autocraft skill <item>) lists the skills that fit it now, with their arguments and an example each.",
-    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats, overview, monitor and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
+    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, find_related_items, list_repos, stats, overview, monitor and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. export_items, which no page does, gives a repository's items in large pages to a dashboard that mirrors AutoCraft. The tools your user's role and credential may not use are not listed."].join("\n") };
 }
 
 async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -1239,7 +1313,10 @@ async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers send commands; ${user.login} is a ${user.role}`);
   const q = a.asked === undefined ? undefined : Number(a.asked);
   if (q !== undefined && !Number.isInteger(q)) throw new BadArgs(`"asked" must be the question id get_item gave`);
-  const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}), ...(a.head !== undefined ? { head: a.head as string } : {}), ...(a.dry_run === true ? { dryRun: true } : {}) });
+  spendItems(env, items.length);
+  const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}), ...(a.head !== undefined ? { head: a.head as string } : {}), ...(a.dry_run === true ? { dryRun: true } : {}) },
+    // Items the text lists replace the given ones; the ones beyond what was charged are charged when the request reads them.
+    { itemBudget: { charged: items.length, max: ITEMS_MAX, spend: (n) => spendItems(env, n) } });
   return { text: WRITE_REFUSAL.test(text) ? text + PERMISSION_HINT : text };
 }
 
@@ -1287,6 +1364,7 @@ async function runSkill(env: McpEnv, raw: unknown): Promise<ToolResult> {
     if (list === null) throw new HttpError(404, t("{ref} is not an item AutoCraft has read.", { ref: refText(r) }));
     return { text: list };
   }
+  spendItems(env, items.length);
   const res = await runSkillV2(env.db, user, {
     items, skill: a.skill as string,
     ...(a.instructions !== undefined ? { instructions: a.instructions as string } : {}),
@@ -1690,6 +1768,81 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return show(header, "items", { q, items, notApplied: page.unknown, next: page.next });
 }
 
+const NO_VECTORS = "Finding related items is not available on this server: it has no semantic search index.";
+
+/**
+ * find_related_items: semantic search (GET /api/search?mode=semantic) over the items the user may see, in one repo or every
+ * visible one; a viewer gets no quiet PR from either. Suggestions only: it reads the mirror and the embeddings.
+ */
+async function findRelatedItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  const a = args(raw, { intent: "intent", repo: "repo", limit: "limit" }, ["intent"]);
+  const intent = (a.intent as string).trim();
+  const repo = a.repo as string | undefined;
+  spend(env);
+  const req = reqOf(await env.user(false), { query: { q: intent, repo, limit: String((a.limit as number | undefined) ?? 10) } });
+  if (repo !== undefined) await needVisible(env.db, req, repo);
+  if (!env.vectors) throw new HttpError(503, NO_VECTORS);
+  const hits = await semanticSearch(env.db, req, env.vectors, undefined, { hideQuietEverywhere: true });
+  // The search has no score threshold, so an empty answer for a repo none of whose items is embedded yet is no judgement on the intent.
+  if (!hits.length && repo !== undefined && !env.vectors.hasRepo(repo)) throw new HttpError(503, `No item of ${repo} is embedded yet, so it cannot be searched by meaning; try again once the embed step has run.`);
+  const items = hits.map((h) => ({ item: refText(h), kind: h.kind, title: h.title, state: h.state, stateReason: h.stateReason, score: h.score }));
+  const where = repo === undefined ? "the repositories you can see" : repo;
+  const header = items.length
+    ? `${items.length} item${items.length === 1 ? "" : "s"} in ${where} closest in meaning to the intent, best first; score only ranks them. get_item gives one's workflow; command or run_skill with dry_run shows what would run on it.`
+    : `No item in ${where} matches the intent.`;
+  return show(header, "related items", { items });
+}
+
+/** An ISO day or time with its zone: a bare day is UTC midnight. */
+const ISO_TIME = /^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
+
+/**
+ * An export's since as GitHub writes its times (UTC, whole seconds, `Z`), which the mirror compares as text. A time within a
+ * second rounds up to the next one, so nothing closed earlier in that second slips in. Null for text that is not such a time.
+ */
+function exportSince(s: string): string | null {
+  const m = ISO_TIME.exec(s);
+  if (!m || !isDay(m[1]!)) return null;
+  const ms = Date.parse(m[0].length === 10 ? `${s}T00:00:00Z` : s);
+  if (!Number.isFinite(ms)) return null;
+  // Date.parse drops the digits past milliseconds, so whether the time is within a second is read from the text.
+  const at = new Date((Math.floor(ms / 1000) + (/\.\d*[1-9]/.test(s) ? 1 : 0)) * 1000).toISOString();
+  // The year after 9999 is written `+010000`, which sorts before every digit: a text that sorts after all of 9999 stands for it.
+  return at.startsWith("+") ? "9999-12-32T00:00:00Z" : at.replace(/\.\d{3}Z$/, "Z");
+}
+
+/**
+ * export_items: a page of the repo's open items, and with since those closed or merged at or after it, from AutoCraft's own tables
+ * (src/dash/api/v2/export.ts), each row veiled as search_items veils it. One list call per page, none per row.
+ */
+async function exportItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  const o = objectArgs(raw, ["repo", "since", "cursor", "format"]);
+  const format = formatOf(o);
+  const { format: _format, ...rest } = o;
+  const a = args(rest, { repo: "repo", since: "id", cursor: "cursor" }, ["repo"]);
+  const repo = a.repo as string;
+  const since = a.since === undefined ? null : exportSince(a.since as string);
+  if (a.since !== undefined && since === null) throw new BadArgs(`"since" must be an ISO time with Z or an offset, such as 2026-12-01T00:00:00Z, or a day such as 2026-12-01`);
+  const cursor = a.cursor as string | undefined;
+  if (cursor !== undefined && !/^\d{1,15}$/.test(cursor)) throw new BadArgs(`"cursor" must be the next value of the previous page`);
+  spend(env);
+  const user = await env.user(false);
+  const page = await exportPage(env.db, reqOf(user), { repo, since, after: cursor === undefined ? 0 : Number(cursor) });
+  const items = page.entries.map(({ row: x, hidden, extra: e }) => ({
+    item: refText(x.item), kind: x.kind, title: x.title, state: x.label, stateLine: x.line, step: hidden ? null : stepOfRow(x),
+    waitsOn: hidden ? null : x.state === "asking" ? "answer" : x.state === "waiting" ? e.wait : null, updatedAt: x.updatedAt, url: x.url,
+    author: x.author, labels: x.labels, draft: hidden ? null : x.draft, mergeable: e.mergeable, ci: x.ci,
+    closingIssues: e.closingIssues, linkedIssues: e.linkedIssues, linkedPr: x.kind === "issue" && x.linked !== null ? `${repo}#${x.linked}` : null,
+    discord: hidden ? null : { count: x.discord, lastAt: e.discordLastAt }, weight: hidden ? null : x.weight, recommendation: x.question?.text ?? null,
+    createdAt: x.createdAt, closedAt: e.closedAt, mergedAt: e.mergedAt,
+  }));
+  const data = { repo, since, items, next: page.next };
+  if (format === "json") return asJson(data);
+  const which = since ? `open, or closed or merged at or after ${since}` : "open";
+  const more = page.next ? ` More: call export_items again with the same arguments and cursor from next.` : " This is the last page.";
+  return show(`${items.length} item${items.length === 1 ? "" : "s"} of ${repo} that are ${which}, by number.${more}`, "items", data);
+}
+
 // ---- item history, notes and stats ----------------------------------------------
 
 /** item_history: GET /api/v2/items/:repo/:n/events, or .../github with github. */
@@ -1760,10 +1913,20 @@ async function monitor(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const nowMs = Date.parse(m.now);
   const header = `${m.findings.length} problem${m.findings.length === 1 ? "" : "s"}${m.repo ? ` on ${m.repo}` : ""}${m.since ? ` last seen since ${m.since}` : ""}${top ? `; the top one: ${top.key}, ${top.blockedCount} blocked for ${Math.round(top.ageMs / 60_000)} min` : ""}.`;
   const lines = monitorLines(m, nowMs);
-  // The evidence notes carry text from items and logs: they stay inside the frame, as untrusted text.
-  return { text: [header, ...(lines.length ? [frame("monitor", lines.join("\n"))] : []),
-    ...(m.capacity ? [`capacity: ${m.capacity.runners} Task Runners, ${m.capacity.slots.busy} of ${m.capacity.slots.total} call slots busy, ${m.capacity.waiting} calls waiting${m.capacity.oldestWait ? ` (oldest since ${m.capacity.oldestWait})` : ""}, build pods ${m.capacity.buildPods.inUse} of ${m.capacity.buildPods.slots}, workspace pods ${m.capacity.workspacePods.inUse} of ${m.capacity.workspacePods.slots}`] : [])].join("\n") };
+  // The evidence notes and the items' state sentences carry text from items and logs: they stay inside the frame, as untrusted text.
+  return { text: [header, MONITOR_LEGEND, ...(lines.length ? [frame("monitor", lines.join("\n"))] : []),
+    ...(m.you.room ? roomLines(m.you.room) : ["Task Runners for your work: not read."]),
+    ...(m.capacity ? [`capacity of all of AutoCraft: ${m.capacity.runners} connected Task Runners, ${m.capacity.slots.busy} of ${m.capacity.slots.total} call slots busy, ${m.capacity.waiting} calls waiting${m.capacity.oldestWait ? ` (oldest since ${m.capacity.oldestWait})` : ""}, build pods ${m.capacity.buildPods.inUse} of ${m.capacity.buildPods.slots}, workspace pods ${m.capacity.workspacePods.inUse} of ${m.capacity.workspacePods.slots}`] : []),
+    ...(m.commands ? [`comment commands since ${m.commands.since}: ${m.commands.n} settled${m.commands.n ? `, comment to command p50 ${m.commands.p50Seconds} s, p90 ${m.commands.p90Seconds} s` : ""}`] : []),
+    ...(m.paths && m.processes ? pathLines(m.paths, m.processes, new Date(v2Monitor.pathsSince(m.since === null ? null : Date.parse(m.since), nowMs)).toISOString()) : [])].join("\n") };
 }
+
+/** How to read the monitor's text, ahead of it. */
+const MONITOR_LEGEND = [
+  "How to read it: each problem line gives its key, impact (items blocked times hours), how many items it blocks, how long since its oldest evidence and how many pieces of evidence were seen; problems it causes are folded under it.",
+  "A problem on some items is not a stall of AutoCraft: a stall of AutoCraft as a whole shows as its own problem (a stalled job; staff also see a health: key and a rate drop). \"your work\" says what each of your items waits on now; the Task Runner line says who can take your work.",
+  "Staff also see one line per path (a loop, page, core step, merge pass, planner lane, or dashboard or MCP requests): its units and rounds, database round trips, statements and ms per unit against its budget, the p95 and oldest queue age against its target, OVER TARGET when its latest minute is; and one line per process with its event-loop use and an idle database round trip.",
+].join("\n");
 
 // ---- repository settings ------------------------------------------------------------
 
@@ -1884,10 +2047,10 @@ const offsetOf = (cursor: unknown): number => {
 
 /** list_jobs: GET /api/pipeline/jobs. */
 async function listJobsTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const a = args(raw, { state: "id", step: "id", limit: "limit", cursor: "cursor" });
+  const a = args(raw, { state: "id", step: "id", limit: "limit", cursor: "cursor", db: "flag" });
   const limit = (a.limit as number | undefined) ?? 10, offset = offsetOf(a.cursor);
-  const r = await pipelineApi.jobs(env.db, reqOf(await env.user(false), { query: { state: a.state as string | undefined, step: a.step as string | undefined, limit: String(limit), offset: String(offset) } }));
-  const jobs = r.jobs.map((j) => ({ id: j.id, step: j.step, params: j.params, state: j.state, requestedBy: j.requestedBy, requestedAt: j.requestedAt, ...(j.waiting && { waiting: j.waiting }), ...(j.cancelRequested && { cancelRequested: true }), ...(j.error && { error: j.error }) }));
+  const r = await pipelineApi.jobs(env.db, reqOf(await env.user(false), { query: { state: a.state as string | undefined, step: a.step as string | undefined, limit: String(limit), offset: String(offset), db: a.db ? "1" : undefined } }));
+  const jobs = r.jobs.map((j) => ({ id: j.id, step: j.step, params: j.params, state: j.state, requestedBy: j.requestedBy, requestedAt: j.requestedAt, ...(j.waiting && { waiting: j.waiting }), ...(j.cancelRequested && { cancelRequested: true }), ...(j.error && { error: j.error }), ...(j.db && { db: j.db }) }));
   const next = offset + jobs.length < r.total ? String(offset + jobs.length) : null;
   return show(`${r.total} job${r.total === 1 ? "" : "s"}; showing ${jobs.length}.${next ? ` More: call again with cursor "${next}".` : ""}`, "jobs", { total: r.total, jobs, next });
 }
@@ -2058,6 +2221,36 @@ async function setAgentLimitsTool(env: McpEnv, raw: unknown): Promise<ToolResult
   return { text: `${r.changed ? "Set" : "Unchanged"}: ${r.login}.\n\n${agentLimitsText(await agentLimits(env.db))}` };
 }
 
+/** set_discord_channel: PUT /api/admin/discord/channel, audited with via mcp. */
+async function setDiscordChannel(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
+  const o = objectArgs(raw, ["channel_id", "watched", "review", "runner"]);
+  if (typeof o.channel_id !== "string" || !o.channel_id.trim()) throw new BadArgs(`missing argument "channel_id"`);
+  if (o.watched === undefined && o.review === undefined && o.runner === undefined) throw new BadArgs(`give watched, review or runner`);
+  for (const k of ["watched", "review", "runner"] as const) if (o[k] !== undefined && typeof o[k] !== "boolean") throw new BadArgs(`${k} must be true or false`);
+  const user = await env.user(true);
+  if (user.role !== "operator") throw new HttpError(403, "only operators change the Discord settings");
+  const id = o.channel_id.trim();
+  const setup = await discordApi.putChannel(env.db, reqOf(user, { method: "PUT", json: { channelId: id, ...(o.watched !== undefined && { watched: o.watched }), ...(o.review !== undefined && { review: o.review }), ...(o.runner !== undefined && { runner: o.runner }) } }), { via: "mcp" });
+  const c = setup.channels.find((x) => x.channelId === id);
+  return { text: c ? `#${c.name ?? id}: ${c.watched ? "watched" : "not watched"}, ${c.review ? "a review channel" : "not a review channel"}, ${!c.runner ? "no Task Runner may be connected" : setup.runnerRoles.some((g) => g.guildId === c.guildId && g.allowed.length > 0) ? "Task Runners may be connected" : "the Task Runner switch is on, but no role of its server is allowed: nobody can connect one yet"}.` : `Set: ${id}.` };
+}
+
+/** set_discord_runner_roles: PUT /api/admin/discord/runner-roles, audited with via mcp. */
+async function setDiscordRunnerRoles(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
+  const o = objectArgs(raw, ["guild_id", "role_ids"]);
+  if (typeof o.guild_id !== "string" || !o.guild_id.trim()) throw new BadArgs(`missing argument "guild_id"`);
+  if (!Array.isArray(o.role_ids) || !o.role_ids.every((r) => typeof r === "string")) throw new BadArgs(`role_ids must be a list of role ids`);
+  const user = await env.user(true);
+  if (user.role !== "operator") throw new HttpError(403, "only operators change the Discord settings");
+  const guildId = o.guild_id.trim();
+  const setup = await discordApi.putRunnerRoles(env.db, reqOf(user, { method: "PUT", json: { guildId, roleIds: (o.role_ids as string[]).map((r) => r.trim()) } }), { via: "mcp" });
+  const g = setup.runnerRoles.find((x) => x.guildId === guildId);
+  const names = (g?.allowed ?? []).map((id) => g?.roles.find((r) => r.id === id)?.name ?? id);
+  return { text: names.length ? `Roles that allow connecting a Task Runner in ${guildId}: ${names.join(", ")}.` : `No role allows connecting a Task Runner in ${guildId}: nobody there can connect one.` };
+}
+
 /** check_prompt: POST /api/prompts/:id/check, or POST /api/repos/:repo/guidance/check with repo. */
 async function checkPromptTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { id: "id", repo: "repo", body: "body", note: "text", base_rev: "count" }, ["id", "body"]);
@@ -2082,6 +2275,8 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "list_repos": args(raw, {}); return await listRepos(env);
       case "read_item": return await readItem(env, raw);
       case "search_items": return await searchItems(env, raw);
+      case "find_related_items": return await findRelatedItems(env, raw);
+      case "export_items": return await exportItems(env, raw);
       case "get_item": return await getWorkflowItem(env, raw);
       case "my_items": return await myItems(env, raw);
       case "help": args(raw, {}); return helpText();
@@ -2142,6 +2337,8 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "revoke_runner": return await revokeRunner(env, raw);
       case "list_agent_limits": return await listAgentLimits(env, raw);
       case "set_agent_limits": return await setAgentLimitsTool(env, raw);
+      case "set_discord_channel": return await setDiscordChannel(env, raw);
+      case "set_discord_runner_roles": return await setDiscordRunnerRoles(env, raw);
       default: {
         const tool = typeof name === "string" ? aw.toolOf(name) : null;
         if (tool) return await workspaceToolCall(env, tool, raw);
@@ -2209,7 +2406,7 @@ export const external = (msg: Msg): boolean => msg.method === "tools/call" && (m
 export type McpServerDef = { name: string; title: string; instructions?: string; tools: readonly unknown[]; call: (name: unknown, args: unknown) => Promise<ToolResult> };
 
 /** Destructive tools of tokens and Task Runners: listed and allowed only to a credential that sends commands, like the cancel and settings tools. */
-const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits"]);
+const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits", "set_discord_channel", "set_discord_runner_roles"]);
 
 /** The reply to one JSON-RPC message for `server` (initialize, ping, tools/list, tools/call), or null for a notification or a response. */
 export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | null> {
@@ -2240,7 +2437,7 @@ export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | 
 }
 
 /** Every tool the server may offer, whoever asks: the CLI maps each one or lists it as MCP-only (test/autocraft-cli-layout.test.ts). */
-const ALL_TOOLS = [...TOOLS, ...WORKFLOW_READ_TOOLS, ...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS, ...MERGE_REPORT_TOOLS, ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...TOKEN_MAKE_TOOLS, ...RUNNER_TOOLS, ...RUN_TOOLS, ...MODEL_CALL_TOOLS, ...MODEL_PICK_TOOLS, ...SETTINGS_TOOLS, ...PROMPT_READ_TOOLS, ...PROMPT_EDIT_TOOLS, ...WORKSPACE_TOOLS, ...ACCESS_LIMIT_TOOLS];
+const ALL_TOOLS = [...TOOLS, ...WORKFLOW_READ_TOOLS, ...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS, ...MERGE_REPORT_TOOLS, ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...TOKEN_MAKE_TOOLS, ...RUNNER_TOOLS, ...RUN_TOOLS, ...MODEL_CALL_TOOLS, ...MODEL_PICK_TOOLS, ...SETTINGS_TOOLS, ...PROMPT_READ_TOOLS, ...PROMPT_EDIT_TOOLS, ...WORKSPACE_TOOLS, ...ACCESS_LIMIT_TOOLS, ...DISCORD_TOOLS];
 export const ALL_TOOL_NAMES: readonly string[] = ALL_TOOLS.map((t) => t.name);
 /** The tools that write: their annotations say so. */
 const WRITE_TOOLS: ReadonlySet<string> = new Set(ALL_TOOLS.filter((t) => t.annotations.readOnlyHint === false).map((t) => t.name));
@@ -2269,6 +2466,8 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   set_runner_settings: ["POST /api/runners/settings"],
   revoke_runner: ["POST /api/runners/revoke"],
   set_agent_limits: ["POST /api/access/limits"],
+  set_discord_channel: ["PUT /api/admin/discord/channel"],
+  set_discord_runner_roles: ["PUT /api/admin/discord/runner-roles"],
   set_my_settings: ["PUT /api/me/settings"],
   pick_model_call: ["POST /api/model-queue/:id/pick"],
   unpick_model_call: ["POST /api/model-queue/:id/unpick"],
@@ -2291,6 +2490,6 @@ export async function handleMcp(env: McpEnv, msg: Msg): Promise<Reply | null> {
       + MODEL_CALL_INSTRUCTIONS + (steers ? MODEL_PICK_INSTRUCTIONS : "") + (workspaces ? WORKSPACE_INSTRUCTIONS : ""),
     tools: [...TOOLS, ...WORKFLOW_READ_TOOLS, ...(env.canAnswer && steers ? [...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS] : []), ...(env.run ? RUN_TOOLS : []),
       ...MODEL_CALL_TOOLS, ...(steers ? [...MODEL_PICK_TOOLS, ...SETTINGS_TOOLS, ...MERGE_REPORT_TOOLS] : []), ...PROMPT_READ_TOOLS, ...(steers ? PROMPT_EDIT_TOOLS : []),
-      ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...(steers && env.credential === "connector" ? TOKEN_MAKE_TOOLS : []), ...RUNNER_TOOLS, ...(workspaces ? WORKSPACE_TOOLS : []), ...(role === "operator" ? ACCESS_LIMIT_TOOLS : [])].filter((t) => !NEEDS_COMMANDS.has(t.name) || (env.canAnswer && steers)), call: (name, raw) => callTool(env, name, raw),
+      ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...(steers && env.credential === "connector" ? TOKEN_MAKE_TOOLS : []), ...RUNNER_TOOLS, ...(workspaces ? WORKSPACE_TOOLS : []), ...(role === "operator" ? [...ACCESS_LIMIT_TOOLS, ...DISCORD_TOOLS] : [])].filter((t) => !NEEDS_COMMANDS.has(t.name) || (env.canAnswer && steers)), call: (name, raw) => callTool(env, name, raw),
   }, msg);
 }

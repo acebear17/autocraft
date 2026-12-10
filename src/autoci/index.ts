@@ -10,26 +10,27 @@
 // moves faster than a run lasts still gets results; every other older run is superseded by a newer head.
 // Every GitHub write goes through src/github/write.ts with the app's installation token; a failed write is sent again by the next pass.
 import type { Db } from "../db/index.ts";
+import { retryRows } from "../db/rows.ts";
 import { guardRepo } from "../github/guard.ts";
 import { ghCheckRun, WritePacedError, type CheckAnnotation, type Writer } from "../github/write.ts";
 import { appDenied } from "../merge/check.ts";
 import { exec as realExec, type Exec } from "../github/exec.ts";
 import { REPO_SETTINGS, addAudit, listAudit, listSettings, loadTrackedRepos, saveSettings } from "../data/control/index.ts";
 import {
-  AUTOCRAFT_CI_STEP, cancelTasks, ciRunKey, clearCiCheckDenied, insertCiRun, saveCiCheckDenied, lastCompletedMainRun, loadCiRunsAt, loadLogTails, loadOpenCiRuns, loadTasks, restartCiRun, TERMINAL, updateCiRun,
-  type CiConclusion, type CiRunPatch, type CiRunRow, type TaskRecord,
+  AUTOCRAFT_CI_STEP, cancelTasks, ciRunKey, clearCiCheckDenied, insertCiRuns, saveCiCheckDenied, lastCompletedMainRun, loadCiRunsAt, loadLogTails, loadStepTails, logTailKey, loadOpenCiRuns, loadTasks, restartCiRun, restartCiRuns, TERMINAL,
+  updateCiRun, updateCiRuns, type CiConclusion, type CiRunPatch, type CiRunRow, type NewTask, type TaskRecord,
 } from "../data/build/index.ts";
 import { listItems, loadItems, loadLatestMainHeads, loadRepos } from "../data/mirror/index.ts";
 import { loadTrain } from "../data/merge/index.ts";
-import { createTask, warmKeyOf } from "../build/tasks.ts";
+import { createTask, createTaskSet, warmKeyOf } from "../build/tasks.ts";
 import { BuildError } from "../build/envs.ts";
-import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
+import { isNodeToolchain, repoToolchain, repoToolchains } from "../build/toolchain-choice.ts";
 import { envVar } from "../env.ts";
 import { knownOwner } from "../owners.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { OWN_CI_BACKOFF_MS, OWN_CI_RERUNS } from "../item/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID, failedSteps, finalOutput, liveOutput, type FinalOutput } from "./report.ts";
-import { ciPlanOf, ciScriptsOf, setCiScripts } from "./scripts.ts";
+import { ciPlanWith, ciScriptsOf, setCiScripts } from "./scripts.ts";
 import { extraScriptsText } from "../worker/node.ts";
 
 export { CI_CHECK_NAME, CI_RERUN_ID };
@@ -102,12 +103,11 @@ export async function setCi(db: Db, by: string, repo: string, value: "autocraft"
  */
 async function replanRepo(db: Db, repo: string): Promise<void> {
   // Loaded here: the item core sits above this module.
-  const [{ recheckItem }, { itemsInStates }, { SWEPT_STATES, itemId }] = await Promise.all([import("../item/reduce.ts"), import("../data/item/index.ts"), import("../item/contract.ts")]);
-  const at = new Date().toISOString();
-  for (const item of await itemsInStates(db, SWEPT_STATES, { repo })) {
-    await recheckItem(db, item, at, "recheck", { event: "checks-changed" })
-      .catch((e: unknown) => console.error(`autocraft ci: ${itemId(item)} not re-planned after the ci setting changed: ${e instanceof Error ? e.message : String(e)}`));
-  }
+  const [{ recheckItems }, { itemsInStates }, { SWEPT_STATES }] = await Promise.all([import("../item/reduce.ts"), import("../data/item/index.ts"), import("../item/contract.ts")]);
+  const items = await itemsInStates(db, SWEPT_STATES, { repo });
+  const done = await recheckItems(db, items, new Date().toISOString(), "checks-changed")
+    .catch((e: unknown) => { console.error(`autocraft ci: ${repo}: items not re-planned after the ci setting changed: ${e instanceof Error ? e.message : String(e)}`); return null; });
+  for (const [id, r] of done ?? []) if (!r.ok) console.error(`autocraft ci: ${id} not re-planned after the ci setting changed: ${r.error instanceof Error ? r.error.message : String(r.error)}`);
 }
 
 // ---- links -------------------------------------------------------------------------------------------------------------------
@@ -177,40 +177,56 @@ export function supersededRuns(active: readonly CiRunRow[], o: { on: ReadonlySet
   return out;
 }
 
-/** One pass (see the head of this file). Never throws for one run's failure: it is logged, and the next pass tries again. */
+/**
+ * One pass (see the head of this file). Never throws for one run's failure: it is logged, and the next pass tries again. Its reads
+ * are a few waves for every repo at once (the runs, their tasks and heads, the trains of the repos with runs to queue, the
+ * toolchains of those repos), and its writes go together: the new and restarted runs, then every run's change, then the tasks
+ * queued and the runs that take them. Each check's GitHub write is its own.
+ */
 export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
   const report: CiPassReport = { created: 0, rerun: 0, queued: 0, superseded: 0, ended: 0, posted: 0 };
   const log = deps.log ?? (() => {});
   const nowMs = (): number => deps.now?.() ?? Date.now();
   const iso = (): string => new Date(nowMs()).toISOString();
-  const [on, open] = await Promise.all([ciRepos(db), loadOpenCiRuns(db)]);
+  const [on, open] = await db.together(() => Promise.all([ciRepos(db), loadOpenCiRuns(db)]));
   if (!on.size && !open.length) return report;
-  const { targets, mains, isPublic } = await targetsOf(db, [...on].sort());
+  // The open runs' tasks: a run created or restarted below has none, and those ended for a newer head are left out once ended.
+  const [{ targets, mains, isPublic }, tasks] = await db.together(() => Promise.all([
+    targetsOf(db, [...on].sort()), loadTasks(db, open.flatMap((r) => (r.state === "active" && r.taskId !== null ? [r.taskId] : []))),
+  ]));
   const runs = new Map(open.map((r) => [r.id, r]));
-  // A run changed since it was read (a rerun) is left for the next pass.
-  const patch = async (r: CiRunRow, p: CiRunPatch): Promise<boolean> => {
-    if (await updateCiRun(db, r.id, p, r)) { runs.set(r.id, { ...r, ...p }); return true; }
-    runs.delete(r.id);
-    return false;
+  // Writes each run's change in one write; a run changed since it was read (a rerun) is left for the next pass. Returns the ids changed.
+  const patchAll = async (patches: readonly { r: CiRunRow; p: CiRunPatch }[]): Promise<Set<number>> => {
+    const changed = await updateCiRuns(db, patches.map(({ r, p }) => ({ id: r.id, patch: p, when: r })));
+    for (const { r, p } of patches) {
+      if (changed.has(r.id)) runs.set(r.id, { ...r, ...p });
+      else runs.delete(r.id);
+    }
+    return changed;
   };
 
   // 1. New heads get a run; a head that came back after it was superseded runs again.
   const known = await loadCiRunsAt(db, targets);
+  const at = iso();
+  const restart: CiRunRow[] = [];
+  const fresh: Target[] = [];
   for (const t of targets) {
     const row = known.get(ciRunKey(t));
-    if (row && !(row.state === "ended" && row.superseded)) continue;
-    const at = iso();
-    if (row) {
-      await restartCiRun(db, row.id, at);
-      runs.set(row.id, restarted(row, at));
-      report.created++;
-      continue;
-    }
-    const id = await insertCiRun(db, { ...t, taskId: null, at });
-    if (id !== null) {
+    if (!row) fresh.push(t);
+    else if (row.state === "ended" && row.superseded) restart.push(row);
+  }
+  if (restart.length || fresh.length) {
+    const made = await db.write(async () => {
+      const [, ids] = await Promise.all([restart.length ? restartCiRuns(db, restart.map((r) => r.id), at) : undefined, insertCiRuns(db, fresh.map((t) => ({ ...t, at })))]);
+      return ids;
+    }, { rows: true, pipeline: true });
+    for (const row of restart) runs.set(row.id, restarted(row, at));
+    for (const t of fresh) {
+      const id = made.get(ciRunKey(t));
+      if (id === undefined) continue;
       runs.set(id, { id, ...t, taskId: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: false, checkId: null, posted: null, postedBytes: 0, postedTitle: null, postedAt: null, createdAt: at, endedAt: null });
-      report.created++;
     }
+    report.created += restart.length + made.size;
   }
 
   // The default branch's run that ended without a verdict runs again (no item reruns it, as check 17 does a PR's).
@@ -226,31 +242,38 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
 
   // 2. Runs whose head is not run any more end cancelled, with their tasks.
   const active = (): CiRunRow[] => [...runs.values()].filter((r) => r.state === "active");
-  const gone = supersededRuns(active(), { on, targets, lastCompleted: await lastCompletedMainRun(db, [...new Set(active().filter((r) => r.number === 0).map((r) => r.repo))]) });
+  const olderMains = [...new Set(active().filter((r) => r.number === 0 && mains.get(r.repo) !== r.head).map((r) => r.repo))];
+  const gone = supersededRuns(active(), { on, targets, lastCompleted: olderMains.length ? await lastCompletedMainRun(db, olderMains) : new Map() });
   const cancelIds = active().filter((r) => gone.has(r.id) && r.taskId !== null).map((r) => r.taskId!);
   if (cancelIds.length) await cancelTasks(db, { ids: cancelIds }, ACTOR, () => "Superseded: AutoCraft CI no longer runs this head.");
+  const patches: { r: CiRunRow; p: CiRunPatch; counts?: "superseded" | "ended" }[] = [];
   for (const r of active()) {
     const end = gone.get(r.id);
-    if (end === undefined) continue;
-    if (await patch(r, { state: "ended", conclusion: end.conclusion, summary: end.why, superseded: true, endedAt: iso(), ...(r.posted === null ? { posted: "skipped" } : {}) })) report.superseded++;
+    if (end !== undefined) patches.push({ r, p: { state: "ended", conclusion: end.conclusion, summary: end.why, superseded: true, endedAt: iso(), ...(r.posted === null ? { posted: "skipped" } : {}) }, counts: "superseded" });
   }
 
   // 3. Runs follow their tasks: an ended task ends its run (a lost pod is run once more); runs without a task get one while there is room.
-  const tasks = await loadTasks(db, active().flatMap((r) => (r.taskId === null ? [] : [r.taskId])));
-  const finals = new Map<number, FinalOutput>();
+  const ending: { r: CiRunRow; t: TaskRecord }[] = [];
   for (const r of active()) {
+    if (gone.has(r.id)) continue;
     const t = r.taskId === null ? null : tasks.get(r.taskId) ?? null;
-    if (r.taskId !== null && !t) { await patch(r, { taskId: null }); continue; }
+    if (r.taskId !== null && !t) { patches.push({ r, p: { taskId: null } }); continue; }
     if (!t || !TERMINAL.includes(t.state)) continue;
-    if (t.state === "lost" && r.attempts < MAX_ATTEMPTS) { await patch(r, { taskId: null }); continue; }
-    if (t.state === "cancelled") {
-      if (await patch(r, { state: "ended", conclusion: "cancelled", summary: `Cancelled${t.summary ? `: ${clip(t.summary)}` : "."}`, endedAt: iso() })) report.ended++;
-      continue;
-    }
-    const out = await finalOf(db, t, r);
-    finals.set(r.id, out);
-    if (await patch(r, { state: "ended", conclusion: out.conclusion, summary: out.summary, endedAt: iso() })) report.ended++;
+    if (t.state === "lost" && r.attempts < MAX_ATTEMPTS) { patches.push({ r, p: { taskId: null } }); continue; }
+    if (t.state === "cancelled") { patches.push({ r, p: { state: "ended", conclusion: "cancelled", summary: `Cancelled${t.summary ? `: ${clip(t.summary)}` : "."}`, endedAt: iso() }, counts: "ended" }); continue; }
+    ending.push({ r, t });
   }
+  // The ended tasks' outputs, read in one wave.
+  const outs = await finalsOf(db, ending);
+  const finals = new Map<number, FinalOutput>();
+  for (const [i, { r }] of ending.entries()) {
+    const out = outs[i]!;
+    finals.set(r.id, out);
+    patches.push({ r, p: { state: "ended", conclusion: out.conclusion, summary: out.summary, endedAt: iso() }, counts: "ended" });
+  }
+  const changed = await patchAll(patches);
+  for (const x of patches) if (x.counts && changed.has(x.r.id)) report[x.counts]++;
+
   const going = new Map<string, number>();
   let queued = 0;
   for (const r of active()) {
@@ -259,29 +282,82 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
     if (tasks.get(r.taskId)?.state === "queued") queued++;
   }
   const unstarted = active().filter((r) => r.taskId === null);
-  const cars = new Set<string>();
-  for (const repo of new Set(unstarted.filter((r) => r.number > 0).map((r) => r.repo))) {
-    for (const c of (await loadTrain(db, repo)).cars) if (c.pr) cars.add(`${repo}#${c.pr.number}`);
+  if (!unstarted.length) {
+    report.posted = await postChecks(db, [...runs.values()], { isPublic, finals, deps, iso, nowMs, log });
+    return report;
   }
+  const repos = [...new Set(unstarted.map((r) => r.repo))];
+  const trainRepos = [...new Set(unstarted.filter((r) => r.number > 0).map((r) => r.repo))];
+  const [trains, toolchains, scripts] = await db.together(() => Promise.all([
+    Promise.all(trainRepos.map((repo) => loadTrain(db, repo))), repoToolchains(db, repos), ciScriptsOf(db, repos),
+  ]));
+  const cars = new Set<string>();
+  for (const [i, repo] of trainRepos.entries()) for (const c of trains[i]!.cars) if (c.pr) cars.add(`${repo}#${c.pr.number}`);
   const isCar = (r: CiRunRow): boolean => cars.has(`${r.repo}#${r.number}`);
   const rank = (r: CiRunRow): number => (r.number === 0 ? 0 : isCar(r) ? 1 : 2);
   const waiting = unstarted.sort((a, b) => rank(a) - rank(b) || a.id - b.id);
-  const failedRepos = new Set<string>();
-  for (const r of waiting) {
-    if (queued >= QUEUED_MAX) break;
-    if (((going.get(r.repo) ?? 0) >= ACTIVE_MAX && !isCar(r)) || failedRepos.has(r.repo)) continue;
-    try {
-      const id = await queueTask(db, r, mains.get(r.repo) ?? r.head);
-      if (!(await patch(r, { taskId: id, attempts: r.attempts + 1 }))) { await cancelTasks(db, { ids: [id] }, ACTOR, () => "The AutoCraft CI run changed while its build was queued."); continue; }
-      going.set(r.repo, (going.get(r.repo) ?? 0) + 1);
-      queued++;
-      report.queued++;
-    } catch (e) {
-      log(`autocraft ci: ${r.repo}#${r.number} at ${short(r.head)}: no build task yet: ${clip(String((e as Error).message ?? e))}`);
-      // A full build queue stops the pass's queueing; any other error (the repo's toolchain, say) is the repo's own.
-      if (e instanceof BuildError && e.status === 429) break;
-      failedRepos.add(r.repo);
+  const taskOf = (r: CiRunRow): NewTask => {
+    const tc = toolchains.get(r.repo)!;
+    return {
+      step: AUTOCRAFT_CI_STEP, repo: r.repo, number: r.number > 0 ? r.number : null, headSha: r.head, baseSha: mains.get(r.repo) ?? r.head,
+      requires: { os: "linux", toolchains: [tc.toolchain] }, warm: { key: warmKeyOf(r.repo), role: "use" }, plan: ciPlanWith(tc, scripts.get(r.repo) ?? []),
+    };
+  };
+  // The runs that take a task, as the queue's and the repos' room allow: all queued in one write. When that write fails (a full
+  // queue, a run's task refused), they are queued one by one, so the others still go and each failure is the run's or the repo's.
+  const pick: CiRunRow[] = [];
+  {
+    const room = new Map(going);
+    let n = queued;
+    for (const r of waiting) {
+      if (n >= QUEUED_MAX) break;
+      if ((room.get(r.repo) ?? 0) >= ACTIVE_MAX && !isCar(r)) continue;
+      pick.push(r);
+      room.set(r.repo, (room.get(r.repo) ?? 0) + 1);
+      n++;
     }
+  }
+  let ids: number[] | null = null;
+  if (pick.length) {
+    try {
+      ids = await createTaskSet(db, pick.map(taskOf));
+    } catch {
+      ids = null;
+    }
+  }
+  const taken: { r: CiRunRow; id: number }[] = [];
+  if (ids) {
+    for (const [i, r] of pick.entries()) taken.push({ r, id: ids[i]! });
+  } else if (pick.length) {
+    const failedRepos = new Set<string>();
+    for (const r of waiting) {
+      if (queued >= QUEUED_MAX) break;
+      if (((going.get(r.repo) ?? 0) >= ACTIVE_MAX && !isCar(r)) || failedRepos.has(r.repo)) continue;
+      try {
+        taken.push({ r, id: await createTask(db, taskOf(r)) });
+        going.set(r.repo, (going.get(r.repo) ?? 0) + 1);
+        queued++;
+      } catch (e) {
+        log(`autocraft ci: ${r.repo}#${r.number} at ${short(r.head)}: no build task yet: ${clip(String((e as Error).message ?? e))}`);
+        // A full build queue stops the pass's queueing; any other error (the repo's toolchain, say) is the repo's own.
+        if (e instanceof BuildError && e.status === 429) break;
+        failedRepos.add(r.repo);
+      }
+    }
+  }
+  if (taken.length) {
+    let ok: Set<number>;
+    try {
+      ok = await patchAll(taken.map(({ r, id }) => ({ r, p: { taskId: id, attempts: r.attempts + 1 } })));
+    } catch (e) {
+      // The tasks were queued but no run took them: they are cancelled, and the runs get new ones on the next pass.
+      await cancelTasks(db, { ids: taken.map((x) => x.id) }, ACTOR, () => "The AutoCraft CI run was not updated with its build.")
+        .catch((c: unknown) => log(`autocraft ci: tasks ${taken.map((x) => x.id).join(", ")} not cancelled: ${c instanceof Error ? c.message : String(c)}`));
+      throw e;
+    }
+    const lost = taken.filter(({ r }) => !ok.has(r.id)).map(({ id }) => id);
+    if (lost.length) await cancelTasks(db, { ids: lost }, ACTOR, () => "The AutoCraft CI run changed while its build was queued.");
+    report.queued += ok.size;
   }
 
   // 4. The check runs follow the runs.
@@ -290,16 +366,25 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
 }
 
 /**
- * The check's output at the end of task `t`, with the failed steps' log tails. With its run `r`, a step that timed out or ran out
- * of memory reads the run's reruns at its head (finalOutput); without it only the conclusion can differ, which the run's row keeps.
+ * The check's output at the end of each task `t`, with the failed steps' log tails, read for all of them at once. With its run
+ * `r`, a step that timed out or ran out of memory reads the run's reruns at its head (finalOutput); without it only the conclusion
+ * can differ, which the run's row keeps.
  */
-async function finalOf(db: Db, t: TaskRecord, r?: CiRunRow): Promise<FinalOutput> {
-  const failed = failedSteps(t.results);
-  const bad = failed[0];
-  const tail = bad ? (await loadLogTails(db, [{ id: t.id, step: bad.step }], { maxBytes: FAILED_TAIL_BYTES })).get(t.id)?.text ?? "" : "";
+async function finalsOf(db: Db, ends: readonly { t: TaskRecord; r?: CiRunRow }[]): Promise<FinalOutput[]> {
+  if (!ends.length) return [];
+  const bads = ends.map(({ t }) => failedSteps(t.results)[0]);
   // Each step's log comes from its own chunks (build_task_logs.step); only the end of each can reach the check's text.
-  const logs = await Promise.all(t.results.map(async (x) => ({ step: x.step, text: x.step === bad?.step ? tail : (await loadLogTails(db, [{ id: t.id, step: x.step }], { maxBytes: STEP_LOG_BYTES })).get(t.id)?.text ?? "" })));
-  return finalOutput(t, tail, r && bad && (bad.timedOut || bad.oomKilled) ? await rerunsOf(db, r) : 0, logs);
+  const [failedTails, stepTails] = await db.together(() => Promise.all([
+    loadStepTails(db, ends.flatMap(({ t }, i) => (bads[i] ? [{ id: t.id, step: bads[i]!.step }] : [])), { maxBytes: FAILED_TAIL_BYTES }),
+    loadStepTails(db, ends.flatMap(({ t }, i) => t.results.filter((x) => x.step !== bads[i]?.step).map((x) => ({ id: t.id, step: x.step }))), { maxBytes: STEP_LOG_BYTES }),
+  ]));
+  const reruns = await db.together(() => Promise.all(ends.map(({ r }, i) => (r && bads[i] && (bads[i]!.timedOut || bads[i]!.oomKilled) ? rerunsOf(db, r) : 0))));
+  return ends.map(({ t }, i) => {
+    const bad = bads[i];
+    const tail = bad ? failedTails.get(logTailKey(t.id, bad.step))?.text ?? "" : "";
+    const logs = t.results.map((x) => ({ step: x.step, text: x.step === bad?.step ? tail : stepTails.get(logTailKey(t.id, x.step))?.text ?? "" }));
+    return finalOutput(t, tail, reruns[i]!, logs);
+  });
 }
 
 /** A run as it restarts at `at` (restartCiRun). */
@@ -329,27 +414,27 @@ async function mainRunDue(db: Db, row: CiRunRow, nowMs: number): Promise<boolean
   return wait !== undefined && nowMs >= Date.parse(row.endedAt) + wait;
 }
 
-/** Queues the run's build task: the repo's gate build in its toolchain and its extra scripts (ciPlanOf), with the CI gate read at the default branch's head. */
-async function queueTask(db: Db, r: CiRunRow, base: string): Promise<number> {
-  const tc = await repoToolchain(db, r.repo);
-  return await createTask(db, {
-    step: AUTOCRAFT_CI_STEP, repo: r.repo, number: r.number > 0 ? r.number : null, headSha: r.head, baseSha: base,
-    requires: { os: "linux", toolchains: [tc.toolchain] }, warm: { key: warmKeyOf(r.repo), role: "use" }, plan: await ciPlanOf(db, r.repo, tc),
-  });
-}
-
 const ENDED_TITLE: Record<CiConclusion, string> = { success: "All steps passed", failure: "Failed", cancelled: "Cancelled", neutral: "Not run", timed_out: "The build could not run" };
 
 type PostCtx = { isPublic: ReadonlySet<string>; finals: ReadonlyMap<number, FinalOutput>; deps: CiDeps; iso: () => string; nowMs: () => number; log: (line: string) => void };
 
 /**
- * The check run a write of run `r` already made at its head that the run did not record (its answer was lost, or the run changed
- * while it was written): from the audit rows of the run's creation and completion writes since it started. Null when none.
+ * The check run a write of each run in `runs` already made at its head that the run did not record (its answer was lost, or the
+ * run changed while it was written): from the audit rows of the run's creation and completion writes since it started, by run id.
+ * 1 statement.
  */
-async function postedCheckId(db: Db, r: CiRunRow): Promise<string | null> {
-  const rows = await listAudit(db, { targets: [`${r.repo}#${r.number}`], actions: ["ci-check", "ci-check-update", "ci-check-end"], since: r.createdAt, order: "desc", limit: 20 });
-  for (const a of rows) if (a.details?.run === `ci:${r.id}` && a.details.head === r.head && typeof a.details.checkRun === "string" && /^\d+$/.test(a.details.checkRun)) return a.details.checkRun;
-  return null;
+async function postedCheckIds(db: Db, runs: readonly CiRunRow[]): Promise<Map<number, string>> {
+  const out = new Map<number, string>();
+  if (!runs.length) return out;
+  const since = runs.reduce((m, r) => (r.createdAt < m ? r.createdAt : m), runs[0]!.createdAt);
+  const rows = await listAudit(db, { targets: [...new Set(runs.map((r) => `${r.repo}#${r.number}`))], actions: ["ci-check", "ci-check-update", "ci-check-end"], since, order: "desc" });
+  for (const r of runs) {
+    for (const a of rows) {
+      if (a.at < r.createdAt || a.target !== `${r.repo}#${r.number}`) continue;
+      if (a.details?.run === `ci:${r.id}` && a.details.head === r.head && typeof a.details.checkRun === "string" && /^\d+$/.test(a.details.checkRun)) { out.set(r.id, a.details.checkRun); break; }
+    }
+  }
+  return out;
 }
 
 /**
@@ -368,10 +453,18 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
     .sort((a, b) => (a.state === "ended" ? 0 : 1) - (b.state === "ended" ? 0 : 1) || a.id - b.id);
   const livePosts = new Map<string, number>();
   if (!due.length) return 0;
-  // Live updates read their task's state and the log's tail now.
+  // Live updates read their task's state and the log's tail now; an end its pass did not read the output of reads its task's.
   const live = due.filter((r) => r.state === "active" && r.taskId !== null);
-  const fresh = await loadTasks(db, live.map((r) => r.taskId!));
-  const tails = await loadLogTails(db, live.filter((r) => fresh.get(r.taskId!)?.state === "running").map((r) => ({ id: r.taskId! })), { maxBytes: LIVE_TAIL_BYTES });
+  const endsOwn = due.filter((r) => r.state === "ended" && !c.finals.has(r.id) && r.conclusion !== "cancelled" && r.conclusion !== "neutral" && r.taskId !== null);
+  const [fresh, checkIds] = await db.together(() => Promise.all([
+    loadTasks(db, [...live, ...endsOwn].map((r) => r.taskId!)), postedCheckIds(db, due.filter((r) => r.checkId === null)),
+  ]));
+  const withTask = endsOwn.flatMap((r) => { const t = fresh.get(r.taskId!); return t ? [{ r, t }] : []; });
+  const [tails, ownOuts] = await db.together(() => Promise.all([
+    loadLogTails(db, live.filter((r) => fresh.get(r.taskId!)?.state === "running").map((r) => ({ id: r.taskId! })), { maxBytes: LIVE_TAIL_BYTES }),
+    finalsOf(db, withTask.map(({ t }) => ({ t }))),
+  ]));
+  const ownFinals = new Map(withTask.map(({ r }, i) => [r.id, ownOuts[i]!] as const));
   const w: Writer = { db, login: ACTOR, ...(c.deps.mint ? { mint: c.deps.mint } : {}), ...(c.deps.now ? { now: c.deps.now } : {}) };
   const exec = c.deps.exec ?? realExec;
   // Repos left for the next pass: paced, refused by the guard, or GitHub refused the app there.
@@ -383,59 +476,70 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
     c.log(`autocraft ci: ${r.repo}#${r.number} at ${short(r.head)}: the check was not written (${n} failed writes${next}): ${why}`);
   };
   let posted = 0;
-  for (const r of due) {
-    if (refused.has(r.repo)) continue;
-    const t = r.taskId === null ? null : fresh.get(r.taskId) ?? null;
-    let out: { title: string; summary: string; text?: string; annotations?: CheckAnnotation[] };
-    let status: "in_progress" | "completed";
-    let conclusion: CiConclusion | undefined;
-    let bytes = r.postedBytes;
-    if (r.state === "ended") {
-      status = "completed";
-      conclusion = r.conclusion ?? "cancelled";
-      // The task's own output (its failed step's tail and annotations) when the run ended with it; else the run's summary.
-      const ended = r.conclusion !== "cancelled" && r.conclusion !== "neutral" && r.taskId !== null ? (await loadTasks(db, [r.taskId])).get(r.taskId) : undefined;
-      out = c.finals.get(r.id) ?? (ended ? await finalOf(db, ended) : { title: ENDED_TITLE[conclusion], summary: r.summary ?? "" });
-      // GitHub refused this run's writes WRITE_TRIES times: the end goes out without the parts it may have refused.
-      if ((failures.get(r.id)?.n ?? 0) >= WRITE_TRIES) out = { title: out.title, summary: clip(out.summary, SHORT_SUMMARY) };
-    } else {
-      status = "in_progress";
-      // -1: posted while no step ran yet.
-      bytes = t?.state === "running" ? t.logBytes : -1;
-      const tail = t ? tails.get(t.id) : undefined;
-      out = liveOutput(t, tail?.text ?? "", tail?.step ?? null);
-      if (r.posted === "in_progress") {
-        const stepChanged = out.title !== r.postedTitle;
-        if (!stepChanged && (bytes === r.postedBytes || c.nowMs() - Date.parse(r.postedAt ?? "") < LIVE_EVERY_MS)) continue;
-        const owner = knownOwner(r.repo) ?? r.repo;
-        if ((livePosts.get(owner) ?? 0) >= LIVE_PER_OWNER) continue;
-        livePosts.set(owner, (livePosts.get(owner) ?? 0) + 1);
+  // What the writes that went through record, written together once the pass's writes are done.
+  const done: { id: number; patch: CiRunPatch; when: CiRunRow }[] = [];
+  const allowed = new Set<string>();
+  try {
+    for (const r of due) {
+      if (refused.has(r.repo)) continue;
+      const t = r.taskId === null ? null : fresh.get(r.taskId) ?? null;
+      let out: { title: string; summary: string; text?: string; annotations?: CheckAnnotation[] };
+      let status: "in_progress" | "completed";
+      let conclusion: CiConclusion | undefined;
+      let bytes = r.postedBytes;
+      if (r.state === "ended") {
+        status = "completed";
+        conclusion = r.conclusion ?? "cancelled";
+        // The task's own output (its failed step's tail and annotations) when the run ended with it; else the run's summary.
+        out = c.finals.get(r.id) ?? ownFinals.get(r.id) ?? { title: ENDED_TITLE[conclusion], summary: r.summary ?? "" };
+        // GitHub refused this run's writes WRITE_TRIES times: the end goes out without the parts it may have refused.
+        if ((failures.get(r.id)?.n ?? 0) >= WRITE_TRIES) out = { title: out.title, summary: clip(out.summary, SHORT_SUMMARY) };
+      } else {
+        status = "in_progress";
+        // -1: posted while no step ran yet.
+        bytes = t?.state === "running" ? t.logBytes : -1;
+        const tail = t ? tails.get(t.id) : undefined;
+        out = liveOutput(t, tail?.text ?? "", tail?.step ?? null);
+        if (r.posted === "in_progress") {
+          const stepChanged = out.title !== r.postedTitle;
+          if (!stepChanged && (bytes === r.postedBytes || c.nowMs() - Date.parse(r.postedAt ?? "") < LIVE_EVERY_MS)) continue;
+          const owner = knownOwner(r.repo) ?? r.repo;
+          if ((livePosts.get(owner) ?? 0) >= LIVE_PER_OWNER) continue;
+          livePosts.set(owner, (livePosts.get(owner) ?? 0) + 1);
+        }
+      }
+      const g = await guardRepo(db, r.repo, "status", "pipeline", undefined, { members: [{ ok: true }] });
+      if ("refused" in g) { refused.add(r.repo); continue; }
+      try {
+        const update = r.checkId ?? checkIds.get(r.id) ?? null;
+        // The end is its own action, outside the bulk share: it moves the PR on.
+        const res = await ghCheckRun(w, g, exec, status === "completed" ? "ci-check-end" : update ? "ci-check-update" : "ci-check", {
+          repo: r.repo, number: r.number, head: r.head, name: CI_CHECK_NAME, status, ...(conclusion ? { conclusion } : {}),
+          title: out.title, summary: out.summary, ...(out.text ? { text: out.text } : {}), ...(out.annotations ? { annotations: out.annotations } : {}),
+          detailsUrl: ciDetailsUrl(r, c.isPublic.has(r.repo)), checkRunId: update, live: status === "in_progress" && r.posted === "in_progress",
+        }, { run: `ci:${r.id}` });
+        if (res.code !== 0) {
+          fail(r, clip(res.stderr || res.stdout || `exit code ${res.code}`));
+          if (appDenied(res)) { refused.add(r.repo); allowed.delete(r.repo); await saveCiCheckDenied(db, r.repo, c.iso()); }
+          continue;
+        }
+        failures.delete(r.id);
+        allowed.add(r.repo);
+        // A run restarted meanwhile (a rerun) keeps its fresh state: the next pass writes its check.
+        done.push({ id: r.id, patch: { checkId: res.checkRunId ?? update, posted: status, postedBytes: bytes, postedTitle: out.title, postedAt: c.iso() }, when: r });
+        posted++;
+      } catch (e) {
+        // A paced write waits for the next pass.
+        if (e instanceof WritePacedError) { refused.add(r.repo); continue; }
+        fail(r, clip(String((e as Error).message ?? e)));
       }
     }
-    const g = await guardRepo(db, r.repo, "status", "pipeline", undefined, { members: [{ ok: true }] });
-    if ("refused" in g) { refused.add(r.repo); continue; }
-    try {
-      const update = r.checkId ?? (await postedCheckId(db, r));
-      // The end is its own action, outside the bulk share: it moves the PR on.
-      const res = await ghCheckRun(w, g, exec, status === "completed" ? "ci-check-end" : update ? "ci-check-update" : "ci-check", {
-        repo: r.repo, number: r.number, head: r.head, name: CI_CHECK_NAME, status, ...(conclusion ? { conclusion } : {}),
-        title: out.title, summary: out.summary, ...(out.text ? { text: out.text } : {}), ...(out.annotations ? { annotations: out.annotations } : {}),
-        detailsUrl: ciDetailsUrl(r, c.isPublic.has(r.repo)), checkRunId: update, live: status === "in_progress" && r.posted === "in_progress",
-      }, { run: `ci:${r.id}` });
-      if (res.code !== 0) {
-        fail(r, clip(res.stderr || res.stdout || `exit code ${res.code}`));
-        if (appDenied(res)) { refused.add(r.repo); await saveCiCheckDenied(db, r.repo, c.iso()); }
-        continue;
-      }
-      failures.delete(r.id);
-      await clearCiCheckDenied(db, r.repo);
-      // A run restarted meanwhile (a rerun) keeps its fresh state: the next pass writes its check.
-      await updateCiRun(db, r.id, { checkId: res.checkRunId ?? update, posted: status, postedBytes: bytes, postedTitle: out.title, postedAt: c.iso() }, r);
-      posted++;
-    } catch (e) {
-      // A paced write waits for the next pass.
-      if (e instanceof WritePacedError) { refused.add(r.repo); continue; }
-      fail(r, clip(String((e as Error).message ?? e)));
+  } finally {
+    // A record that does not go through leaves the check to be found again by its write's audit row (postedCheckIds).
+    if (done.length || allowed.size) {
+      await retryRows(db, () => db.write(async () => {
+        await Promise.all([updateCiRuns(db, done), clearCiCheckDenied(db, [...allowed])]);
+      }, { rows: true, pipeline: true })).catch((e: unknown) => c.log(`autocraft ci: the posted checks were not recorded: ${e instanceof Error ? e.message : String(e)}`));
     }
   }
   return posted;

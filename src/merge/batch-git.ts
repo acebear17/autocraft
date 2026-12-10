@@ -91,7 +91,8 @@ export class BatchGit extends Git {
    * rebuilt on the same base with the same heads is the same commit and keeps its CI run.
    */
   async fixedDate(parents: readonly string[]): Promise<string> {
-    const out = await this.must(["show", "-s", "--format=%ct", ...parents]);
+    // `git log --no-walk` reads only the commits; `git show` of a merge reads its parents' trees, which a partial fetch may lack.
+    const out = await this.must(["log", "--no-walk=unsorted", "--format=%ct", ...parents]);
     const latest = Math.max(0, ...out.split("\n").map((l) => Number(l.trim())).filter(Number.isFinite));
     return `${latest} +0000`;
   }

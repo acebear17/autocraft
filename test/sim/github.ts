@@ -382,7 +382,8 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     const k = input.task.item;
     const it = itemOf(k);
     if (it.kind === "pr" && it.head !== input.base) return { ok: false, detail: "the head moved" };
-    const w: Write = { at: now(), item: k, kind: "push", as: null, head: input.commit, detail: input.task.kind };
+    const person = input.task.requestedBy !== null && input.task.requestedBy.login !== AUTO_RULE ? input.task.requestedBy.login : undefined;
+    const w: Write = { at: now(), item: k, kind: "push", as: null, head: input.commit, detail: input.task.kind, ...(person !== undefined && { askedBy: person }) };
     // A `do` task a maintainer asked for carries their own authority at the head they asked at (the gate's item lease), so I8's goal and accepted-head rule does not apply to its push.
     const asked = input.task.kind === "do" && input.task.requestedBy !== null && input.task.requestedBy.login !== AUTO_RULE;
     if (!asked) await checkI8(w, k, input.base, false);
