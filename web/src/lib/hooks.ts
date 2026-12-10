@@ -1,5 +1,8 @@
 import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useHref, useSearchParams } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
+import { useApi, useQuery } from "../api/client";
+import type { MaintainRepo, RepoSwitch, TrackedRepo } from "../api/types";
 
 /**
  * Runs a write and keeps its error message for display. `latestOnly`: when writes overlap, only the latest one started sets or
@@ -75,4 +78,50 @@ export function useUrlState() {
     window.dispatchEvent(new Event(URL_PATCH_EVENT));
   }, [readLocation, setSp]);
   return { state, update, search };
+}
+
+/** A repo's switch as the item page and the item panel read it. */
+export const useRepoSwitch = (repo: string) => useQuery(`repo-switch:${repo}`, (a) => a.repoSwitch.get(repo));
+
+// Presses on one repo's switch go out in order, across every view that shows it; only the newest press's answer is shown.
+const flipChain = new Map<string, Promise<unknown>>();
+const flipSeq = new Map<string, number>();
+
+/** Flips a repo's switch: every cached view of the repo shows the new state at once, and a failed newest press reads the state again. */
+export function useRepoFlip() {
+  const api = useApi();
+  const qc = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+  const show = useCallback((repo: string, s: Partial<RepoSwitch> & { on: boolean }) => {
+    const on = s.on;
+    qc.setQueriesData<MaintainRepo[]>({ queryKey: ["maintain-repos"] }, (l) => l?.map((r) => (r.name === repo ? { ...r, on } : r)));
+    qc.setQueriesData<TrackedRepo[]>({ queryKey: ["repo-admin"] }, (l) => l?.map((r) => (r.name === repo ? { ...r, on } : r)));
+    qc.setQueriesData<RepoSwitch>({ queryKey: [`repo-switch:${repo}`] }, (x) => (x ? { ...x, ...s } : x));
+  }, [qc]);
+  const flip = useCallback((repo: string, on: boolean) => {
+    const seq = (flipSeq.get(repo) ?? 0) + 1;
+    flipSeq.set(repo, seq);
+    const newest = () => flipSeq.get(repo) === seq;
+    const keys = [["maintain-repos"], ["repo-admin"], [`repo-switch:${repo}`]];
+    // A refetch that started before this press would bring back the old state.
+    for (const queryKey of keys) void qc.cancelQueries({ queryKey });
+    setError(null);
+    show(repo, { on });
+    const sent = (flipChain.get(repo) ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => api.repoSwitch.set(repo, on))
+      .then(
+        (s) => {
+          if (newest()) show(repo, s);
+        },
+        (e: unknown) => {
+          if (!newest()) return;
+          setError((e as Error).message);
+          for (const queryKey of keys) void qc.invalidateQueries({ queryKey });
+        },
+      );
+    flipChain.set(repo, sent);
+    return sent;
+  }, [api, qc, show]);
+  return { flip, error };
 }

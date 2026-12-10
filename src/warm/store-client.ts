@@ -7,6 +7,7 @@ import { createHash, randomBytes, type KeyObject } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { pipeline, Readable, Transform } from "node:stream";
 import { pipeline as pipelineAsync } from "node:stream/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import { constants as zc, createZstdCompress, createZstdDecompress } from "node:zlib";
 import { WARM_KEY } from "../worker/warm.ts";
 import {
@@ -29,10 +30,19 @@ export type DavAuth = { user: string; password: string };
 export type DavItem = { name: string; collection: boolean; size: number | null; modified: number | null };
 type DavOptions = { timeoutMs: number; transferTimeoutMs: number; fetchImpl: typeof fetch };
 
+/**
+ * The cache's WebDAV server (rclone, golang.org/x/net/webdav) locks a request's path for as long as the request runs and
+ * answers 423 to another write of that path meanwhile: parallel uploads creating the same parent collection, two
+ * publishers moving the same blob into place, gc deleting a path a publisher writes. Such a lock ends with its request, so
+ * a 423 is retried after these delays (ms, with up to as much again of jitter).
+ */
+const LOCKED_RETRY_MS = [100, 250, 500, 1000, 2000, 4000];
+
 /** The WebDAV verbs the store uses, against one base URL. Paths are relative to the base and `/`-separated. */
 export class WebDav {
   private readonly base: string;
-  private readonly made = new Set<string>();
+  /** Collections created or found, and creations in flight, so parallel uploads under one parent ask once. */
+  private readonly made = new Map<string, Promise<void>>();
   private readonly auth: DavAuth | undefined;
   private readonly o: DavOptions;
   constructor(base: string, auth: DavAuth | undefined, o: DavOptions) {
@@ -48,11 +58,20 @@ export class WebDav {
   private async req(method: string, path: string, init: { body?: BodyInit | null; headers?: Record<string, string>; transfer?: boolean } = {}): Promise<Response> {
     const headers: Record<string, string> = { ...init.headers };
     if (this.auth) headers.authorization = `Basic ${Buffer.from(`${this.auth.user}:${this.auth.password}`).toString("base64")}`;
-    const signal = AbortSignal.timeout(init.transfer ? this.o.transferTimeoutMs : this.o.timeoutMs);
-    try {
-      return await this.o.fetchImpl(this.url(path), { method, headers, body: init.body, redirect: "error", signal, ...(init.body && !(init.body instanceof Uint8Array) ? { duplex: "half" } : {}) } as RequestInit);
-    } catch (e) {
-      throw new StoreError(`${method} ${path}: ${signal.aborted ? "timed out" : (e as Error).message}`);
+    // A streamed body cannot be sent twice; streams go only to fresh temporary names, which nothing else locks.
+    const replayable = init.body === undefined || init.body === null || init.body instanceof Uint8Array;
+    for (let attempt = 0; ; attempt++) {
+      const signal = AbortSignal.timeout(init.transfer ? this.o.transferTimeoutMs : this.o.timeoutMs);
+      let r: Response;
+      try {
+        r = await this.o.fetchImpl(this.url(path), { method, headers, body: init.body, redirect: "error", signal, ...(replayable ? {} : { duplex: "half" }) } as RequestInit);
+      } catch (e) {
+        throw new StoreError(`${method} ${path}: ${signal.aborted ? "timed out" : (e as Error).message}`);
+      }
+      const delay = LOCKED_RETRY_MS[attempt];
+      if (r.status !== 423 || !replayable || delay === undefined) return r;
+      await r.body?.cancel();
+      await sleep(delay + Math.floor(Math.random() * delay));
     }
   }
 
@@ -94,12 +113,20 @@ export class WebDav {
     await r.body?.cancel();
   }
 
+  /** An existing collection (405) counts as made. */
   async mkcol(path: string): Promise<void> {
-    if (this.made.has(path)) return;
-    const r = await this.req("MKCOL", `${path}/`);
-    await r.body?.cancel();
-    if (!r.ok && r.status !== 405) throw new StoreError(`MKCOL ${path} answered ${r.status}`);
-    this.made.add(path);
+    let p = this.made.get(path);
+    if (!p) {
+      p = (async () => {
+        const r = await this.req("MKCOL", `${path}/`);
+        await r.body?.cancel();
+        if (!r.ok && r.status !== 405) throw new StoreError(`MKCOL ${path} answered ${r.status}`);
+      })();
+      this.made.set(path, p);
+      // A failed creation is asked again by the next upload.
+      void p.catch(() => this.made.delete(path));
+    }
+    return p;
   }
 
   /**

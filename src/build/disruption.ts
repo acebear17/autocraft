@@ -33,7 +33,8 @@ export function classifyPodEnd(pod: KPod | null, nodeReady: boolean | null): Pod
 
 /**
  * A pod still Pending. A stage pod pinned to its volume's node cannot move, so insufficient resources there is a wait
- * with no time limit; an unpinned first pod short of room past the pending limit is deleted and placed again.
+ * with no time limit (the launcher starts a later stage's task again elsewhere first: launcher.ts STUCK_STAGE_MS); an
+ * unpinned first pod short of room past the pending limit is deleted and placed again.
  */
 export function pendingKind(pod: KPod, ageMs: number, pinned: boolean): PendingKind {
   if (pod.status?.phase !== "Pending") return "wait";

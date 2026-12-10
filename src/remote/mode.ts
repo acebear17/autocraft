@@ -1,31 +1,8 @@
-// The instance's inference mode. `server`: Claude model calls run on this host with the registered accounts.
-// `user-local`: they are queued as remote calls that maintainers' helpers claim, run on their own machines and
-// submit (src/remote/calls.ts). Jev calls and embeddings run on this host in both modes.
-import { audit } from "../dash/audit.ts";
+// The model tiers and the model families each tier accepts. Claude model calls are queued as remote calls that Task Runners
+// claim, run on their own machines and submit (src/remote/calls.ts). Jev calls and embeddings run on this host.
 import { EFFORTS, type Effort, type HarnessId, type Tier } from "./protocol.ts";
-import { setting } from "../settings-read.ts";
 import type { Db } from "../db/index.ts";
-import { excluded } from "../db/kx.ts";
-
-export const INFERENCE_MODES = ["server", "user-local"] as const;
-export type InferenceMode = (typeof INFERENCE_MODES)[number];
-export const INFERENCE_KEY = "inference";
-
-export const isInferenceMode = (v: unknown): v is InferenceMode => typeof v === "string" && (INFERENCE_MODES as readonly string[]).includes(v);
-
-export const inferenceMode = async (db: Db): Promise<InferenceMode> => modeOf(await setting(db, INFERENCE_KEY));
-
-/** The mode of a stored `inference` value (undefined: no row). */
-export const modeOf = (value: string | undefined): InferenceMode => (value === "user-local" ? "user-local" : "server");
-
-/** Sets the mode and audits the change as `by`; false when it already was `mode`. */
-export async function setInferenceMode(db: Db, mode: InferenceMode, by: string): Promise<boolean> {
-  if (await inferenceMode(db) === mode) return false;
-  if (mode === "server") await db.run(db.k.deleteFrom("main.settings").where("key", "=", INFERENCE_KEY));
-  else await db.run(db.k.insertInto("main.settings").values({ key: INFERENCE_KEY, value: mode }).onConflict((oc) => oc.column("key").doUpdateSet(excluded(["value"]))));
-  await audit(db, by, "inference", INFERENCE_KEY, { value: mode });
-  return true;
-}
+import { saveSettings, setting } from "../data/control/index.ts";
 
 /** The tier a model name of the prompt registry belongs to. */
 export function tierOfModel(model: string): Tier {
@@ -62,6 +39,15 @@ const acceptedOf = (raw: Record<string, unknown>): Record<Tier, string[]> => {
 const floorsOf = (raw: Record<string, unknown>): Partial<Record<Tier, Effort>> => {
   try { return checkEfforts(raw.minEffort ?? {}); } catch { return {}; }
 };
+
+/** The accepted models and effort floors (modelsOf) of the stored setting. */
+export async function acceptedAndFloors(db: Db): Promise<{ accepted: Record<Tier, string[]>; floors: Partial<Record<Tier, Effort>> }> {
+  const raw = await rawModels(db);
+  return { accepted: acceptedOf(raw), floors: floorsOf(raw) };
+}
+
+/** The effort a runner of each harness declares for every tier it claims (worker/autocraft.mjs: its adapter's maxEffort). */
+export const HARNESS_EFFORT: Record<HarnessId, Effort> = { claude: "max", codex: "xhigh" };
 
 export async function acceptedModels(db: Db): Promise<Record<Tier, string[]>> {
   return acceptedOf(await rawModels(db));
@@ -133,13 +119,20 @@ export async function setAcceptedModels(db: Db, raw: unknown, by: string, minEff
     for (const t of clear) { if (!isTier(t)) throw new Error(`unknown tier ${t}`); delete floors[t]; }
   }
   const stored = { ...next, ...(Object.keys(floors).length && { minEffort: floors }) };
-  await db.run(db.k.insertInto("main.settings").values({ key: REMOTE_MODELS_KEY, value: JSON.stringify(stored) }).onConflict((oc) => oc.column("key").doUpdateSet(excluded(["value"]))));
-  await audit(db, by, "remote-models", REMOTE_MODELS_KEY, stored);
+  await saveSettings(db, [{ key: REMOTE_MODELS_KEY, value: JSON.stringify(stored) }], by, { action: "remote-models", target: REMOTE_MODELS_KEY, details: stored });
   return next;
 }
 
 /** The family of `families` that a model alias or id belongs to (claude-opus-4-5 and opus are both opus), or null. */
 export function familyOf(model: string, families: readonly string[]): string | null {
   const m = model.toLowerCase();
-  return families.find((f) => new RegExp(`(^|[^a-z0-9])${f.replace(/[.-]/g, "\\$&")}([^a-z0-9]|$)`).test(m)) ?? null;
+  return families.find((f) => familyPattern(f).test(m)) ?? null;
+}
+
+/** The runner's routing asks this for every task and Task Runner on each pass: each family's pattern is compiled once. */
+const familyPatterns = new Map<string, RegExp>();
+function familyPattern(f: string): RegExp {
+  let re = familyPatterns.get(f);
+  if (!re) familyPatterns.set(f, re = new RegExp(`(^|[^a-z0-9])${f.replace(/[.-]/g, "\\$&")}([^a-z0-9]|$)`));
+  return re;
 }

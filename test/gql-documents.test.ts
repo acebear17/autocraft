@@ -7,14 +7,18 @@ import { join, relative } from "node:path";
 import test from "node:test";
 import { assertValidGql } from "./gql.ts";
 import { COMMENTS, COMMON, itemsQuery, PR_EXTRA, PR_FULL } from "../src/mirror.ts";
-import { checksQuery } from "../src/review/checks.ts";
-import { mainCiQuery } from "../src/mainci/index.ts";
+import { checksQuery } from "../src/github/pr-checks.ts";
+import { headField, mainCiQuery } from "../src/mainci/index.ts";
 import { nodeIdsQuery, repoLabelsQuery } from "../src/labels/github.ts";
 import { addLabelsMutation } from "../src/github/write.ts";
 import { liveQuery } from "../src/dupes/compare.ts";
 import { FORMAL_REVIEWS } from "../src/merge/changes-requested.ts";
-import { DISCUSSION_QUERY } from "../src/review/discussion.ts";
 import { authorIdsQuery } from "../src/author-ids.ts";
+import { lockField, visibilityField } from "../src/build/mirror-sources.ts";
+import { aliasedQuery } from "../src/github/aliased.ts";
+import { checksField } from "../src/item/ci-poll.ts";
+import { MERGED_PRS_FIELD } from "../src/deps/on-default.ts";
+import { timelineQuery } from "../src/groom/candidates.ts";
 
 const SRC = new URL("../src", import.meta.url).pathname;
 
@@ -81,18 +85,23 @@ function scan(file: string, src: string): Found[] {
 const walk = (dir: string): string[] =>
   readdirSync(dir, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(join(dir, e.name)) : e.name.endsWith(".ts") ? [join(dir, e.name)] : []);
 
-const KNOWN: Record<string, string> = { ORG: "storytold", COMMON, COMMENTS, PR_EXTRA, PR_FULL, FORMAL_REVIEWS };
+const KNOWN: Record<string, string> = { ORG: "storytold", COMMON, COMMENTS, PR_EXTRA, PR_FULL, FORMAL_REVIEWS, MERGED_PRS_FIELD };
 
 // Documents with computed parts, called with plausible arguments. Keyed by source file.
 const BUILT: Record<string, string[]> = {
   "mirror.ts": (["issue", "pr"] as const).flatMap((k) => (["full", "light"] as const).map((d) => itemsQuery(k, d))),
-  "review/checks.ts": [checksQuery([1, 2, 3])],
+  "github/pr-checks.ts": [checksQuery([1, 2, 3])],
   "mainci/index.ts": [mainCiQuery(["a", "b"])],
   "labels/github.ts": [repoLabelsQuery(), nodeIdsQuery([1, 2])],
   "github/write.ts": [addLabelsMutation(3)],
   "dupes/compare.ts": [liveQuery([1, 2])],
-  "review/discussion.ts": [DISCUSSION_QUERY],
+  "groom/candidates.ts": [timelineQuery([1, 2]), timelineQuery([1, 2], new Map([[2, "Y3Vyc29yOjEwMA"]]))],
   "author-ids.ts": [authorIdsQuery(1), authorIdsQuery(3)],
+  "github/aliased.ts": [
+    aliasedQuery([visibilityField("a/b"), visibilityField("c/d")]).query, aliasedQuery([lockField("a", "b", "0123abcd"), lockField("a", "c", "4567ef01")]).query,
+    aliasedQuery([checksField("app", [1, 2], "a"), checksField("lib", [3], "a")]).query,
+    aliasedQuery([headField("a", "b", "0123abcd"), headField("a", "c", "4567ef01")]).query,
+  ],
 };
 
 // Documents the scan finds but cannot reconstruct and no builder covers.

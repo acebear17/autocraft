@@ -1,7 +1,7 @@
-// Anonymous source download and a tar.gz extractor that cannot write outside
-// its destination. Own parser instead of `tar`: the rules (no absolute paths,
-// no `..`, links only inside the tree, no devices, no special mode bits) are
-// then the same on every host and testable without a tar binary.
+// A build task's source: the anonymous tarball download of a public repo, or the tar of AutoCraft's clone that the coordinator
+// streams to the worker's key for a repo that is not public (src/build/clone-source.ts), and a tar extractor that cannot write
+// outside its destination. Own parser instead of `tar`: the rules (no absolute paths, no `..`, links only inside the tree, no
+// devices, no special mode bits) are then the same on every host and testable without a tar binary.
 import { chmodSync, closeSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, symlinkSync, unlinkSync, writeSync } from "node:fs";
 import { join, posix, sep } from "node:path";
 import { Readable } from "node:stream";
@@ -10,15 +10,104 @@ import { createGunzip } from "node:zlib";
 
 export type ExtractLimits = { maxBytes: number; maxEntries: number };
 export const DEFAULT_EXTRACT_LIMITS: ExtractLimits = { maxBytes: 2 * 1024 ** 3, maxEntries: 200_000 };
+/**
+ * The default of setting `source_max_mib` (src/data/control/settings.ts): the largest source tree, in MiB, that a workspace is
+ * seeded with and a build pod unpacks. Here, so worker and pod code reads it without the database modules.
+ */
+export const SOURCE_MAX_MIB_DEFAULT = 2048;
+/** The instance's source size setting; a repo's own is `source_max_mib:<repo>` (src/build/source-limit.ts sourceLimit). */
+export const SOURCE_MAX_SETTING = "source_max_mib";
+/** How an over-limit refusal names a standalone worker's own cap (src/worker/config.ts maxSourceMb), which no setting write raises. */
+export const WORKER_SOURCE_SETTING = "maxSourceMb in the worker's config";
+/** The label that names both of a repo's source size settings, for a limit that may come from either. */
+export const eitherSourceSetting = (repo: string): string => `${SOURCE_MAX_SETTING} or ${SOURCE_MAX_SETTING}:${repo}`;
+/**
+ * The setting a refusal over a task's own limit names. A coordinator from before `sourceSetting` sends the repo's limit without
+ * saying which setting gives it, so both are named; one that sends no limit either leaves the default, named as the instance's.
+ */
+export const taskSourceSetting = (repo: string, task: { sourceMaxBytes?: number; sourceSetting?: string }): string =>
+  task.sourceSetting ?? (task.sourceMaxBytes === undefined ? SOURCE_MAX_SETTING : eitherSourceSetting(repo));
+/**
+ * The download cap for a source whose tree may hold `maxBytes`: the tarball is gzip, which makes incompressible data slightly
+ * larger than the tar, so the cap leaves 1% over the tree's limit; the unpacked limit is the tree's.
+ */
+export const sourceDownloadCap = (maxBytes: number): number => maxBytes + Math.ceil(maxBytes / 100);
 
 export class TarError extends Error {}
+/**
+ * A source refused for good: the commit cannot be downloaded (HTTP 404 or 410), or its tree breaks the unpack rules or limits.
+ * Another try gets the same answer, unlike a download that failed or came back cut short.
+ */
+export class SourceRefused extends TarError {}
+/** A source refused for its size: the tarball is over the download cap, or its tree over the unpacked limit. */
+export class SourceTooLarge extends SourceRefused {}
+/**
+ * A tree over its unpack limit `limitBytes`: `bytes` of file data counted when the unpack stopped (a lower bound of the tree's
+ * size). The tar's pax and long-name records count toward the limit but not toward `bytes`, which is at or under the limit when
+ * they made the difference. Its message is the plain refusal; sourceFailure words it with the size, the limit and the setting.
+ */
+export class SourceOverLimit extends SourceTooLarge {
+  readonly bytes: number;
+  readonly limitBytes: number;
+  constructor(bytes: number, limitBytes: number) {
+    super("archive too large when unpacked");
+    this.bytes = bytes;
+    this.limitBytes = limitBytes;
+  }
+}
+
+/**
+ * How a SourceRefused message begins when GitHub served no such commit. Anonymous downloads get the same answer for every commit
+ * of a private repository, so only a caller that has asked GitHub itself may read it as the commit being gone.
+ */
+export const SOURCE_MISSING = "source not found";
+/** How a build task's summary begins when its source was refused for good (SourceRefused); any other source failure is "source failed:". */
+export const SOURCE_REFUSED = "source refused:";
+/**
+ * The most a source failure's summary keeps on its way to the task (the coordinator's own bound, src/build/tasks.ts finish): the
+ * setting an over-limit refusal ends with stays whole for the longest repo name.
+ */
+export const SOURCE_SUMMARY_MAX = 500;
+const MIB = 1024 ** 2;
+/**
+ * The size of a tree over its limit, in MiB: the last 0.1 below what was counted, so "more than" it holds also for a tree of
+ * exactly the counted size.
+ */
+const mibBelow = (bytes: number): string => `${Math.floor((Math.max(bytes - 1, 0) / MIB) * 10) / 10}`;
+
+/**
+ * What a build task's unpack over the limit says, worded like the workspace seed's refusal (src/build/source-limit.ts
+ * sourceTooLargeText): a lower bound of the size (the unpack stops at the limit), the limit and the setting that gives it.
+ */
+export const sourceOverLimitText = (repo: string, sha: string, bytes: number, limitBytes: number, setting: string): string =>
+  `the source of ${repo}@${sha.slice(0, 8)} is more than ${mibBelow(bytes)} MiB, over the ${limitBytes / MIB} MiB source size limit (setting ${setting})`;
+
+/**
+ * The size, limit and setting of a refusal sourceOverLimitText wrote (without the SOURCE_REFUSED prefix), else null. `bytes` is
+ * the lower bound it names, and always above the limit.
+ */
+export function parseSourceOverLimit(detail: string): { bytes: number; limitBytes: number; setting: string } | null {
+  const m = /^the source of \S+ is more than ([\d.]+) MiB, over the ([\d.]+) MiB source size limit \(setting ([^()]+)\)$/.exec(detail);
+  if (!m) return null;
+  const limitBytes = Math.round(Number(m[2]) * MIB);
+  return { bytes: Math.max(Math.round(Number(m[1]) * MIB), limitBytes + 1), limitBytes, setting: m[3]! };
+}
+
+/**
+ * A build task's summary for a source that could not be fetched or unpacked. With `at`, a tree over its limit names its size, the
+ * limit and `at.setting` (sourceOverLimitText).
+ */
+export const sourceFailure = (e: unknown, at?: { repo: string; sha: string; setting: string }): string =>
+  e instanceof SourceOverLimit && at ? `${SOURCE_REFUSED} ${sourceOverLimitText(at.repo, at.sha, e.bytes, e.limitBytes, at.setting)}`
+    : `${e instanceof SourceRefused ? SOURCE_REFUSED : "source failed:"} ${(e as Error).message}`;
 
 /** Splits `p` (as written in the archive) into safe components below the root, dropping the first component (the `repo-sha/` prefix of GitHub tarballs). */
 export function safeRelative(p: string, strip: number): string[] | null {
-  if (p.includes("\0")) throw new TarError("NUL in path");
-  if (p.startsWith("/") || /^[A-Za-z]:/.test(p)) throw new TarError(`absolute path: ${p}`);
+  if (p.includes("\0")) throw new SourceRefused("NUL in path");
+  // A drive letter can only be the archive's own prefix directory (stripped below); with nothing stripped `c:notes` is a plain name.
+  if (p.startsWith("/") || (strip > 0 && /^[A-Za-z]:/.test(p))) throw new SourceRefused(`absolute path: ${p}`);
   const parts = p.split("/").filter((s) => s !== "" && s !== ".");
-  if (parts.includes("..")) throw new TarError(`path escapes the tree: ${p}`);
+  if (parts.includes("..")) throw new SourceRefused(`path escapes the tree: ${p}`);
   const rest = parts.slice(strip);
   return rest.length ? rest : null;
 }
@@ -91,8 +180,8 @@ function ensureDir(dest: string, parts: string[]): string {
       mkdirSync(cur, { mode: 0o755 });
       continue;
     }
-    if (st.isSymbolicLink()) throw new TarError(`path passes through a symlink: ${parts.join("/")}`);
-    if (!st.isDirectory()) throw new TarError(`path component is not a directory: ${parts.join("/")}`);
+    if (st.isSymbolicLink()) throw new SourceRefused(`path passes through a symlink: ${parts.join("/")}`);
+    if (!st.isDirectory()) throw new SourceRefused(`path component is not a directory: ${parts.join("/")}`);
   }
   return cur;
 }
@@ -125,6 +214,8 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
   const hardlinks: { path: string; target: string }[] = [];
   const symlinks: { path: string; target: string }[] = [];
   let total = 0;
+  // The part of `total` that is no file data: the pax and long-name records' bodies.
+  let meta = 0;
   let entries = 0;
   let pax: Record<string, string> = {};
   let longName: string | null = null;
@@ -138,9 +229,10 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     const type = String.fromCharCode(h[156] || 0x30);
     const size = octal(h, 124, 12);
     total += size;
-    if (total > limits.maxBytes) throw new TarError("archive too large when unpacked");
-    const padded = Math.ceil(size / 512) * 512;
     const isMeta = type === "x" || type === "g" || type === "L" || type === "K";
+    if (isMeta) meta += size;
+    if (total > limits.maxBytes) throw new SourceOverLimit(total - meta, limits.maxBytes);
+    const padded = Math.ceil(size / 512) * 512;
     if (isMeta && size > 1024 * 1024) throw new TarError("oversized header record");
     let name = cstr(h, 0, 100);
     const prefix = cstr(h, 345, 155);
@@ -163,7 +255,7 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     const psize = pax.size ? Number(pax.size) : size;
     pax = {};
     longName = longLink = null;
-    if (++entries > limits.maxEntries) throw new TarError("too many entries");
+    if (++entries > limits.maxEntries) throw new SourceRefused("too many entries");
     const rel = safeRelative(name, strip);
     const mode = octal(h, 100, 8) & 0o777; // drops setuid, setgid and sticky
     if (type === "5") {
@@ -171,9 +263,9 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     } else if (type === "0" || type === "7") {
       if (psize !== size) {
         total += psize - size;
-        if (total > limits.maxBytes) throw new TarError("archive too large when unpacked");
+        if (total > limits.maxBytes) throw new SourceOverLimit(total - meta, limits.maxBytes);
       }
-      if (!rel) throw new TarError(`file without a path below the root: ${name}`);
+      if (!rel) throw new SourceRefused(`file without a path below the root: ${name}`);
       const full = join(ensureDir(dest, rel.slice(0, -1)), rel[rel.length - 1]!);
       const fd = openSync(full, "w", (mode | 0o600) & 0o777);
       try {
@@ -193,25 +285,25 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
       files.add(rel.join("/"));
       continue;
     } else if (type === "1" || type === "2") {
-      if (!rel) throw new TarError(`link without a path below the root: ${name}`);
+      if (!rel) throw new SourceRefused(`link without a path below the root: ${name}`);
       if (type === "1") {
         const t = safeRelative(linkname, strip);
-        if (!t) throw new TarError(`hardlink target outside the tree: ${linkname}`);
+        if (!t) throw new SourceRefused(`hardlink target outside the tree: ${linkname}`);
         hardlinks.push({ path: rel.join("/"), target: t.join("/") });
       } else {
-        if (linkname.startsWith("/") || linkname.includes("\0")) throw new TarError(`symlink to an absolute path: ${linkname}`);
+        if (linkname.startsWith("/") || linkname.includes("\0")) throw new SourceRefused(`symlink to an absolute path: ${linkname}`);
         const resolved = posix.normalize(posix.join(posix.dirname(rel.join("/")), linkname));
-        if (resolved === ".." || resolved.startsWith("../")) throw new TarError(`symlink escapes the tree: ${name} -> ${linkname}`);
+        if (resolved === ".." || resolved.startsWith("../")) throw new SourceRefused(`symlink escapes the tree: ${name} -> ${linkname}`);
         symlinks.push({ path: rel.join("/"), target: linkname });
       }
     } else {
-      throw new TarError(`unsupported entry type '${type}': ${name}`);
+      throw new SourceRefused(`unsupported entry type '${type}': ${name}`);
     }
     if (padded && !(await r.read(padded))) throw new TarError("truncated archive");
   }
   // Links are created last, so no file is ever written through one.
   for (const l of hardlinks) {
-    if (!files.has(l.target)) throw new TarError(`hardlink target is not a file in the archive: ${l.target}`);
+    if (!files.has(l.target)) throw new SourceRefused(`hardlink target is not a file in the archive: ${l.target}`);
     const lp = l.path.split("/");
     const full = join(ensureDir(dest, lp.slice(0, -1)), lp[lp.length - 1]!);
     linkSync(join(dest, l.target), full);
@@ -222,7 +314,7 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     const full = join(ensureDir(dest, lp.slice(0, -1)), lp[lp.length - 1]!);
     try {
       lstatSync(full);
-      throw new TarError(`symlink replaces an extracted entry: ${l.path}`);
+      throw new SourceRefused(`symlink replaces an extracted entry: ${l.path}`);
     } catch (e) {
       if (e instanceof TarError) throw e;
     }
@@ -244,24 +336,49 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
       }
       continue;
     }
-    if (real !== root && !real.startsWith(root + sep)) throw new TarError(`symlink resolves outside the tree: ${l.path}`);
+    if (real !== root && !real.startsWith(root + sep)) throw new SourceRefused(`symlink resolves outside the tree: ${l.path}`);
   }
   return files.size;
 }
+
+/**
+ * The coordinator's answer to a clone source it did not stream (src/build/clone-source.ts): the HTTP status (0 when no answer came,
+ * or the stream was cut), its error, and `refused` when the source is refused for good: `missing` (GitHub has no such commit; the
+ * error begins SOURCE_MISSING) or `size` (the tree measured `bytes`, over `limitBytes`).
+ */
+export type CloneSourceAnswer = { status: number; error: string; refused?: "missing" | "size"; bytes?: number; limitBytes?: number };
+
+/** The error a clone source the coordinator did not stream ends in, which sourceFailure words as a download's. */
+export function cloneSourceError(a: CloneSourceAnswer): TarError {
+  const error = String(a.error ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
+  if (a.refused === "missing" && error.startsWith(SOURCE_MISSING)) return new SourceRefused(error);
+  if (a.refused === "size" && typeof a.bytes === "number" && typeof a.limitBytes === "number" && a.bytes > a.limitBytes) return new SourceOverLimit(a.bytes, a.limitBytes);
+  return new TarError(`source download failed: ${a.status ? `HTTP ${a.status}: ` : ""}${error || "no answer"}`);
+}
+
+/**
+ * The most bytes a clone source's tar (`git archive`, uncompressed) of a tree within `limits` can take: its file data and, per
+ * entry, a header, its padding and a pax record for a long name.
+ */
+export const cloneTarCap = (limits: ExtractLimits): number => limits.maxBytes + (limits.maxEntries + 2) * 2048;
+
+/** Unpacks a clone source's tar into `dest`: `git archive` writes the tree at the archive's root, so nothing is stripped. */
+export const extractCloneSource = async (src: AsyncIterable<Buffer>, dest: string, limits: ExtractLimits): Promise<number> => await extractTar(src, dest, limits, 0);
 
 /** Downloads `url` without credentials (cap on the compressed size) and unpacks it into `dest`. */
 export async function downloadAndExtract(url: string, dest: string, maxBytes: number, limits = DEFAULT_EXTRACT_LIMITS, fetchImpl: typeof fetch = fetch): Promise<number> {
   const u = new URL(url);
   if (u.protocol !== "https:" && u.protocol !== "http:") throw new TarError("source URL must be http(s)");
   const res = await fetchImpl(u, { redirect: "follow", headers: {}, signal: AbortSignal.timeout(10 * 60_000) });
+  if (res.status === 404 || res.status === 410) throw new SourceRefused(`${SOURCE_MISSING} (HTTP ${res.status})`);
   if (!res.ok || !res.body) throw new TarError(`source download failed: HTTP ${res.status}`);
   const declared = Number(res.headers.get("content-length") ?? 0);
-  if (declared > maxBytes) throw new TarError("source tarball too large");
+  if (declared > maxBytes) throw new SourceTooLarge("source tarball too large");
   let got = 0;
   const capped = (async function* () {
     for await (const c of Readable.fromWeb(res.body as never) as AsyncIterable<Buffer>) {
       got += c.length;
-      if (got > maxBytes) throw new TarError("source tarball too large");
+      if (got > maxBytes) throw new SourceTooLarge("source tarball too large");
       yield c;
     }
   })();

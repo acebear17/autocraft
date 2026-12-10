@@ -45,6 +45,8 @@ export function classifyAsset(fileName: string): AssetClass | null {
     if (n.endsWith("-portable.zip")) return make("portable", "windows");
     if (cli) return make("cli", processor === "universal" ? "macos" : null);
     if (web) return { platform: "web", processor: "any", format: "web" };
+    // Nightly builds ship Windows and macOS as a plain zip ("<app>-<v>-windows-x86_64-nightly.zip").
+    if (platformNamed === "windows" || platformNamed === "macos") return make("portable", null);
     return null;
   }
   if (n.endsWith(".tar.gz")) {

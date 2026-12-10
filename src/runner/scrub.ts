@@ -44,11 +44,28 @@ function looksRandom(v: string): boolean {
   return (v.match(/[A-Za-z][0-9]|[0-9][A-Za-z]/g) ?? []).length >= 3;
 }
 
-// A run that is part of a URL or a path: it has a slash, is followed by a file extension, or sits in a URL.
-function pathLike(text: string, at: number, run: string): boolean {
+// A run that is part of a URL or a path: it has a slash, is followed by a file extension, or sits in a URL. `startOf` gives
+// where the word at an offset begins.
+function pathLike(text: string, at: number, run: string, startOf: (at: number) => number): boolean {
   if (run.includes("/") || /^\.[A-Za-z0-9]{1,10}\b/.test(text.slice(at + run.length))) return true;
-  const start = Math.max(text.lastIndexOf(" ", at), text.lastIndexOf("\n", at), text.lastIndexOf("\t", at)) + 1;
-  return /^[`'"(<\[]*[a-z][a-z0-9+.-]*:\/\//i.test(text.slice(start, at));
+  return /^[`'"(<\[]*[a-z][a-z0-9+.-]*:\/\//i.test(text.slice(startOf(at), at));
+}
+
+/**
+ * Where the word at an offset of `text` begins: after the last space, newline or tab at or before it. Offsets asked in
+ * increasing order (a replace's matches) scan the text once in all; searching back from each would scan a long line once
+ * per run on it.
+ */
+function wordStarts(text: string): (at: number) => number {
+  let scanned = 0, last = -1;
+  return (at) => {
+    if (at < scanned) return Math.max(text.lastIndexOf(" ", at), text.lastIndexOf("\n", at), text.lastIndexOf("\t", at)) + 1;
+    for (; scanned <= at; scanned++) {
+      const c = text.charCodeAt(scanned);
+      if (c === 32 || c === 10 || c === 9) last = scanned;
+    }
+    return last + 1;
+  };
 }
 
 /** Whether `text` holds a credential of a fixed shape (provider token, AWS key id, JWT, PEM private key). */
@@ -80,5 +97,6 @@ export function scrub(text: string): string {
   t = t.replace(AUTH_HEADER, (m, scheme: string, sp: string, v: string) => (looksRandom(v) ? `${scheme}${sp}[hidden]` : m));
   t = t.replace(NAMED, (m, name: string, sep: string, q: string, v: string) => (looksRandom(v) ? `${name}${sep}${q}[hidden]` : m));
   t = t.replace(DOTTED, (m) => (mixed(m) ? "[hidden]" : m));
-  return t.replace(LONG_RANDOM, (m, at: number, all: string) => (/^[0-9a-f]+$/i.test(m) || !mixed(m) || pathLike(all, at, m) ? m : "[hidden]"));
+  let startOf: ((at: number) => number) | null = null;
+  return t.replace(LONG_RANDOM, (m, at: number, all: string) => (/^[0-9a-f]+$/i.test(m) || !mixed(m) || pathLike(all, at, m, (startOf ??= wordStarts(all))) ? m : "[hidden]"));
 }

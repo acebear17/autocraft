@@ -9,7 +9,7 @@ export class LogSink {
   #send: (step: string, chunk: string) => Promise<void>;
   constructor(send: (step: string, chunk: string) => Promise<void>, flushMs = 1000) {
     this.#send = send;
-    this.#timer = setInterval(() => this.flush(), flushMs);
+    this.#timer = setInterval(() => void this.flush(), flushMs);
     this.#timer.unref();
   }
 
@@ -18,7 +18,7 @@ export class LogSink {
     const buf = Buffer.from(text, "utf8");
     if (last && last.step === step) last.buf = Buffer.concat([last.buf, buf]);
     else this.#pending.push({ step, buf });
-    if (this.#pending.reduce((n, p) => n + p.buf.length, 0) >= LIMITS.logChunkBytes) this.flush();
+    if (this.#pending.reduce((n, p) => n + p.buf.length, 0) >= LIMITS.logChunkBytes) void this.flush();
     return Promise.resolve();
   }
 

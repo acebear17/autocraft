@@ -3,35 +3,39 @@
 // session, and records the call in workspace_calls. Output from the pod is untrusted: it is decoded as UTF-8 with
 // replacement and stripped of control characters before it is stored or printed.
 import type { Db } from "../db/index.ts";
-import { BuildError } from "./envs.ts";
-import { KubeError, type ExecOptions, type ExecResult, type KubeApi } from "./kube-api.ts";
-import { ciCheckout, settingsOf } from "./pods.ts";
-import { repoWarmTarget } from "./sizing.ts";
-import { LAYOUT_CI } from "./workspace-layout.ts";
+import { WORKSPACE_SLOTS } from "../db/domains.ts";
+import { domainWrite } from "../db/domain-write.ts";
+import {
+  addWorkspaceCalls, loadCheckpoint, loadEnvs, loadWorkspaces, markCalls, moveWorkspaces, patchWorkspaces, requestWorkspaces, takeCallNumber as nextCallNumber, WorkspaceError,
+  DEFAULT_WORKSPACE_DEADLINE_SEC, LIVE_STATES, POD_STATES, WORKSPACE_STATES,
+} from "../data/build/index.ts";
+import type { WorkspaceRow, WorkspaceStateName } from "../data/build/index.ts";
+import { workspaceFreed } from "./core-events.ts";
+import { BuildError, envSettings } from "./envs.ts";
+import { KubeError, passingStatus, type ExecOptions, type ExecResult, type KubeApi } from "./kube-api.ts";
+import { ciCheckout } from "./pods.ts";
+import { availableToolchains, isRustToolchain, repoToolchain } from "./toolchain-choice.ts";
 import { WS_POD_PATH } from "./workspace.ts";
-import { DEFAULT_WORKSPACE_DEADLINE_SEC, WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspace-pods.ts";
+import { buildReseeds, buildSelector, WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspace-pods.ts";
 
-export const WORKSPACE_STATES = ["requested", "starting", "seeding", "ready", "parked", "ended", "failed"] as const;
-export type WorkspaceStateName = (typeof WORKSPACE_STATES)[number];
-/** A live row owns its volume; one in POD_STATES also owns its pod. */
-export const LIVE_STATES: WorkspaceStateName[] = ["requested", "starting", "seeding", "ready", "parked"];
-export const POD_STATES: WorkspaceStateName[] = ["starting", "seeding", "ready"];
+export { LIVE_STATES, POD_STATES, WORKSPACE_STATES };
+export type { WorkspaceRow, WorkspaceStateName };
+
+/** workspaces.owner of an item session's workspaces: `<prefix> <session id>`. */
+export const ITEM_SESSION_WORKSPACE_OWNER = "item session";
+/** The item session a workspace belongs to, or null for any other owner. */
+export function itemSessionOf(w: { owner: string | null }): number | null {
+  const prefix = `${ITEM_SESSION_WORKSPACE_OWNER} `;
+  const rest = w.owner?.startsWith(prefix) ? w.owner.slice(prefix.length) : "";
+  return /^\d+$/.test(rest) ? Number(rest) : null;
+}
+
 /** Output kept per call, after the helper's own cap. */
 export const MAX_CALL_OUTPUT = 64 * 1024;
 
-const SHA = /^[0-9a-f]{40}$/;
-const REPO = /^[A-Za-z0-9._-]{1,100}$/;
 
-/** Every column but the checkpoint, which only a resume and `workspace show` read. */
-export const WORKSPACE_COLUMNS = [
-  "id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits",
-  "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id",
-  "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit",
-] as const;
-export const getWorkspace = async (db: Db, id: number) => await db.get(db.k.selectFrom("workspaces").select(WORKSPACE_COLUMNS).where("id", "=", id));
-export type WorkspaceRow = NonNullable<Awaited<ReturnType<typeof getWorkspace>>>;
-export const getCheckpoint = async (db: Db, id: number): Promise<Uint8Array | null> =>
-  (await db.get(db.k.selectFrom("workspaces").select(["checkpoint"]).where("id", "=", id)))?.checkpoint ?? null;
+export const getWorkspace = async (db: Db, id: number): Promise<WorkspaceRow | undefined> => (await loadWorkspaces(db, { ids: [id] })).get(id);
+export const getCheckpoint = async (db: Db, id: number): Promise<Uint8Array | null> => await loadCheckpoint(db, id);
 
 /** A running call holds the pod until this long past its own time limit. */
 export const CALL_GRACE_MS = 30_000;
@@ -47,29 +51,24 @@ export const limitsOf = (w: { limits: string }): WorkspaceLimits => {
 
 /** Throws when `envId` is a warm writer environment: it holds the warm store's write credential, which a workspace must never see. */
 export async function refuseWarmWriter(db: Db, envId: string): Promise<void> {
-  const env = await db.get(db.k.selectFrom("build_envs").select(["kind", "settings"]).where("id", "=", envId));
-  if (env?.kind === "kubernetes" && settingsOf(env.settings).warmWriter) throw new BuildError(400, `${envId} is a warm writer environment and takes no workspaces`);
+  const env = (await loadEnvs(db, { ids: [envId] }))[0];
+  if (env?.kind === "kubernetes" && envSettings(env).warmWriter) throw new BuildError(400, `${envId} is a warm writer environment and takes no workspaces`);
 }
 
 export type WorkspaceRequest = { repo: string; baseSha: string; envId: string; app?: string | null; limits?: Partial<WorkspaceLimits>; owner: string | null };
 
+/** Maps the data module's refusals to the status errors the API answers with. */
+const mapped = (e: unknown): never => {
+  throw e instanceof WorkspaceError ? new BuildError(e.status, e.message) : e;
+};
+
 /** Records a `requested` workspace; the launcher creates its volume and pod when the environment has a free slot. */
 export async function createWorkspace(db: Db, r: WorkspaceRequest, now = Date.now()): Promise<number> {
-  if (!REPO.test(r.repo)) throw new BuildError(400, "repo must be a repository name");
-  if (!SHA.test(r.baseSha)) throw new BuildError(400, "the base must be a full 40-character commit sha");
-  const env = await db.get(db.k.selectFrom("build_envs").select(["kind"]).where("id", "=", r.envId));
-  if (env?.kind !== "kubernetes") throw new BuildError(400, `${r.envId} is not a kubernetes environment`);
-  await refuseWarmWriter(db, r.envId);
-  const deadlineSec = r.limits?.deadlineSec ?? DEFAULT_WORKSPACE_DEADLINE_SEC;
-  if (!Number.isInteger(deadlineSec) || deadlineSec < 300 || deadlineSec > 24 * 3600) throw new BuildError(400, "deadlineSec must be 300 to 86400");
-  const at = new Date(now).toISOString();
-  // A repository with a warm target works at the CI paths, so its builds reuse the node's warm version (workspace-layout.ts).
-  const layout = ciCheckout(r.repo) && await repoWarmTarget(db, r.repo) !== "none" ? LAYOUT_CI : 1;
-  const row = await db.get(db.k.insertInto("workspaces").values({
-    repo: r.repo, base_sha: r.baseSha, app: r.app ?? null, env_id: r.envId, state: "requested", state_at: at, limits: JSON.stringify({ deadlineSec }),
-    owner: r.owner, created_at: at, updated_at: at, layout,
-  }).returning("id"));
-  return Number(row!.id);
+  // A Rust repository with a warm target works at the CI paths, so its builds reuse the node's warm version (workspace-layout.ts).
+  const { toolchain } = await repoToolchain(db, r.repo, await availableToolchains(db, r.envId));
+  const ci = isRustToolchain(toolchain) && ciCheckout(r.repo) !== null;
+  const ids = await requestWorkspaces(db, [{ repo: r.repo, baseSha: r.baseSha, envId: r.envId, app: r.app, limits: r.limits, owner: r.owner, ciCheckout: ci, toolchain }], new Date(now).toISOString()).catch(mapped);
+  return ids[0]!;
 }
 
 /**
@@ -77,11 +76,7 @@ export async function createWorkspace(db: Db, r: WorkspaceRequest, now = Date.no
  * end got there first), so a step that ran in the background never revives a row that ended meanwhile.
  */
 export async function moveWorkspace(db: Db, id: number, from: WorkspaceStateName[], to: WorkspaceStateName, set: Partial<Omit<WorkspaceRow, "id" | "state">> = {}, now = Date.now()): Promise<boolean> {
-  const at = new Date(now).toISOString();
-  const r = await db.run(db.k.updateTable("workspaces")
-    .set({ ...set, state: to, state_at: at, updated_at: at, ...(to === "ended" || to === "failed" ? { ended_at: at } : {}) })
-    .where("id", "=", id).where("state", "in", from));
-  return r.changes > 0;
+  return (await moveWorkspaces(db, [{ id, from, to, set }], new Date(now).toISOString())).has(id);
 }
 
 /** Failed resumes after which a parked workspace stays parked, with its volume and checkpoint, until someone looks at it. */
@@ -97,13 +92,85 @@ export async function resumeWorkspace(db: Db, id: number, now = Date.now()): Pro
   if (!w) return false;
   if (w.state !== "parked") return POD_STATES.includes(w.state as WorkspaceStateName) || w.state === "requested";
   if (w.resume_tries >= RESUME_TRIES) return false;
-  if (await moveWorkspace(db, id, ["parked"], "requested", { create_tries: 0, ...(w.pvc ? {} : { node: null }) }, now)) return true;
+  // `requested` takes a slot: the move is a slot claim, under the workspace slots' domain as every claim of a slot is.
+  if (await domainWrite(db, [WORKSPACE_SLOTS], "the workspace slots", () => moveWorkspace(db, id, ["parked"], "requested", { create_tries: 0, ...(w.pvc ? {} : { node: null }) }, now))) return true;
   return await resumeWorkspace(db, id, now);
 }
 
-/** Ends a live workspace; the launcher's next pass deletes its pod and volume. */
+/** Ends a live workspace; the launcher's next pass deletes its pod and volume. One that held a slot, or a parked one, sends the capacity re-check. */
 export async function endWorkspace(db: Db, id: number, now = Date.now()): Promise<boolean> {
-  return await moveWorkspace(db, id, LIVE_STATES, "ended", {}, now);
+  if (await moveWorkspace(db, id, POD_STATES, "ended", {}, now)) {
+    await workspaceFreed(db);
+    return true;
+  }
+  // A parked row frees a slot too when the claim counted it as about to resume (src/item/facts.ts resumingParked): the items it refused check again.
+  if (await moveWorkspace(db, id, ["parked"], "ended", {}, now)) {
+    await workspaceFreed(db);
+    return true;
+  }
+  return await moveWorkspace(db, id, LIVE_STATES.filter((s) => !POD_STATES.includes(s) && s !== "parked"), "ended", {}, now);
+}
+
+/** What a reseed did: the new base commit, or why not. `outdated`: the pod's helper has no `reseed` (an older image made it). */
+export type ReseedResult = { ok: true; baseCommit: string } | { ok: false; outdated: boolean; reason: string };
+
+/**
+ * Replaces a ready workspace's tree with `sha`'s (`ws reseed`, fed the commit's tar from `src`), dropping the tree's changes, and
+ * moves the row to it: base_sha, base_commit, no checkpoint (the old one was against the old tree), and restored `reseed` with its
+ * time, which a checkpoint read before it compares against. Throws when the pod check fails or the exec never started.
+ */
+export async function reseedWorkspace(db: Db, api: KubeApi, id: number, sha: string, src: { bytes: number; open: () => AsyncIterable<Buffer> }, timeoutMs: number, now = Date.now): Promise<ReseedResult> {
+  const busy = await stopBuildPods(db, api, id, now);
+  if (busy) return { ok: false, outdated: false, reason: busy };
+  const r = await execWs(db, api, id, ["reseed"], { tool: "seed", args: { reseed: sha, bytes: src.bytes }, stdin: src.open(), timeoutMs, touch: true }, now);
+  const h = r.header;
+  if (h?.kind === "error") return { ok: false, outdated: h.code === "usage" && /^unknown subcommand/.test(h.message), reason: `ws reseed: ${describeHeader(h)}` };
+  const commit = h?.kind === "ok" ? h.fields[0] ?? "" : "";
+  if (!/^[0-9a-f]{40}$/.test(commit)) return { ok: false, outdated: false, reason: `ws reseed: ${r.error ?? describeHeader(h)}${r.stderr ? `: ${r.stderr.trim().split("\n").pop()}` : ""}` };
+  const at = new Date(now()).toISOString();
+  const moved = await patchWorkspaces(db, [{ id, whereState: ["ready"], set: { base_sha: sha, base_commit: commit, checkpoint: null, checkpoint_at: null, checkpoint_error: null, error: null, restored: "reseed", restored_at: at, updated_at: at } }]);
+  return moved ? { ok: true, baseCommit: commit } : { ok: false, outdated: false, reason: `workspace ${id} left ready during the reseed` };
+}
+
+/** How long a reseed waits for the workspace's build pods to be gone. */
+const BUILD_PODS_GONE_MS = 60_000;
+
+/**
+ * Deletes the workspace's build pods (src/build/workspace-build.ts) at once and waits until they are gone: the commands they run
+ * work on a tree that is about to go. Null, or why they are not gone.
+ */
+async function stopBuildPods(db: Db, api: KubeApi, id: number, now: () => number): Promise<string | null> {
+  const row = await getWorkspace(db, id);
+  if (!row) return null;
+  const ns = envSettings((await loadEnvs(db, { ids: [row.env_id] }))[0] ?? { settings: null }).namespace;
+  buildReseeds.set(id, (buildReseeds.get(id) ?? 0) + 1);
+  const until = now() + BUILD_PODS_GONE_MS;
+  for (;;) {
+    const pods = await api.listPods(ns, buildSelector(id));
+    if (!pods.length) return null;
+    if (now() > until) return `the workspace's build pod ${pods[0]!.metadata.name} was not gone within ${BUILD_PODS_GONE_MS / 1000} s`;
+    // One second of grace, not a force delete: the pod object stays until its containers have stopped, so its absence proves it.
+    for (const p of pods) if (!p.metadata.deletionTimestamp) await api.deletePod(ns, p.metadata.name, { graceSec: 1 }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
+/**
+ * Parks a ready workspace now, without waiting for its idle time: the row goes to parked and the pod is deleted, the volume kept.
+ * No checkpoint is taken and the stored one is dropped: work a fix session must keep is stored with its step, so a workspace rebuilt
+ * from no volume holds the clean base commit (restored `empty`), and a reseed or a restore starts every step's tree anew. False
+ * when it was not ready.
+ */
+export async function parkWorkspace(db: Db, api: KubeApi, id: number, now = Date.now()): Promise<boolean> {
+  const w = await getWorkspace(db, id);
+  if (w?.state !== "ready") return false;
+  if (!await moveWorkspace(db, id, ["ready"], "parked", { pod: null, checkpoint: null, checkpoint_at: null }, now)) return false;
+  if (w.pod) {
+    const env = (await loadEnvs(db, { ids: [w.env_id] }))[0];
+    await api.deletePod(envSettings(env ?? { settings: null }).namespace, w.pod).catch(() => {});
+  }
+  await workspaceFreed(db);
+  return true;
 }
 
 // ---- the helper's output -------------------------------------------------------
@@ -147,31 +214,132 @@ export function capJson(v: unknown, depth = 0): unknown {
 
 // ---- exec ----------------------------------------------------------------------
 
+/**
+ * A failure of a workspace's infrastructure, not of what runs in it: the workspace or its pod is gone or not running (but not killed by
+ * its own workload, such as out of memory), or the exec connection to the pod failed before the command's exit status
+ * (ExecResult.transport). Steps read it as no try of their own work (src/github/push-error.ts infraOf).
+ */
+export class WorkspaceInfraError extends BuildError {
+  constructor(status: number, message: string) {
+    super(status, message);
+    // src/effects/infra.ts infraLayerOf reads the workspace layer by this name, without loading this module.
+    this.name = "WorkspaceInfraError";
+  }
+}
+
+/** Whether `e` is the workspace's infrastructure failing (WorkspaceInfraError, or a cluster API call that failed in a way that passes). */
+export const isWorkspaceInfra = (e: unknown): boolean => e instanceof WorkspaceInfraError || (e instanceof KubeError && passingStatus(e.status));
+
 /** The namespace and pod of a workspace whose pod is up, after checking that the pod labelled with its id is the one the row names. */
 export async function workspacePod(db: Db, api: KubeApi, id: number): Promise<{ ns: string; pod: string; row: WorkspaceRow }> {
   const row = await getWorkspace(db, id);
-  if (!row) throw new BuildError(404, `no workspace ${id}`);
-  if ((row.state !== "seeding" && row.state !== "ready") || !row.pod) throw new BuildError(409, `workspace ${id} is ${row.state}, with no pod to run in`);
-  const env = await db.get(db.k.selectFrom("build_envs").select(["settings"]).where("id", "=", row.env_id));
-  const ns = settingsOf(env?.settings ?? null).namespace;
+  if (!row) throw new WorkspaceInfraError(404, `no workspace ${id}`);
+  if ((row.state !== "seeding" && row.state !== "ready") || !row.pod) throw new WorkspaceInfraError(409, `workspace ${id} is ${row.state}, with no pod to run in`);
+  const env = (await loadEnvs(db, { ids: [row.env_id] }))[0];
+  const ns = envSettings(env ?? { settings: null }).namespace;
   // An earlier pod of the workspace may still be shutting down (a resume while its node is gone); it never runs anything.
   const pods = (await api.listPods(ns, workspaceSelector(id))).filter((p) => !p.metadata.deletionTimestamp);
   const pod = pods.find((p) => p.metadata.name === row.pod);
   if (pods.length !== 1 || !pod || pod.metadata.labels?.["craft.build/workspace"] !== String(id)) {
     throw new BuildError(409, `workspace ${id}: the pod labelled with its id is not ${row.pod}`);
   }
-  if (pod.status?.phase !== "Running") throw new BuildError(409, `workspace ${id}: its pod is not running`);
+  if (pod.status?.phase !== "Running") {
+    const oom = [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])].some((s) => s.state?.terminated?.reason === "OOMKilled");
+    if (oom) throw new BuildError(409, `workspace ${id}: its pod ran out of memory (OOMKilled)`);
+    // An eviction for the node's memory or disk is the workload's own, as an OOM kill is: a retry would meet it again.
+    if (pod.status?.reason === "Evicted") throw new BuildError(409, `workspace ${id}: its pod was evicted${pod.status.message ? ` (${pod.status.message.slice(0, 200)})` : ""}`);
+    throw new WorkspaceInfraError(409, `workspace ${id}: its pod is not running`);
+  }
   return { ns, pod: row.pod, row };
+}
+
+/**
+ * Runs argv in the workspace container of a pod. An exec whose connection failed in a way that passes (it did not connect or answer in
+ * time, a 5xx from the API server or its dial to the node) never ran the command: the workspace layer's failure. A refusal (403, 404)
+ * stays the cluster API's error.
+ */
+async function podExec(api: KubeApi, ns: string, pod: string, argv: string[], opts: ExecOptions): Promise<ExecResult> {
+  try {
+    return await api.exec(ns, pod, WS_CONTAINER, argv, opts);
+  } catch (e) {
+    throw e instanceof KubeError && passingStatus(e.status) ? new WorkspaceInfraError(e.status, e.message) : e;
+  }
+}
+
+/**
+ * How long a session tool call's exec into the workspace pod may take to start: the pod check and the exec connection's upgrade.
+ * Past it, the exec is tried once more on a fresh connection (startedHelper). An object so tests can lower it.
+ */
+export const EXEC_START = { ms: 30_000 };
+
+/** A session tool call's exec into the workspace pod that did not start in either of its two tries (startedHelper): the cluster's exec failed. */
+export class ExecStartError extends WorkspaceInfraError {
+  constructor(reason: string) {
+    super(504, `workspace exec could not start: ${reason}`);
+  }
+}
+
+/** One try of an exec that never started, which a second try may get past: the reason, kept apart from the errors that are not retried. */
+class StartFailed extends Error {}
+
+/** `p`, or a StartFailed with `what` once `ms` have passed; `p`'s own failure later is dropped. */
+async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new StartFailed(`${what} took longer than ${Math.round(ms / 1000)} s`)), Math.max(0, ms)); });
+  void p.catch(() => { /* answered by the race */ });
+  try {
+    return await Promise.race([p, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A helper call's outcome from startedHelper; `retried`: it ran on the second try, after the first did not start in time. */
+export type StartedRaw = WsRaw & { retried?: true };
+
+/** A failure of the cluster API or of the connection to the pod that passes: a try that never started. */
+const startFailed = (e: unknown): never => {
+  throw e instanceof KubeError && passingStatus(e.status) ? new StartFailed(e.message) : e;
+};
+
+/**
+ * Runs `ws <argv>` in the workspace's pod as execHelper does, for a session tool call, with a start deadline: the pod check and
+ * the exec connection together get EXEC_START.ms. A try that did not start in time (the deadline passed, or the cluster API or
+ * the connection to the pod failed in a way that passes) is tried once more on a fresh connection, with the same argv; when
+ * that one does not start either, ExecStartError. A refusal (403, 404) and a pod that is not up are not tried again.
+ */
+export async function startedHelper(db: Db, api: KubeApi, id: number, argv: string[], opts: ExecOptions): Promise<StartedRaw> {
+  let first: string | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const until = Date.now() + EXEC_START.ms;
+    try {
+      const { ns, pod } = await within(workspacePod(db, api, id).catch(startFailed), until - Date.now(), "the pod check");
+      // The upgrade's own limit is what is left of the start deadline; the connection is a new one on each try (wsConnect, agent: false).
+      const r = await api.exec(ns, pod, WS_CONTAINER, [WS_POD_PATH, ...argv], { ...opts, connectTimeoutMs: Math.max(1, until - Date.now()) }).catch(startFailed);
+      return {
+        ...splitHeader(r.stdout), stderr: cleanOutput(r.stderr).slice(0, 8192), truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}),
+        ...(r.transport ? { transport: r.transport } : {}), ...(attempt > 0 ? { retried: true as const } : {}),
+      };
+    } catch (e) {
+      if (!(e instanceof StartFailed)) throw e;
+      if (first === null) {
+        first = e.message;
+        continue;
+      }
+      throw new ExecStartError(cleanOutput(Buffer.from(e.message === first ? e.message : `${e.message} (first try: ${first})`)).slice(0, 500));
+    }
+  }
+  throw new ExecStartError(first ?? "no try started");
 }
 
 /** Runs fixed argv in a workspace's pod, after the pod check. For AutoCraft's own commands; session input goes through execWs. */
 export async function execInWorkspace(db: Db, api: KubeApi, id: number, argv: string[], opts: ExecOptions): Promise<ExecResult> {
   const { ns, pod } = await workspacePod(db, api, id);
-  return await api.exec(ns, pod, WS_CONTAINER, argv, opts);
+  return await podExec(api, ns, pod, argv, opts);
 }
 
 /** One helper call's raw outcome: the parsed first line and the bytes after it, uncleaned (file content, images). */
-export type WsRaw = { header: WsHeader | null; body: Buffer; stderr: string; truncated: boolean; error?: string };
+export type WsRaw = { header: WsHeader | null; body: Buffer; stderr: string; truncated: boolean; error?: string; transport?: true };
 
 /** Splits the helper's stdout into its header line and the raw bytes after it. */
 export function splitHeader(stdout: Buffer): { header: WsHeader | null; body: Buffer } {
@@ -186,16 +354,12 @@ export function splitHeader(stdout: Buffer): { header: WsHeader | null; body: Bu
  */
 export async function execHelper(db: Db, api: KubeApi, id: number, argv: string[], opts: ExecOptions, at?: { ns: string; pod: string }): Promise<WsRaw> {
   const { ns, pod } = at ?? await workspacePod(db, api, id);
-  const r = await api.exec(ns, pod, WS_CONTAINER, [WS_POD_PATH, ...argv], opts);
-  return { ...splitHeader(r.stdout), stderr: cleanOutput(r.stderr).slice(0, 8192), truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}) };
+  const r = await podExec(api, ns, pod, [WS_POD_PATH, ...argv], opts);
+  return { ...splitHeader(r.stdout), stderr: cleanOutput(r.stderr).slice(0, 8192), truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.transport ? { transport: r.transport } : {}) };
 }
 
 /** Takes the workspace's next `ws run` call number. */
-export async function takeCallNumber(db: Db, id: number): Promise<number> {
-  const r = await db.get(db.k.updateTable("workspaces").set((eb) => ({ next_call: eb("next_call", "+", 1) })).where("id", "=", id).returning("next_call"));
-  if (!r) throw new BuildError(404, `no workspace ${id}`);
-  return Number(r.next_call) - 1;
-}
+export const takeCallNumber = async (db: Db, id: number): Promise<number> => await nextCallNumber(db, id).catch(mapped);
 
 export type WsCallOptions = {
   /** What the call is for: a session tool name, or the launcher's `seed` and `checkpoint`. */
@@ -209,7 +373,7 @@ export type WsCallOptions = {
   /** Counts as activity: the workspace is not parked for 30 min after it. The launcher's own calls do not count. */
   touch?: boolean;
 };
-export type WsCallResult = { callId: number; n: number | null; header: WsHeader | null; output: string; stderr: string; error?: string; truncated: boolean };
+export type WsCallResult = { callId: number; n: number | null; header: WsHeader | null; output: string; stderr: string; error?: string; truncated: boolean; transport?: true };
 
 /**
  * Runs `ws <argv>` in the workspace's pod and records it. For `run`, the call number is taken from the row's counter and
@@ -225,17 +389,16 @@ export async function execWs(db: Db, api: KubeApi, id: number, argv: string[], o
   const deadline = new Date(now() + o.timeoutMs + CALL_GRACE_MS).toISOString();
   let callId = o.row;
   if (callId === undefined) {
-    const r = await db.get(db.k.insertInto("workspace_calls").values({ workspace_id: id, n, tool: o.tool, args, state: "running", created_at: iso(), started_at: iso(), deadline_at: deadline }).returning("id"));
-    callId = Number(r!.id);
+    callId = (await addWorkspaceCalls(db, [{ workspace_id: id, n, tool: o.tool, args, state: "running", result: null, created_at: iso(), started_at: iso(), deadline_at: deadline, finished_at: null, run_id: null }]))[0]!;
   } else {
-    await db.run(db.k.updateTable("workspace_calls").set({ n, state: "running", started_at: iso(), deadline_at: deadline }).where("id", "=", callId).where("workspace_id", "=", id));
+    await markCalls(db, [{ id: callId, set: { n, state: "running", started_at: iso(), deadline_at: deadline } }]);
   }
   const touch = async () => {
-    if (o.touch) await db.run(db.k.updateTable("workspaces").set({ last_call_at: iso(), updated_at: iso() }).where("id", "=", id));
+    if (o.touch) await patchWorkspaces(db, [{ id, set: { last_call_at: iso(), updated_at: iso() } }]);
   };
   await touch();
   const finish = async (state: "done" | "failed", result: object) => {
-    await db.run(db.k.updateTable("workspace_calls").set({ state, result: JSON.stringify(result), finished_at: iso() }).where("id", "=", callId!));
+    await markCalls(db, [{ id: callId!, set: { state, result: JSON.stringify(result), finished_at: iso() } }]);
     await touch();
   };
   let r: WsRaw;
@@ -248,7 +411,7 @@ export async function execWs(db: Db, api: KubeApi, id: number, argv: string[], o
   const header = r.header;
   const out: WsCallResult = {
     callId, n, header, output: cleanOutput(r.body).slice(0, MAX_CALL_OUTPUT), stderr: r.stderr,
-    truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}),
+    truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.transport ? { transport: r.transport } : {}),
   };
   await finish(header && header.kind !== "error" && r.error === undefined ? "done" : "failed",
     { header, output: out.output, ...(out.stderr ? { stderr: out.stderr } : {}), ...(r.error ? { error: r.error } : {}), ...(r.truncated ? { truncated: true } : {}) });

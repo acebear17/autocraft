@@ -1,17 +1,10 @@
-// Liveness and readiness probes for the dashboard and the runner. No auth and no data in the answer.
+// Liveness and readiness probes for the dashboard and the runner. No auth and no data in the probe answers. The listener can also
+// serve extra routes (the job worker's /metrics): those are unauthenticated too and may carry counts, so expose the port with that in mind.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { parseListen } from "./dash/server/config.ts";
-import type { Db } from "./db/index.ts";
+import { pingDb } from "./data/control/index.ts";
 
-/** True when the database answers a trivial query. */
-export async function dbReady(db: Db): Promise<boolean> {
-  try {
-    await db.get(db.k.selectNoFrom((eb) => eb.lit(1).as("one")));
-    return true;
-  } catch {
-    return false;
-  }
-}
+export const dbReady = pingDb;
 
 /** Headers every probe answer carries: no sniffing, no framing, no loading of anything. */
 export const PROBE_HEADERS = { "x-content-type-options": "nosniff", "x-frame-options": "DENY", "content-security-policy": "default-src 'none'" };
@@ -27,11 +20,14 @@ export async function serveHealth(req: IncomingMessage, res: ServerResponse, rea
   return true;
 }
 
-/** A listener that serves only the probes (AUTOCRAFT_HEALTH_LISTEN, host:port). */
-export async function startHealthServer(listen: string, ready: () => Promise<boolean>, state?: () => string): Promise<{ url: string; close: () => Promise<void> }> {
+/**
+ * A listener that serves only the probes (AUTOCRAFT_HEALTH_LISTEN, host:port), and `extra`'s routes: it is tried on each other
+ * request and answers true when it served it.
+ */
+export async function startHealthServer(listen: string, ready: () => Promise<boolean>, state?: () => string, extra?: (req: IncomingMessage, res: ServerResponse) => Promise<boolean>): Promise<{ url: string; close: () => Promise<void> }> {
   const { host, port } = parseListen(listen);
   const server: Server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000, maxHeaderSize: 4 * 1024 }, (req, res) => {
-    void serveHealth(req, res, ready, state).then((served) => {
+    void serveHealth(req, res, ready, state).then(async (served) => served || (extra ? await extra(req, res) : false)).then((served) => {
       if (served) return;
       res.writeHead(404, { ...PROBE_HEADERS, "content-type": "text/plain; charset=utf-8" });
       res.end("not found\n");

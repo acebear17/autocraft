@@ -1,77 +1,24 @@
-// The user lane: a merge or a close that carries out a person's answer is made as that person, with their GitHub App
-// user token (src/github/vault.ts), never as the box account or the app (`actsAsPerson` in identity.ts). Every other
-// write of the same answer, the comment before a close included, is the app's and needs no lane. The lane applies while
-// the GitHub identity is `app`; under `box` nothing here runs and the box account writes as before.
+// The user lane: a merge or a close that carries out a person's command is made as that person, with their GitHub App
+// user token (src/github/vault.ts), never as the box account or the app. Every other write of the same command, the comment
+// before a close included, is the app's and needs no lane. The lane applies while the GitHub identity is `app`; under `box`
+// nothing here runs and the box account writes as before.
 //
-// A decision with a merge or close whose person has no usable token, or no write access on the repo, does not fail: it waits
-// (`decisions.exec_state` waiting-token / waiting-permission, with a plain reason) and runs again after that operator
-// signs in or authorizes again, or when someone presses Retry.
+// A person action (`workflow_actions`: a close or a merge made as someone) whose person has no usable token, or no write access
+// on the repo, does not fail: it waits (state waiting-token / waiting-permission, with a plain reason) and runs again after that
+// person signs in or authorizes again, or when someone presses Retry.
 import { statSync } from "node:fs";
 import { AppError, call, GITHUB_API } from "./app.ts";
-import { identityOfDecision, githubIdentity } from "./identity.ts";
+import { githubIdentity } from "./identity.ts";
 import { openVault, type Vault } from "./vault.ts";
 import { envVar } from "../env.ts";
 import { appChildEnv } from "./install-token.ts";
-import { exec as defaultExec, type Exec } from "../fixup/git.ts";
+import { exec as defaultExec, type Exec } from "./git.ts";
 import { Client, GithubError, Transient, type Querier } from "../mirror.ts";
 import { slugOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
-import * as kx from "../db/kx.ts";
-
-export type ExecState = "pending" | "waiting-token" | "waiting-permission" | "done" | "failed";
-export const WAITING: readonly ExecState[] = ["waiting-token", "waiting-permission"];
 
 export const SIGN_IN_REASON = "Sign in to let AutoCraft finish this as you";
 export const noWriteReason = (repo: string): string => `You have no write access to ${slugOf(repo)}`;
-
-/** Sets the state shown on the decision. Writes nothing when it is already that, so the planner is not woken for nothing. */
-export async function setExecState(db: Db, id: string, state: ExecState, reason: string | null = null): Promise<void> {
-  await db.run(db.k.updateTable("main.decisions").set({ exec_state: state, exec_reason: reason }).where("id", "=", id)
-    .where("exec_state", "is distinct from", "disputed")
-    .where((eb) => eb.or([eb("exec_state", "is distinct from", state), eb("exec_reason", "is distinct from", reason)])));
-}
-
-/** Decisions the pipeline applied are done. */
-export async function markExecDone(db: Db): Promise<void> {
-  await db.run(db.k.updateTable("main.decisions").set({ exec_state: "done", exec_reason: null })
-    .where("applied_at", "is not", null).where("exec_state", "is not", null).where("exec_state", "<>", "done"));
-}
-
-/**
- * Sets a decision answered under an app repo to pending, or to waiting-token when its operator has no stored token set
- * (a database read only: the network checks happen when the write runs).
- */
-export async function initExecState(db: Db, id: string): Promise<void> {
-  const d = await db.get(db.k.selectFrom("main.decisions").select(["repo", "answered_by"]).where("id", "=", id)
-    .where("answer", "is not", null).where("applied_at", "is", null));
-  if (!d?.repo || !d.answered_by || await githubIdentity(db) !== "app") return;
-  const has = await db.get(db.k.selectFrom("main.user_tokens").select("login").where("login", "=", d.answered_by).where("status", "=", "ok"));
-  if (has) await setExecState(db, id, "pending");
-  else await setExecState(db, id, "waiting-token", SIGN_IN_REASON);
-}
-
-/** Puts the waiting (and, for one decision, failed) decisions back to pending so the stages take them up again. Returns how many changed. */
-export async function retryWaiting(db: Db, login?: string): Promise<number> {
-  const r = await db.run(db.k.updateTable("main.decisions").set({ exec_state: "pending", exec_reason: null })
-    .where("exec_state", "in", ["waiting-token", "waiting-permission"]).where("applied_at", "is", null).where("answer", "is not", null)
-    .$if(login != null, (q) => q.where((eb) => kx.ciEq(db, "answered_by", eb.val(login!)))));
-  return Number(r.changes);
-}
-
-/** Act's tries of a decision start again: a target it stopped after repeated failures is planned once more. Used when the answer is undone, given again, kept after a dispute, or retried. */
-export async function resetActTries(db: Db, id: string): Promise<void> {
-  await db.run(db.k.updateTable("main.actions")
-    .set((eb) => ({ state: eb.case().when("state", "=", "stopped").then("failed").else(eb.ref("state")).end(), attempts: 0 }))
-    .where("decision_id", "=", id).where("state", "in", ["stopped", "failed"]));
-}
-
-export async function retryDecision(db: Db, id: string): Promise<boolean> {
-  const r = await db.run(db.k.updateTable("main.decisions").set({ exec_state: "pending", exec_reason: null })
-    .where("id", "=", id).where("exec_state", "in", ["waiting-token", "waiting-permission", "failed"])
-    .where("applied_at", "is", null).where("answer", "is not", null));
-  if (Number(r.changes) > 0) await resetActTries(db, id);
-  return Number(r.changes) > 0;
-}
 
 // ---- the lane ----------------------------------------------------------------------
 
@@ -171,39 +118,11 @@ export async function resolveLane(deps: LaneDeps, login: string, repos: string[]
   }
 }
 
-const NOT_APP_REASON = "This answer was given by a maintainer and can only be carried out as that person: the repo does not use the app identity";
-const answeredByMaintainer = async (db: Db, decisionId: string): Promise<boolean> =>
-  !!await db.get(db.k.selectFrom("main.decisions as d").innerJoin("main.access as a", "a.login", "d.answered_by").select("d.id")
-    .where("d.id", "=", decisionId).where("a.role", "=", "maintainer"));
-
-/**
- * The lane for the operator who answered `decisionId`, or null when every repo is on the box account (`legacy`): the
- * caller then uses its own transports and nothing changes. Only the repos on `app` are checked.
- */
-export async function laneForDecision(db: Db, deps: LaneDeps | undefined, decisionId: string, repos: string[]): Promise<LaneResult | null> {
-  const app = (await githubIdentity(db) === "app" ? repos : []);
-  // A maintainer's answer is never carried out by the box account: a repo off the app identity refuses the write.
-  if (app.length < repos.length && await answeredByMaintainer(db, decisionId)) return { state: "waiting-permission", reason: NOT_APP_REASON };
-  if (!app.length) return null;
-  // A decision that waits stays put until its operator signs in or someone retries it: no network call per run.
-  const row = await db.get(db.k.selectFrom("main.decisions").select(["exec_state", "exec_reason"]).where("id", "=", decisionId));
-  if (row && (row.exec_state === "waiting-token" || row.exec_state === "waiting-permission")) return { state: row.exec_state, reason: row.exec_reason ?? SIGN_IN_REASON };
-  const who = await identityOfDecision(db, decisionId);
-  if (who === "app") return { state: "waiting-token", reason: SIGN_IN_REASON };
-  return resolveLane(deps ?? await defaultLaneDeps(db), who.slice("user:".length), app);
-}
 
 /** The lane for an operator acting right now (a conversation card), or null when every repo is on the box account. */
 export async function laneForOperator(db: Db, deps: LaneDeps | undefined, login: string, repos: string[]): Promise<LaneResult | null> {
   const app = (await githubIdentity(db) === "app" ? repos : []);
   return app.length ? resolveLane(deps ?? await defaultLaneDeps(db), login, app) : null;
-}
-
-/** A decision that waits for its operator's token or access, or whose answer is disputed: the stages leave it out of their work until it is retried or the dispute is settled. */
-export async function isWaiting(db: Db, decisionId: string | null | undefined): Promise<boolean> {
-  if (!decisionId) return false;
-  const r = await db.get(db.k.selectFrom("main.decisions").select("exec_state").where("id", "=", decisionId));
-  return r?.exec_state === "waiting-token" || r?.exec_state === "waiting-permission" || r?.exec_state === "disputed";
 }
 
 /**

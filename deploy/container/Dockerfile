@@ -5,18 +5,30 @@
 # backup | any `autocraft` subcommand).
 #
 # Build from the repository root:  docker build -f deploy/container/Dockerfile -t autocraft .
+# (add --build-arg PREVIOUS_IMAGE=no-previous-image without access to the published image, see PREVIOUS_IMAGE;
+# --build-arg BRANDING=neutral builds a dashboard without the ArtCraft marks, see BRANDING)
 #
 # Bases are Docker Hardened Images for Node 26 on Debian 13. The dev variant is
 # the toolchain (bash, apt, npm) and only ever appears in the build stages; the
 # production stage is the runtime variant, which ships nothing but Node and has no
 # shell to install anything with. That is why everything the process needs is
 # assembled in a rootfs by the `tools` stage and copied in as files.
+# `build-push.sh --standalone` swaps both for the publicly pullable Node 26 images
+# on Debian 13 (docker.io/library/node, trixie and trixie-slim), which need no
+# registry login; the same rootfs is copied over the slim runtime base.
 ARG NODE_DEV_IMAGE=dhi.io/node:26-debian-dev@sha256:5101bfdf585a219118dbd5c3ed6554d778e95ff1b9d83aad6da1ebb87f26e3fc
 ARG NODE_RUNTIME_IMAGE=dhi.io/node:26@sha256:de8059011a5c409edeb514882b1f7093b8f0610bb3ca582c5470cec9106f6056
+# The last published image of this one, whose dashboard assets the new image
+# keeps serving: the published `main` tag (CI logs in to ghcr before building).
+# A build without access to it, or the first build of a new registry, passes
+# --build-arg PREVIOUS_IMAGE=no-previous-image, an empty stand-in that carries
+# nothing.
+ARG PREVIOUS_IMAGE=ghcr.io/storytold/autocraft:main
 
 # Layer order: every dependency install is keyed on lockfiles only, and the
 # source trees (src, web, worker, docs, scripts) are copied after them, so a
-# source-only commit reruns nothing but the web bundle and the final copies.
+# source-only commit reruns nothing but the web bundle, its asset carry-over and
+# the final copies.
 
 ################################################################################
 # Build toolchain shared by the web and dependency stages.
@@ -34,11 +46,37 @@ COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm-store \
     pnpm install --frozen-lockfile --ignore-scripts --store-dir /pnpm-store \
  && pnpm rebuild esbuild
+# The dashboard's branding (src/dash/branding.ts): artcraft, the ArtCraft mark, or
+# neutral, the AutoCraft mark and no ArtCraft file. Declared after the install, so
+# the install layer is the same for both.
+ARG BRANDING=artcraft
 # src/ and docs/ are read by the web build too (shared API types, About page text).
 COPY src /app/src
 COPY docs /app/docs
+COPY scripts/web-branding.ts /app/scripts/web-branding.ts
 COPY web ./
-RUN pnpm exec vite build --outDir dist --emptyOutDir
+# scripts/web-branding.ts applies the branding, records it in dist/branding.json
+# and fails the build when the package does not match it.
+RUN VITE_BRANDING="$BRANDING" pnpm exec vite build --outDir dist --emptyOutDir \
+ && VITE_BRANDING="$BRANDING" node /app/scripts/web-branding.ts dist
+
+################################################################################
+# The new bundle plus the hashed asset files the previous image served, those of
+# builds from the last 7 days (scripts/carry-web-assets.ts, which records their
+# dates in web/assets-manifest.json). With replicas rolling over and tabs left
+# open across deploys, a page of one build asks any pod for its chunks, so every
+# pod serves the chunks of every recent build. Only files under dist/assets/ are
+# carried; index.html is always the new build's. Files carry only from a previous
+# image of the same branding (dist/branding.json; none counts as artcraft).
+FROM ${NODE_DEV_IMAGE} AS no-previous-image
+FROM ${PREVIOUS_IMAGE} AS previous
+FROM ${NODE_DEV_IMAGE} AS web-assets
+WORKDIR /out
+COPY --from=web /app/web/dist ./web/dist
+COPY scripts/carry-web-assets.ts /tmp/carry-web-assets.ts
+# A bind mount reads whatever the previous image holds; one without web assets carries nothing.
+RUN --mount=type=bind,from=previous,source=/,target=/prev \
+    node /tmp/carry-web-assets.ts /out/web /prev/app/web
 
 ################################################################################
 # Runtime tools for the production image. The runtime base has neither a shell nor
@@ -63,21 +101,20 @@ RUN set -eux; \
     # in backup.sh), grep and sed, tar and gzip (src/reference.ts, src/worker/warm.ts),
     # and bsdutils (`script`, src/agents/login.ts).
     packages="bash bsdutils bubblewrap ca-certificates coreutils curl dash findutils git grep gzip sed sqlite3 tar tini zstd"; \
-    # The full dependency closure, flattened from apt-cache's indented tree;
-    # `apt-get download` fetches them whether or not this stage already has them.
-    apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts \
-      --no-breaks --no-replaces --no-enhances $packages \
-      | sed -e 's/^[[:space:]|]*//' -e 's/^[A-Za-z-]*: //' \
-      | grep -E '^[a-z0-9][a-z0-9.+-]*(:[a-z0-9]+)?$' | sort -u > /tmp/packages; \
-    mkdir -p /rootfs /tmp/debs; \
+    # Resolve the closure as apt would install it onto an empty system, and fetch
+    # it. The empty dpkg status keeps this stage's own installed versions out of the
+    # choice: after a repository rebuild they can sort above every version left in
+    # the index, and apt would then pick a version it has nowhere to download from.
+    # apt picks one provider per dependency and honours Conflicts, and a package it
+    # cannot fetch fails the build.
+    mkdir -p /rootfs /tmp/apt-empty /tmp/debs/partial; \
+    : > /tmp/apt-empty/status; \
+    apt-get install -y --download-only --no-install-recommends \
+      -o Dir::State::status=/tmp/apt-empty/status -o Dir::Cache::archives=/tmp/debs \
+      $packages; \
     cd /tmp/debs; \
-    # One call fetches the whole list in a single pass. A name with no
-    # download candidate fails it, and then each package is fetched on its own,
-    # skipping those names.
-    apt-get download $(cat /tmp/packages) \
-      || xargs -r -n1 sh -c 'apt-get download "$0" || true' < /tmp/packages; \
     for deb in *.deb; do dpkg -x "$deb" /rootfs; done; \
-    rm -rf /var/lib/apt/lists/* /tmp/debs /tmp/packages; \
+    rm -rf /var/lib/apt/lists/* /tmp/debs /tmp/apt-empty; \
     # `dpkg -x` runs no postinst, so make sure /bin/sh exists whatever the packages shipped.
     [ -e /rootfs/usr/bin/sh ] || ln -s dash /rootfs/usr/bin/sh; \
     # Prove the unpacked tree runs on its own libraries before it is copied into
@@ -117,14 +154,19 @@ RUN set -eux; \
 # these installs fetch is an exact version (pnpm has no dependencies; the Claude CLI's
 # platform packages are pinned to its own version), and the registry never replaces
 # a published version. The Claude CLI's install script places its platform binary.
-RUN npm install -g --prefix /rootfs/usr/local pnpm@11.28.10 @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} \
- && npm cache clean --force
+# An empty CLAUDE_CODE_VERSION leaves the Claude CLI out (build-push.sh --standalone):
+# the service then runs no sandboxed local Claude call and model calls go to Task Runners.
+RUN set -eu; \
+    clis="pnpm@11.28.10"; \
+    if [ -n "$CLAUDE_CODE_VERSION" ]; then clis="$clis @anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"; fi; \
+    npm install -g --prefix /rootfs/usr/local $clis; \
+    npm cache clean --force
 
 # GitHub CLI (sync and the pipeline's GitHub calls use it; authenticate with GH_TOKEN), pinned by checksum.
 RUN --mount=type=tmpfs,target=/tmp \
     arch="${TARGETARCH:-amd64}" \
  && if [ "$arch" = arm64 ]; then sum="$GH_SHA256_ARM64"; else sum="$GH_SHA256_AMD64"; fi \
- && curl -fsSL -o /tmp/gh.tgz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz" \
+ && curl -fsSL --connect-timeout 20 --max-time 120 --retry 6 --retry-all-errors --retry-delay 5 -o /tmp/gh.tgz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz" \
  && echo "$sum  /tmp/gh.tgz" | sha256sum -c - \
  && tar -xzf /tmp/gh.tgz -C /rootfs/usr/local --strip-components=1 --wildcards '*/bin/gh'
 
@@ -150,7 +192,8 @@ COPY scripts ./scripts
 COPY worker ./worker
 COPY src ./src
 COPY web/src ./web/src
-COPY --from=web /app/web/dist ./web/dist
+COPY --from=web-assets /out/web/dist ./web/dist
+COPY --from=web-assets /out/web/assets-manifest.json ./web/assets-manifest.json
 # Shown on the dashboard's prompts page (src/dash/api/prompts.ts); there is no .git in the image.
 # The argument is declared here, not at the top of the stage, because every RUN
 # after an ARG is keyed on its value, and it changes with every commit.
@@ -167,7 +210,7 @@ COPY --from=deps --chown=10001:10001 /app/node_modules /app/node_modules
 COPY --from=app --chown=10001:10001 /app /app
 
 # Every writable path is under /data (database, caches, job logs, HOME) or /config
-# (secrets, accounts, Claude config directories); mount volumes there.
+# (secrets); mount volumes there.
 ENV HOME=/data/home \
     XDG_CACHE_HOME=/data/cache \
     DISABLE_AUTOUPDATER=1 \
@@ -176,9 +219,6 @@ ENV HOME=/data/home \
     AUTOCRAFT_LISTEN=0.0.0.0:3005 \
     AUTOCRAFT_WORKER_LISTEN=0.0.0.0:8981 \
     AUTOCRAFT_SECRETS_FILE=/config/secrets.json \
-    AUTOCRAFT_ACCOUNTS=/config/accounts.json \
-    AUTOCRAFT_ACCOUNTS_ROOT=/config/claude \
-    AUTOCRAFT_USAGE_DIR=/data/cache/autocraft/usage \
     AUTOCRAFT_LOCK_DIR=/data/cache/autocraft/locks \
     AUTOCRAFT_RUNNER_LOGS=/data/cache/autocraft/jobs \
     AUTOCRAFT_DIFF_CACHE=/data/cache/autocraft/diffs \

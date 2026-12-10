@@ -1,6 +1,6 @@
 // The per-lease tools of the user-local mode through the dashboard: a tool call over the plain HTTP route and over the
 // task MCP server (through the helper's stdio proxy), served only to the call whose bundle lists the server; the
-// reference passage cap per lease; and a `check` call relayed to the CheckTool of the process waiting for the call.
+// reference passage cap per lease.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -16,15 +16,15 @@ import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { RateLimiter } from "../src/dash/server/util.ts";
 import type { Embedder } from "../src/embed/model.ts";
-import { writeSnapshot } from "../src/itemtools/snapshot.ts";
-import { awaitCall, claimCall, enqueueCall, submitCall, type Caller } from "../src/remote/calls.ts";
-import { setInferenceMode } from "../src/remote/mode.ts";
+import { claimCall, enqueueCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, ROUTES, type TaskBundle } from "../src/remote/protocol.ts";
-import { buildReferenceIndex } from "../src/reference-search.ts";
+import { buildReferenceIndex } from "../src/data/external/index.ts";
 import { PASSAGES_PER_LEASE, referenceOptions } from "../src/remote/tools.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { writeTestSnapshot } from "./test-db.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "remote-tools-"));
@@ -48,11 +48,10 @@ describe("per-lease tools of remote calls", async () => {
   before(async () => {
     allocation.pollMs = 10;
     referenceOptions.embedder = fake;
-    await setInferenceMode(db, "user-local", "test");
     const now = new Date().toISOString();
-    await db.run(db.k.insertInto("repos").values({ name: "photocraft", owner: "storytold", visibility: "public" }));
+    await putRepos(db, { name: "photocraft", owner: "storytold", visibility: "public" });
     await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "Wave filter crashes", body: "b", author: "alice", created_at: now, updated_at: now }));
-    writeSnapshot(dbFile);
+    await writeTestSnapshot(dbFile);
     const ref = join(dir, "reference", "photocraft");
     mkdirSync(ref, { recursive: true });
     writeFileSync(join(ref, "layers.md"), `# Layers\n\n${Array.from({ length: 10 }, (_, i) => `Layer note ${i}. ${"filler ".repeat(100)}`).join("\n\n")}`);
@@ -64,7 +63,7 @@ describe("per-lease tools of remote calls", async () => {
     const ids = {
       tools: await enqueueCall(db, { ...common, bundle: bundle(["items", "reference"]), referenceRepo: "photocraft" }),
       race: await enqueueCall(db, { ...common, bundle: bundle(["reference"]), referenceRepo: "photocraft" }),
-      build: await enqueueCall(db, { ...common, bundle: bundle(["build"]) }),
+      other: await enqueueCall(db, { ...common, bundle: bundle(["reference"]), referenceRepo: "photocraft" }),
       ended: await enqueueCall(db, { ...common, bundle: bundle(["items"]) }),
     };
     for (let i = 0; i < 4; i++) {
@@ -75,7 +74,7 @@ describe("per-lease tools of remote calls", async () => {
     await submitCall(db, leases.get("ended")!.secret, { ok: false, error: "x", durationMs: 1 });
     const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: dbFile, AUTOCRAFT_DEV_PERMS: permsFile });
     const limiter = new RateLimiter(60, 3600_000);
-    const s = await startServer({ config, db, provider: new FakeProvider(permsFile), feedbackLimiter: limiter, routes: apiRoutes({ limiter }) });
+    const s = await startServer({ config, db, provider: new FakeProvider(permsFile), routes: apiRoutes() });
     base = s.url;
     close = s.close;
   });
@@ -94,8 +93,8 @@ describe("per-lease tools of remote calls", async () => {
     const r = await tool("tools", "items", "search_items", { query: "wave filter" });
     assert.equal(r.status, 200);
     assert.match(r.body.content[0]!.text, /photocraft#7 issue open/);
-    assert.equal((await tool("build", "items", "search_items", { query: "wave" })).status, 403, "another call's secret");
-    assert.equal((await tool("tools", "build", "check", { patch: "", command: "fmt" })).status, 403, "a server the bundle does not list");
+    assert.equal((await tool("other", "items", "search_items", { query: "wave" })).status, 403, "another call's secret");
+    assert.equal((await tool("tools", "work", "read_file", { path: "a" })).status, 403, "a server the bundle does not list");
     assert.equal((await tool("ended", "items", "search_items", { query: "wave" })).status, 410, "an ended lease");
 
     // The helper's stdio proxy against the task MCP server, as a harness that only speaks stdio MCP uses it.
@@ -146,18 +145,6 @@ describe("per-lease tools of remote calls", async () => {
     assert.ok(served <= PASSAGES_PER_LEASE);
     const rows = (await db.get(db.k.selectFrom("remote_passages").select((eb) => eb.fn.countAll<number>().as("n")).where("call_id", "=", leases.get("race")!.id)))!;
     assert.equal(Number(rows.n), served);
-  });
-
-  test("a check call reaches the CheckTool of the waiting process, under the lease's agent run", async () => {
-    const { id, secret } = leases.get("build")!;
-    const seen: { input: unknown; runId: number | null | undefined }[] = [];
-    const waiting = awaitCall(db, id, { check: { run: async (input, runId) => { seen.push({ input, runId }); return { text: "clippy: 0 findings on the patch's lines, no compile errors" }; } } });
-    const r = await tool("build", "build", "check", { patch: "diff", command: "clippy" });
-    assert.deepEqual(r.body, { content: [{ type: "text", text: "clippy: 0 findings on the patch's lines, no compile errors" }] });
-    const runId = (await db.get(db.k.selectFrom("remote_calls").select("run_id").where("id", "=", id)))!.run_id!;
-    assert.deepEqual(seen, [{ input: { patch: "diff", command: "clippy" }, runId }]);
-    await submitCall(db, secret, { ok: false, error: "done", durationMs: 1 });
-    assert.equal((await waiting).state, "failed");
   });
 
   test("with AUTOCRAFT_RUNNER_URL the item tools run on the runner's worker API, which checks the lease again", async () => {

@@ -60,6 +60,11 @@ spec:
                 secretKeyRef: { name: autocraft-github, key: token, optional: true }
           ports:
             - { name: dashboard, containerPort: 3005 }
+          # A Postgres schema migration may wait up to 10 minutes for table locks before the process serves.
+          startupProbe:
+            httpGet: { path: /healthz, port: dashboard }
+            periodSeconds: 10
+            failureThreshold: 66
           livenessProbe:
             httpGet: { path: /healthz, port: dashboard }
             periodSeconds: 10
@@ -85,6 +90,11 @@ spec:
                 secretKeyRef: { name: autocraft-github, key: token, optional: true }
           ports:
             - { name: worker-api, containerPort: 8981 }
+          # A Postgres schema migration may wait up to 10 minutes for table locks before the process serves.
+          startupProbe:
+            httpGet: { path: /healthz, port: worker-api }
+            periodSeconds: 10
+            failureThreshold: 66
           livenessProbe:
             httpGet: { path: /healthz, port: worker-api }
             periodSeconds: 10
@@ -101,8 +111,9 @@ spec:
           volumeMounts:
             - { name: data, mountPath: /data }
             - { name: config, mountPath: /config }
-        # Runs the work of the systemd sync timer (every minute after the previous run ends) and the
-        # daily backup timer (keeping 7): deploy/periodic.sh, as one-shot commands of the same image.
+        # One long-lived process (`autocraft-server periodic`, src/sync/lanes.ts) that runs the sync lanes:
+        # webhook re-reads and new items; the poll, its catch-up and the daily reconcile; the chores with the
+        # default-branch CI poll; and on SQLite the daily snapshot (keeping 7).
         - name: periodic
           image: ghcr.io/storytold/autocraft@sha256:070416efcd1d986541c3fc395b949b85d93ba00145fbc85f54bb8909b30080d8
           args: ["periodic"]

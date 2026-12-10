@@ -4,7 +4,6 @@
 // The private key is read here, in the process that mints, and goes no further:
 // children get only the 1 h installation token, through their environment.
 import type { AppSecrets } from "../dash/server/config.ts";
-import { envVar } from "../env.ts";
 import { openAppKeys, processAppKeys } from "./app-keys.ts";
 import { AppError, appJwt, call, GITHUB_API, type AppDeps } from "./app.ts";
 
@@ -162,6 +161,17 @@ export async function installationToken(owner: string, repo?: string, scope?: To
   if (!app) { shared = null; throw new AppError("no GitHub App is registered"); }
   if (shared?.appId !== app.id) shared = { appId: app.id, minter: new InstallTokenMinter(() => readAppSecrets() ?? app) };
   return shared.minter.token(owner, repo, scope);
+}
+
+/** installationToken at another GitHub API base, with a minter of its own over the process's app keys. */
+export function installationTokenAt(apiBase: string): (owner: string, repo?: string, scope?: TokenScope) => Promise<string> {
+  let own: { appId: string; minter: InstallTokenMinter } | null = null;
+  return async (owner, repo, scope) => {
+    const app = readAppSecrets();
+    if (!app) { own = null; throw new AppError("no GitHub App is registered"); }
+    if (own?.appId !== app.id) own = { appId: app.id, minter: new InstallTokenMinter(() => readAppSecrets() ?? app, { apiBase }) };
+    return own.minter.token(owner, repo, scope);
+  };
 }
 
 // ---- handing a token to a child process ---------------------------------------

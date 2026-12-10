@@ -3,10 +3,8 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { pipelineAccount, pipelineMe, setPipelineLogin } from "../src/github/pipeline-account.ts";
-import { ensurePipelineLogin, pipelineLogin } from "../src/review/discussion.ts";
-import type { Exec } from "../src/fixup/git.ts";
-import type { Querier } from "../src/mirror.ts";
+import { pipelineAccount, pipelineLogin, pipelineMe, setPipelineLogin } from "../src/github/pipeline-account.ts";
+import type { Exec } from "../src/github/git.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "../src/db/open.ts";
 
@@ -25,9 +23,6 @@ test("the pipeline account is the box login, and a bot login is never stored", a
   assert.match(lines[0]!, /skipped/);
   assert.equal(await setPipelineLogin(db, "autocraft-bot[bot]"), false);
   assert.equal(await pipelineLogin(db), "");
-  // The querier's viewer is the bot; it is not consulted.
-  const botQ = { query: async () => ({ viewer: { login: "autocraft-bot[bot]" } }) } as unknown as Querier;
-  await ensurePipelineLogin(db, botQ, box);
+  assert.equal(await setPipelineLogin(db, "box-user", false), true);
   assert.equal(await pipelineLogin(db), "box-user");
-  assert.ok(!(await pipelineLogin(db)).endsWith("[bot]"));
 });

@@ -25,7 +25,7 @@ export function startProxy(o) {
   const roll = (p) => Math.random() < p;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  const proxy = createServer(async (req, res) => {
+  const proxy = createServer((req, res) => void (async () => {
     const t0 = Date.now();
     const route = routeOf(req.url ?? "/");
     const done = (status, fault, upMs, heldMs = 0) => {
@@ -71,7 +71,7 @@ export function startProxy(o) {
     // The helper gave up (its own timeout): the dashboard sees the connection close, as it would without the proxy.
     res.on("close", () => { if (!res.writableEnded) fwd.destroy(); });
     fwd.end(body);
-  });
+  })());
   proxy.on("connection", (s) => { sockets.add(s); s.on("close", () => sockets.delete(s)); });
   proxy.keepAliveTimeout = 5000;
 
@@ -85,7 +85,7 @@ export function startProxy(o) {
   };
   const up = async () => { clearTimeout(downTimer); downUntil = 0; await open(); };
 
-  const control = o.control === undefined ? null : createServer(async (req, res) => {
+  const control = o.control === undefined ? null : createServer((req, res) => void (async () => {
     const u = new URL(req.url ?? "/", "http://x");
     const send = (b) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(b));
     if (u.pathname === "/state") return send({ cfg, down: downUntil > Date.now() ? Math.ceil((downUntil - Date.now()) / 1000) : 0, stats });
@@ -98,7 +98,7 @@ export function startProxy(o) {
     if (u.pathname === "/down") { await down(Number(u.searchParams.get("s") ?? 30)); return send({ down: Number(u.searchParams.get("s") ?? 30) }); }
     if (u.pathname === "/up") { await up(); return send({ down: 0 }); }
     res.writeHead(404).end();
-  });
+  })());
   return {
     cfg, stats, set: (f) => Object.assign(cfg, f), down, up,
     start: async () => { await open(); if (control) await new Promise((r) => control.listen(o.control, "127.0.0.1", r)); },

@@ -31,6 +31,6 @@ export function countQueries(db: Db): { counts: Counts; stop(): void } {
     s.rows += e.rows;
     s.bytes += e.bytes;
     s.ms += e.ms;
-  });
+  }, { sites: true });
   return { counts, stop };
 }

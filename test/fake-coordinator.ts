@@ -25,7 +25,7 @@ async function body(req: IncomingMessage): Promise<Buffer> {
 
 export async function startFakeCoordinator(key = "test-key-0123456789"): Promise<FakeCoordinator> {
   const f: FakeCoordinator = { url: "", key, queue: [], cancel: [], failClaims: 0, tarballs: new Map(), calls: [], logs: new Map(), artifacts: new Map(), finished: new Map(), unauthorized: 0, close: async () => {} };
-  const server: Server = createServer(async (req, res) => {
+  const server: Server = createServer((req, res) => void (async () => {
     const path = req.url ?? "";
     const send = (code: number, obj: unknown = {}) => {
       res.writeHead(code, { "content-type": "application/json" });
@@ -74,7 +74,7 @@ export async function startFakeCoordinator(key = "test-key-0123456789"): Promise
     }
     if (/^\/worker\/tasks\/\d+\/(start|heartbeat)$/.test(path)) return send(200, { cancel: [] });
     send(404);
-  });
+  })());
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as { port: number }).port;
   f.url = `http://127.0.0.1:${port}`;

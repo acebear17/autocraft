@@ -17,7 +17,7 @@ import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import type { Route } from "../src/dash/types.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 import * as kx from "../src/db/kx.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -252,13 +252,13 @@ describe("github app registration", () => {
     writeFileSync(file, JSON.stringify({ github_app_id: "4242", github_app_slug: "autocraft-test", github_app_private_key: PEM, github_app_client_id: "Iv1.test", github_app_client_secret: CLIENT_SECRET }), { mode: 0o600 });
     const env = { AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: dbFile, AUTOCRAFT_DEV_PERMS: permsFile, AUTOCRAFT_SECRETS_FILE: file };
     await resetApp();
-    const s = await startServer({ config: loadConfig(env), db, provider: new FakeProvider(permsFile), routes: [] });
+    const s = await startServer({ config: loadConfig(env), db, provider: new FakeProvider(permsFile), routes: [], githubApi: `http://127.0.0.1:${(github.address() as AddressInfo).port}` });
     closers.push(s.close);
     const boss = await signedIn("boss", s.url);
     assert.equal((await (await signedIn("maint", s.url)).json("/api/admin/github-app/identity", { identity: "app" })).status, 403);
     await db.prepare("DELETE FROM tracked_repos").run();
     await db.prepare("INSERT INTO tracked_repos (name) VALUES ('photocraft')").run();
-    // No installation can be looked up here, so the tracked repo is not covered.
+    // The fake GitHub has no installation on the repo's owner, so the tracked repo is not covered.
     const refused = await boss.json("/api/admin/github-app/identity", { identity: "app" });
     assert.equal(refused.status, 409);
     assert.deepEqual(((await refused.json()) as { repos: string[] }).repos, ["photocraft"]);

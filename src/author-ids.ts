@@ -1,17 +1,15 @@
 // Binds each author login with PR history to the GitHub account id it belongs to, so a login that later passes to another account
 // does not inherit the history (tiersOf reads author_ids). The sync binds ids as it writes rows; this step covers history written earlier.
-import { ownerOf } from "./owners.ts";
+import { knownOwner } from "./owners.ts";
 import type { Querier } from "./mirror.ts";
 import type { Db } from "./db/index.ts";
+import { bindAuthorIds, bindKnownAuthorIds, loadUnboundLoginPrs } from "./data/mirror/index.ts";
 
 const BATCH = 40;
 
 /** Logins whose merged or closed PRs count toward a tier and that have no bound account id. */
 export async function unboundLogins(db: Db): Promise<string[]> {
-  return (await db.all(db.k.selectFrom("items").select("author").distinct().$narrowType<{ author: string }>()
-    .where("kind", "=", "pr").where("author", "is not", null).where("state", "in", ["MERGED", "CLOSED"])
-    .where((eb) => eb.not(eb.exists(eb.selectFrom("author_ids as a").select(eb.lit(1).as("one")).whereRef("a.login", "=", "items.author"))))
-    .orderBy("author"))).map((r) => r.author);
+  return (await loadUnboundLoginPrs(db)).map((p) => p.login);
 }
 
 /**
@@ -60,27 +58,13 @@ async function lookup(client: Querier, owner: string, prs: Pr[], out: Map<string
  * Ids stored on item rows are used only when every row of the login has one. One batched pass per owner; nothing when all are bound.
  */
 export async function backfillAuthorIds(db: Db, client: Querier | null): Promise<number> {
-  const bind = async (login: string, id: number) => await db.run(db.k.insertInto("main.author_ids").values({ login, id }).onConflict((oc) => oc.doNothing()));
-  let n = 0;
-  // The id of the login's oldest item: every row has one here, and a login can have passed to another account.
-  const known = await db.all(db.k.selectFrom("items as i")
-    .select((eb) => ["i.author", eb.selectFrom("items as o").select("o.author_id").whereRef("o.author", "=", "i.author")
-      .orderBy("o.created_at", (o) => o.asc().nullsFirst()).orderBy("o.repo").orderBy("o.number").limit(1).as("author_id")])
-    .$narrowType<{ author: string; author_id: number }>()
-    .where("i.author", "is not", null).where("i.author_id", "is not", null)
-    .where((eb) => eb.not(eb.exists(eb.selectFrom("author_ids as a").select(eb.lit(1).as("one")).whereRef("a.login", "=", "i.author"))))
-    .where((eb) => eb.not(eb.exists(eb.selectFrom("items as j").select(eb.lit(1).as("one")).whereRef("j.author", "=", "i.author").where("j.author_id", "is", null))))
-    .groupBy("i.author").orderBy((eb) => eb.fn.min("i.created_at"), (o) => o.asc().nullsFirst()).orderBy("i.author"));
-  for (const r of known) n += (await bind(r.author, r.author_id)).changes;
-  const missing = new Set(await unboundLogins(db));
-  if (!client || !missing.size) return n;
-  const oldest = (await db.all(db.k.selectFrom((eb) => eb.selectFrom("items")
-      .select((e) => ["author as login", "repo", "number", "created_at as first",
-        e.fn.agg<number>("row_number", []).over((o) => o.partitionBy("author").orderBy("created_at", (d) => d.asc().nullsFirst()).orderBy("repo").orderBy("number")).as("n")])
-      .where("kind", "=", "pr").where("author", "is not", null).where("state", "in", ["MERGED", "CLOSED"]).as("f"))
-    .select(["f.login", "f.repo", "f.number", "f.first"]).$narrowType<{ login: string }>().where("f.n", "=", 1).orderBy("f.login"))).filter((p) => missing.has(p.login));
+  let n = await bindKnownAuthorIds(db);
+  if (!client) return n;
+  const oldest = await loadUnboundLoginPrs(db);
+  if (!oldest.length) return n;
   const byOwner = new Map<string, Pr[]>();
-  for (const p of oldest) (byOwner.get(ownerOf(p.repo)) ?? byOwner.set(ownerOf(p.repo), []).get(ownerOf(p.repo))!).push(p);
+  // A PR of a repo without a known owner cannot be asked about; it waits until its repo has one.
+  for (const p of oldest) { const o = knownOwner(p.repo); if (o) (byOwner.get(o) ?? byOwner.set(o, []).get(o)!).push(p); }
   const found = new Map<string, number>();
   const skipped: string[] = [];
   for (const [owner, prs] of byOwner) {
@@ -93,6 +77,6 @@ export async function backfillAuthorIds(db: Db, client: Querier | null): Promise
     }
   }
   if (skipped.length) console.log(`author ids: skipped ${skipped.join(", ")} (no readable token)`);
-  for (const [login, id] of found) n += (await bind(login, id)).changes;
+  n += await bindAuthorIds(db, [...found].map(([login, id]) => ({ login, id })));
   return n;
 }

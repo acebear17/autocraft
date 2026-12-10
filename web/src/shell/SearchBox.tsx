@@ -61,7 +61,7 @@ export function SearchBox({ autoFocus, onPick, fullscreen }: { autoFocus?: boole
   };
   const pick = (h: SearchHit) => go(itemPath(h.repo, h.number));
   const isRef = /^([A-Za-z0-9._-]+)?#?\d+$/.test(q.trim());
-  const seeAll = () => go(`/items?${new URLSearchParams({ q: q.trim(), state: "all" })}`);
+  const seeAll = () => go(`/items?${new URLSearchParams({ q: q.trim() })}`);
   const open = (focus || fullscreen) && q.trim().length > 0;
 
   return (

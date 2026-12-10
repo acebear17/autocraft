@@ -2,10 +2,11 @@
 // default 127.0.0.1:8981), separate from the dashboard. Workers authenticate with a bearer
 // key; every call refreshes the environment's heartbeat. Bodies are size-capped and
 // everything a worker sends is stored as data, never executed, rendered or put in a prompt.
-// Under /remote/ it also serves what a remote call reads from the runner's disk (the item and
-// reference tools, tarball mounts) to a dashboard that does not share that disk; those requests
+// Under /remote/ it also serves what a remote call reads from the runner's disk (the item,
+// reference and consumer tools, tarball mounts) to a dashboard that does not share that disk; those requests
 // carry the call's lease secret, checked here as the dashboard checks it.
-import { createWriteStream, unlinkSync } from "node:fs";
+import { createWriteStream } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { parseListen } from "../dash/server/config.ts";
@@ -19,8 +20,11 @@ import { envVar } from "../env.ts";
 import type { Db } from "../db/index.ts";
 import { archiveOf, callTaskTool, taskLease } from "../remote/tools.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
-import { REFERENCE_SERVER } from "../remote/bundle.ts";
+import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { handleInternal } from "./internal-api.ts";
+import { rootSection } from "../loop-sections.ts";
+import { serveCloneSource } from "./clone-source.ts";
+import type { RepairOpts } from "./workspace-launch.ts";
 
 /** Largest tool-call body the runner takes for a dashboard (the dashboard's own limit for these tools). */
 const REMOTE_TOOL_BODY_LIMIT = 2 * 1024 * 1024;
@@ -39,6 +43,8 @@ export type WorkerServerOptions = {
   perSec?: number;
   /** The secrets file's session_key, which signs the dashboard's /internal/ requests (src/build/internal-api.ts); without it they are refused. */
   internalKey?: string | null;
+  /** How a task's clone source fetches a commit AutoCraft's clone lacks (src/build/clone-source.ts); default from GitHub. */
+  repair?: RepairOpts;
 };
 
 class Refusal extends Error {
@@ -80,20 +86,22 @@ async function readJson(req: IncomingMessage, limit: number): Promise<unknown> {
 }
 
 /** Streams the body to a temp file, stopping at the cap. */
-function receive(req: IncomingMessage, taskId: number, limit: number): Promise<string> {
+async function receive(req: IncomingMessage, taskId: number, limit: number): Promise<string> {
   const declared = Number(req.headers["content-length"] ?? 0);
-  if (declared > limit) return Promise.reject(new Refusal(413, "an artifact is at most 50 MB", { connection: "close" }));
-  const path = tempPath(taskId);
+  if (declared > limit) throw new Refusal(413, "an artifact is at most 50 MB", { connection: "close" });
+  // The body waits unread (the request stays paused) until the listeners below are attached.
+  const path = await tempPath(taskId);
+  if (req.destroyed) throw new Error("upload aborted");
   const out = createWriteStream(path, { mode: 0o600 });
   let size = 0;
-  return new Promise((resolve, reject) => {
+  return await new Promise((resolve, reject) => {
     const fail = (e: Error) => {
       out.destroy();
-      try {
-        unlinkSync(path);
-      } catch { /* not created */ }
+      void unlink(path).catch(() => { /* not created */ });
       reject(e);
     };
+    // The open or a write can fail (the task's artifact directory removed meanwhile): without a listener the process ends.
+    out.on("error", fail);
     req.on("data", (c: Buffer) => {
       size += c.length;
       if (size > limit) {
@@ -103,7 +111,8 @@ function receive(req: IncomingMessage, taskId: number, limit: number): Promise<s
     });
     req.on("error", fail);
     req.on("aborted", () => fail(new Error("upload aborted")));
-    req.on("end", () => out.end(() => resolve(path)));
+    // The callback also runs when the stream failed, with the error: `fail` takes that.
+    req.on("end", () => out.end((e?: Error | null) => { if (!e) resolve(path); }));
   });
 }
 
@@ -143,7 +152,7 @@ export function handler(o: WorkerServerOptions) {
     if (!t) throw new Refusal(404, "no such endpoint");
     if (method !== "POST") throw new Refusal(405, "use POST");
     const server = t[1]!;
-    if (server !== ITEM_SERVER && server !== REFERENCE_SERVER) throw new Refusal(404, "the runner serves only the item and reference tools");
+    if (server !== ITEM_SERVER && server !== REFERENCE_SERVER && server !== CONSUMERS_SERVER) throw new Refusal(404, "the runner serves only the item, reference and consumer tools");
     if (!remoteTools.allow(String(lease.id))) throw new Refusal(429, "too many requests", { "retry-after": "60" });
     const args = await readJson(req, REMOTE_TOOL_BODY_LIMIT);
     const r = await callTaskTool(db, lease, secret, server, t[2]!, args, { local: true });
@@ -166,11 +175,12 @@ export function handler(o: WorkerServerOptions) {
     const path = url.pathname;
     const method = req.method ?? "GET";
 
-    // A build pod's key reads its one task and uploads that task's artifacts; results come from pod status, read by the runner.
+    // A build pod's key reads its one task and its source, and uploads that task's artifacts; results come from pod status, read by the runner.
     if (env.taskId !== undefined) {
       if (method === "GET" && path === "/worker/pod/task") return reply(res, 200, await podTask(db, env.id, env.taskId));
-      const a = /^\/worker\/tasks\/(\d{1,15})\/artifacts\/[^/]+$/.exec(path);
-      if (!a || method !== "PUT" || Number(a[1]) !== env.taskId) throw new Refusal(403, "a build pod key may only read its task and upload its artifacts");
+      const a = /^\/worker\/tasks\/(\d{1,15})\/(?:artifacts\/[^/]+|(source))$/.exec(path);
+      const allowed = a && Number(a[1]) === env.taskId && (a[2] !== undefined ? method === "GET" : method === "PUT");
+      if (!allowed) throw new Refusal(403, "a build pod key may only read its task and its source and upload its artifacts");
     } else if (path === "/worker/pod/task") throw new Refusal(403, "only a build pod key reads a pod task");
 
     if (method === "POST" && path === "/worker/hello") {
@@ -183,11 +193,17 @@ export function handler(o: WorkerServerOptions) {
       await touch(db, env.id, paused);
       return reply(res, 200, await claim(db, env.id, b.free));
     }
-    const t = /^\/worker\/tasks\/([^/]+)\/(start|log|finish|heartbeat|artifacts\/([^/]+))$/.exec(path);
+    const t = /^\/worker\/tasks\/([^/]+)\/(start|log|finish|heartbeat|source|artifacts\/([^/]+))$/.exec(path);
     if (t) {
       await touch(db, env.id);
       const id = taskId(t[1]);
       const action = t[2]!.startsWith("artifacts/") ? "artifacts" : t[2]!;
+      if (action === "source") {
+        // The task's commit from AutoCraft's clone, for a repo whose anonymous download GitHub refuses (src/build/clone-source.ts).
+        if (method !== "GET") throw new Refusal(405, "use GET");
+        const task = await ownedTask(db, env.id, id);
+        return await serveCloneSource(db, task, res, { repair: o.repair, log: o.log });
+      }
       if (action === "artifacts") {
         if (method !== "PUT") throw new Refusal(405, "use PUT");
         await ownedTask(db, env.id, id);
@@ -202,7 +218,7 @@ export function handler(o: WorkerServerOptions) {
         try {
           await ownedTask(db, env.id, id);
         } catch (e) {
-          unlinkSync(tmp);
+          await unlink(tmp).catch(() => { /* already gone */ });
           throw e;
         }
         return reply(res, 200, await storeArtifact(db, id, name, tmp));
@@ -232,10 +248,13 @@ export function handler(o: WorkerServerOptions) {
   };
 }
 
+/** The first two segments of a request's path (`worker/claim`), which name its route in the stall log (src/runner/stalls.ts). */
+const routeOf = (url: string | undefined): string => (url ?? "").split("?", 1)[0]!.split("/", 3).slice(1).join("/");
+
 export async function startWorkerServer(o: WorkerServerOptions): Promise<{ url: string; server: Server; close: () => Promise<void> }> {
   const { host, port } = parseListen(o.listen ?? envVar("WORKER_LISTEN") ?? DEFAULT_WORKER_LISTEN);
   const serve = handler(o);
-  const server = createServer({ requestTimeout: 120_000, headersTimeout: 15_000, maxHeaderSize: 8 * 1024 }, (req, res) => void serve(req, res));
+  const server = createServer({ requestTimeout: 120_000, headersTimeout: 15_000, maxHeaderSize: 8 * 1024 }, (req, res) => void rootSection(`worker-api ${routeOf(req.url)}`, () => serve(req, res)));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, resolve);

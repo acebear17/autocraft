@@ -2,7 +2,7 @@
 // refusals, the node cap, and the runner's reading of the status.
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,7 +15,7 @@ import { SCRATCH } from "./scratch.ts";
 function fakeDav() {
   const files = new Map<string, Buffer>();
   const gets: string[] = [];
-  const server = createServer(async (req, res) => {
+  const server = createServer((req, res) => void (async () => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const path = decodeURIComponent(new URL(req.url!, "http://x").pathname).replace(/^\/+/, "").replace(/\/+$/, "");
@@ -34,7 +34,7 @@ function fakeDav() {
     if (!f) return res.writeHead(404).end();
     if (req.method === "GET") gets.push(path);
     res.writeHead(200, { "content-length": String(f.length) }).end(req.method === "GET" ? f : undefined);
-  });
+  })());
   return new Promise<{ url: string; files: typeof files; gets: string[]; close: () => void }>((resolve) =>
     server.listen(0, "127.0.0.1", () => resolve({ url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, files, gets, close: () => server.close() })));
 }
@@ -351,4 +351,66 @@ test("warm sync: the startup fix-up adds read bits to files and directories of a
   assert.equal(statSync(join(dir, "target/sub/f")).mode & 0o777, 0o754);
   assert.equal(statSync(join(dir, "target/sub")).mode & 0o555, 0o555);
   assert.equal(addReadBits(dir), 0);
+});
+
+test("warm sync: a stopped download continues where it stopped, and a newer manifest keeps only the files it shares", async (t) => {
+  const root = join(SCRATCH, "warm-sync-resume");
+  const dav = await fakeDav();
+  t.after(dav.close);
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const store = new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "p" } });
+  const src = { target: join(root, "src", "target"), cargoHome: join(root, "src", "cargo") };
+  mkdirSync(join(src.target, "debug"), { recursive: true });
+  mkdirSync(src.cargoHome, { recursive: true });
+  const put = (name: string, body: string) => writeFileSync(join(src.target, "debug", name), body);
+  const publish = (c: string) => store.publish({ key: "deckcraft", repo: "org/deckcraft", commit: c.repeat(40), image: null, rustc: null, envHash: null, checkout: "/w/src", source: src, signKey: privateKey });
+  const dir = join(root, "node");
+  const realBlobs = store.blobs.bind(store);
+  const blobGets = () => dav.gets.filter((p) => p.includes("/blobs/")).length;
+  const agent = () => new SyncAgent({
+    dir, node: "n1", namespace: "ns", kube: null, store, log: () => {}, verifyKeys: () => [publicKey],
+    assign: () => ({ keys: ["deckcraft"], maxBytes: 1024 ** 3 }), writeBytesPerSec: 0, concurrency: 1,
+    diskUse: () => ({ sizeBytes: 1e9, usedBytes: 1e8, availBytes: 9e8 }),
+  });
+  /** Runs an agent until it has fetched `n` blobs, then stops it as SIGTERM does. */
+  const stopAfter = async (n: number) => {
+    const ac = new AbortController();
+    let got = 0;
+    store.blobs = () => { const f = realBlobs(); return async (sha, size) => { if (++got > n) { ac.abort(); throw new Error("stopped"); } return f(sha, size); }; };
+    await agent().run(ac.signal, 5_000);
+    store.blobs = realBlobs;
+  };
+  const current = (p: string) => readFileSync(join(dir, "deckcraft", "current", "target", "debug", p), "utf8");
+
+  for (let i = 0; i < 6; i++) put(`f${i}`, `f${i} `.repeat(100));
+  await publish("a");
+  let before = blobGets();
+  await stopAfter(3);
+  const firstRun = blobGets() - before;
+  const staging = join(dir, "deckcraft", "staging.tmp");
+  assert.ok(!existsSync(join(dir, "deckcraft", "current")) && existsSync(staging));
+  assert.ok(!existsSync(join(dir, ".agent-lock")), "a stopped agent releases the node dir");
+  // A file a killed transfer left half written (mode 0600, mtime now) is fetched again, not trusted.
+  writeFileSync(join(staging, "target", "debug", "f5"), "f5 ".repeat(40), { mode: 0o600 });
+  before = blobGets();
+  await agent().cycle();
+  assert.equal(blobGets() - before, 6 - firstRun, "the restarted agent fetches only the files the first one did not finish");
+  assert.equal(current("f5"), "f5 ".repeat(100));
+
+  // A download of b stops; c changes one of the files b fetched: that one is fetched again, the other is kept. The
+  // changed file keeps its size and mtime, so only its sha256 in the manifest tells it apart.
+  const g0 = join(src.target, "debug", "g0");
+  for (let i = 0; i < 3; i++) put(`g${i}`, `g${i} `.repeat(100));
+  utimesSync(g0, 1_700_000_000, 1_700_000_000);
+  await publish("b");
+  await stopAfter(2);
+  put("g0", "G0 ".repeat(100));
+  utimesSync(g0, 1_700_000_000, 1_700_000_000);
+  await publish("c");
+  before = blobGets();
+  await agent().cycle();
+  assert.equal(blobGets() - before, 2, "g0 (changed) and g2 (never fetched) come from the store; g1 is kept");
+  assert.equal(current("g0"), "G0 ".repeat(100));
+  assert.equal(current("g1"), "g1 ".repeat(100));
+  assert.ok(!existsSync(staging) && !existsSync(join(dir, "deckcraft", "staging-state.tmp")));
 });

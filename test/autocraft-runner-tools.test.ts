@@ -108,7 +108,8 @@ test("a 403 says the runner has no agent access", async () => {
   try {
     const r = await cli(f.url, ["call"]);
     assert.equal(r.code, 1);
-    assert.match(r.err, /no agent access/);
+    assert.match(r.err, /no agent access/i);
+    assert.match(r.err, /autocraft login \S+ --answer/);
   } finally { f.close(); }
 });
 

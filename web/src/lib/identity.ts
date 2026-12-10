@@ -4,8 +4,10 @@ import type { GithubAppStatus, TrackedRepo } from "../api/types";
 export function appIdentityBlocker(s: GithubAppStatus, r: Pick<TrackedRepo, "owner" | "name">): string | null {
   if (!s.configured) return "No GitHub App is registered.";
   if (s.error) return "GitHub could not be read, so the installation is unknown.";
-  const inst = s.installations.find((i) => i.owner.toLowerCase() === r.owner.toLowerCase());
-  if (!inst) return `The GitHub App is not installed on ${r.owner}.`;
-  if (inst.selection === "selected" && !inst.repos.some((x) => x.toLowerCase() === `${r.owner}/${r.name}`.toLowerCase())) return `${r.owner}/${r.name} is not in the GitHub App's installation.`;
+  if (r.owner === null) return `${r.name} has no owner recorded; track it as owner/name.`;
+  const owner = r.owner;
+  const inst = s.installations.find((i) => i.owner.toLowerCase() === owner.toLowerCase());
+  if (!inst) return `The GitHub App is not installed on ${owner}.`;
+  if (inst.selection === "selected" && !inst.repos.some((x) => x.toLowerCase() === `${owner}/${r.name}`.toLowerCase())) return `${owner}/${r.name} is not in the GitHub App's installation.`;
   return null;
 }

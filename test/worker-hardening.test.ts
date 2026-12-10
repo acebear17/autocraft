@@ -8,7 +8,8 @@ import { createEnv, hello } from "../src/build/envs.ts";
 import { claim, createTask, warmKeyOf } from "../src/build/tasks.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 test("warm keys: distinct repo names never share a key, and every key is valid", () => {
   const names = ["a.b", "a-b", "A.B", "x".repeat(70), "x".repeat(71), "---", "..."];
@@ -28,14 +29,14 @@ test("an artifact upload that finishes after its task ended is refused and leave
     const { key } = await createEnv(db, { id: "env-one", label: "env-one", kind: "local-sandbox", slots: 1 }, "op");
     await hello(db, "env-one", { version: "1.0", capabilities: { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["rust-stable"] }, slots: 1 });
     await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1)");
-    await db.script("INSERT INTO repos (name, visibility) VALUES ('open-app', 'public')");
+    await putRepos(db, { name: "open-app", visibility: "public" });
     const id = await createTask(db, { step: "verify", repo: "open-app", headSha: "a".repeat(40), plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 10 }] });
     await claim(db, "env-one", 1);
     const status = await new Promise<number>((resolve, reject) => {
       const req = request(`${w.url}/worker/tasks/${id}/artifacts/r.txt`, { method: "PUT", headers: { authorization: `Bearer ${key}`, "content-length": "10" } }, (res) => { res.resume(); resolve(res.statusCode ?? 0); });
       req.on("error", reject);
       req.write("hello");
-      setTimeout(async () => { await db.run(db.k.updateTable("build_tasks").set({ state: "failed" }).where("id", "=", id)); req.end("world"); }, 100);
+      setTimeout(() => void (async () => { await db.run(db.k.updateTable("build_tasks").set({ state: "failed" }).where("id", "=", id)); req.end("world"); })(), 100);
     });
     assert.equal(status, 409);
     assert.equal((await db.get(db.k.selectFrom("build_artifacts").select((eb) => eb.fn.countAll<number>().as("n"))))!.n, 0);

@@ -1,24 +1,42 @@
-import { isBotCommand, isBotLogin } from "./review/bots.ts";
-import { loadOwners, type OwnerRow } from "./owners.ts";
+import { isBotCommand, isBotLogin } from "./github/bots.ts";
+import { HOME_OWNER_KEY, loadOwners, type OwnerRow, type OwnerTable } from "./owners.ts";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fillHashesSync, fillTextRefs, bulkWritesSync } from "./db/sqlite-backfill.ts";
-import { BOOKKEEPING_COLUMNS, liveSql } from "./live.ts";
-import { planChangesSql } from "./core/plan-changes.ts";
+import "./trigger-sources.ts";
+import { BOOKKEEPING_COLUMNS, liveSql } from "./db/live.ts";
+import { planChangesSql } from "./db/plan-triggers.ts";
 import { JEV_USD_PER_INPUT_TOKEN } from "./prompts/index.ts";
 import { JEV_NEEDS_DECISION_YES, JEV_SECURITY_YES } from "./classify/parse.ts";
 import { envVar } from "./env.ts";
 import { isLockTimeout } from "./db/errors.ts";
-import { NO_CI_SAMPLE, NO_CI_SQL, noCiFrom } from "./merge/no-ci.ts";
-import { fixupEditable } from "./fixup/patch.ts";
-import { SLUGS_KEY, namesOf, parseSlugs } from "./github/slugs.ts";
+import { newDbSeed } from "./db/role.ts";
+import { MENTION_KEY, SLUGS_KEY, namesOf, parseSlugs } from "./github/slugs.ts";
 import { SIM_THRESHOLD } from "./dupes/scan.ts";
-import { splitStageTripsSqlite } from "./db/trip-split.ts";
-import { retireFixAttemptsSqlite } from "./db/fix-retire.ts";
 import { featuresRepoOnlySqlite } from "./db/feature-repo-only.ts";
+import { sonarOptionalSqlite } from "./db/sonar-optional.ts";
+import { sonarPrefixSqlite } from "./db/sonar-prefix.ts";
+import { runnerMaxCallsSqlite } from "./db/runner-max-calls.ts";
+import { takeoverHoursSqlite } from "./db/takeover-hours.ts";
+import { buildClassAutoSqlite } from "./db/build-class-auto.ts";
+import { repoSwitchSqlite } from "./db/repo-switch.ts";
+import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
+import { runsRecheckSqlite } from "./db/runs-recheck.ts";
+import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
+import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
+import { weightAutoSqlite } from "./db/weight-auto.ts";
+import { workspacesOffSqlite } from "./db/workspaces-off.ts";
+import { passRecordsEndedSqlite } from "./db/pass-records-ended.ts";
+import { inboxKeysSqlite } from "./db/inbox-keys.ts";
+import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
+import { widenTaskKinds } from "./db/task-kinds.ts";
+import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
+import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
+import { backfillItemSessionsSqlite } from "./db/item-session-flags.ts";
+import { builtAfterCopy, copyStateSqlite, FAILED_ALONE_EJECTIONS, RETIRED_BATCH_SIZE_DELETE, RETIRED_BATCH_SIZE_ROWS } from "./db/state-copy.ts";
 
 export const DEFAULT_DB = join(homedir(), ".local/share/autocraft/mirror.db");
 
@@ -36,9 +54,10 @@ export function dataDir(env: NodeJS.ProcessEnv = process.env): string {
   return envVar("DATA_DIR", env) || dirname(dbPath(env));
 }
 
-// Columns added to existing tables after their first release. CREATE TABLE IF
-// NOT EXISTS leaves an older table as it was, so these are added here.
-export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
+// Columns added to existing tables before the module state (ADDED_COLUMNS joins the lists).
+const BASE_COLUMNS: [table: string, column: string, type: string][] = [
+  // GitHub's merge state status at the head (BEHIND: the base has commits the head lacks, where branches must be up to date), src/core/facts.ts behind.
+  ["pr_checks", "merge_state", "TEXT"],
   ["opus_reviews", "base_ref", "TEXT"],
   ["fast_track", "weight", "INTEGER NOT NULL DEFAULT 5"],
   ["items", "reactions_count", "INTEGER"],
@@ -49,12 +68,15 @@ export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["discord_channels", "category_id", "TEXT"],
   ["discord_channels", "panel_message", "TEXT"],
   ["discord_channels", "viewable", "INTEGER NOT NULL DEFAULT 1"],
+  // A review channel (src/discord/review-channel.ts); a thread counts under its parent's.
+  ["discord_channels", "review", "INTEGER NOT NULL DEFAULT 0"],
   ["oauth_states", "identity", "TEXT"],
   ["discord_mentions", "signal", "INTEGER NOT NULL DEFAULT 0"],
   ["user_token_revocations", "kind", "TEXT NOT NULL DEFAULT 'grant'"],
   ["user_token_revocations", "aad", "TEXT"],
   ["user_token_revocations", "attempts", "INTEGER NOT NULL DEFAULT 0"],
-  ["repos", "owner", "TEXT NOT NULL DEFAULT 'storytold'"],
+  // Nullable only where it is added to a table of before owners: the owners-explicit migration fills it (src/db/owners-explicit.ts).
+  ["repos", "owner", "TEXT"],
   ["security_calls", "agent_run_id", "INTEGER"],
   ["security_calls", "resumed", "INTEGER NOT NULL DEFAULT 0"],
   ["security_findings", "fix_patch", "TEXT"],
@@ -118,6 +140,8 @@ export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["items", "embed_hash", "TEXT"],
   ["items", "class_hash", "TEXT"],
   ["items", "class_scheme", "TEXT"],
+  // The classifier input hash (class_hash) at which a classify.jev request gave no valid verdict while Jev was up: the Plan then stops holding the prioritize step for that request.
+  ["items", "jev_failed_hash", "TEXT"],
   ["jobs", "repo", "TEXT"],
   ["build_tasks", "patch", "TEXT"],
   ["build_tasks", "warm_key", "TEXT"],
@@ -156,6 +180,46 @@ export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "build_tries", "INTEGER NOT NULL DEFAULT 0"],
   ["merge_batches", "ci_reruns", "INTEGER NOT NULL DEFAULT 0"],
   ["merge_batches", "ci_rerun_at", "TEXT"],
+  // When the first batch PR of the batch's lineage opened (its upstream CI started; a rebuild carries its parent's), and 1 for a top-up and every rebuild of one.
+  ["merge_batches", "opened_at", "TEXT"],
+  ["merge_batches", "topped_up", "INTEGER NOT NULL DEFAULT 0"],
+  // Merge train: the car a batch is built on, the default branch head under the train, and 1 for a car built beside it.
+  ["merge_batches", "below_id", "INTEGER"],
+  ["merge_batches", "root_sha", "TEXT"],
+  ["merge_batches", "side", "INTEGER NOT NULL DEFAULT 0"],
+  // Merge train depth of a repo (null: 1), and why it runs one car at a time.
+  ["merge_repo_state", "train_depth", "INTEGER"],
+  ["merge_repo_state", "train_note", "TEXT"],
+  // Bounded merge train (src/merge/train): the car's culprit call, branch deletion, CI start and silent rebuild, its first failed job
+  // and runs, the layered batch it was built in and the red car it splits; the default branch head the train last accepted.
+  ["merge_batches", "culprit_call", "INTEGER"],
+  ["merge_batches", "branch_gone", "INTEGER NOT NULL DEFAULT 0"],
+  ["merge_batches", "pr_at", "TEXT"],
+  ["merge_batches", "silent_rebuilt", "INTEGER NOT NULL DEFAULT 0"],
+  ["merge_batches", "first_failed_at", "TEXT"],
+  ["merge_batches", "failed_job", "TEXT"],
+  ["merge_batches", "run_ids", "TEXT"],
+  ["merge_batches", "burst_id", "INTEGER"],
+  ["merge_batches", "split_of", "INTEGER"],
+  // Why a superseded car was rebuilt (outside, left, ejected, silent, below); null for any other end.
+  ["merge_batches", "rebuild_reason", "TEXT"],
+  // A red car's triage (a ci-fix of the car that judges the failure and fixes it where clear): when it was asked, and its task.
+  ["merge_batches", "fix_at", "TEXT"],
+  ["merge_batches", "fix_task", "INTEGER"],
+  // The car CI fixes a car was built with (JSON [car_fixes.id]).
+  ["merge_batches", "car_fixes", "TEXT"],
+  // A red car's PRs moved to the top of the train while its failure is diagnosed (src/merge/train/failure.ts moveRed).
+  ["merge_batches", "moved", "INTEGER NOT NULL DEFAULT 0"],
+  ["merge_repo_state", "main_sha", "TEXT"],
+  ["merge_repo_state", "main_by", "TEXT"],
+  ["merge_repo_state", "main_at", "TEXT"],
+  // An outside push the train waits on to settle (src/merge/train/outside.ts outsideSettles): the head, since when it is the head,
+  // and when the series of outside pushes began.
+  ["merge_repo_state", "outside_sha", "TEXT"],
+  ["merge_repo_state", "outside_at", "TEXT"],
+  ["merge_repo_state", "outside_first", "TEXT"],
+  // The train's per-PR marks across passes, which may run in any merge job (src/data/merge/train.ts TrainMarks): JSON.
+  ["merge_repo_state", "train_marks", "TEXT"],
   ["fixups", "source", "TEXT"],
   // A model patch waiting for its lint task: the patch, the task, the lint round and the lint state (pending, requeued).
   ["fixups", "patch", "TEXT"],
@@ -181,6 +245,8 @@ export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["build_tasks", "warm_image", "TEXT"],
   // The AutoCraft version (runner image) a warm task was queued under: a failed task blocks a retry only under the same version.
   ["build_tasks", "warm_version", "TEXT"],
+  // The producer revision (WARM_PRODUCER_REV, src/build/warm-queue.ts) a warm task was queued under; NULL on older rows.
+  ["build_tasks", "warm_rev", "INTEGER"],
   ["decisions", "recommended_reason", "TEXT"],
   ["decisions", "recommend_failures", "INTEGER"],
   ["decisions", "recommend_failed_at", "TEXT"],
@@ -190,6 +256,7 @@ export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["decisions", "prepared_discussion", "TEXT"],
   ["decisions", "prepare_failed_head", "TEXT"],
   ["decisions", "prepare_requested_at", "TEXT"],
+  // The repo's switch (src/data/control/repos.ts): it gates automatic work, on items nobody started.
   ["tracked_repos", "pipeline", "INTEGER NOT NULL DEFAULT 0"],
   ["conversation_turns", "seq", "INTEGER"],
   ["conversation_turns", "claim", "TEXT"],
@@ -201,6 +268,10 @@ export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["agent_runs", "user_login", "TEXT"],
   ["agent_runs", "harness", "TEXT"],
   ["agent_runs", "reported_model", "TEXT"],
+  // The remote call a Task Runner's lease ran (one call has a run per lease), and, for a lease the model's safety filter declined,
+  // what became of the call: `retried` (sent to another Task Runner or tier) or `failed` (nothing else could take it).
+  ["agent_runs", "call_id", "INTEGER"],
+  ["agent_runs", "refusal", "TEXT"],
   ["mcp_tokens", "can_run", "INTEGER NOT NULL DEFAULT 0"],
   ["mcp_tokens", "idle_claim_at", "INTEGER"],
   ["mcp_tokens", "idle_tiers", "TEXT"],
@@ -270,6 +341,7 @@ export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "pick_until", "INTEGER"],
   ["remote_calls", "no_taker_since", "INTEGER"],
   ["mcp_tokens", "can_agent", "INTEGER NOT NULL DEFAULT 0"],
+  ["mcp_tokens", "parent_id", "INTEGER"],
   ["runner_logins", "want_agent", "INTEGER NOT NULL DEFAULT 1"],
   ["runner_logins", "want_answer", "INTEGER NOT NULL DEFAULT 0"],
   ["github_commands", "ref_repo", "TEXT"],
@@ -301,6 +373,13 @@ export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["workspaces", "prepared", "TEXT"],
   ["workspaces", "warm", "TEXT"],
   ["workspaces", "warm_commit", "TEXT"],
+  // Why a workspace failed, where it matters to a fix session's start count (src/fixsession/workspace.ts): capacity, or null.
+  ["workspaces", "fail_kind", "TEXT"],
+  // The toolchain image a workspace was made with (src/build/toolchain-choice.ts); rows from before held rust-stable.
+  ["workspaces", "toolchain", "TEXT NOT NULL DEFAULT 'rust-stable'"],
+  // The serve lease of a workspace's tool calls (src/build/workspace-host.ts): the holder process and when its lease runs out.
+  ["workspaces", "served_by", "TEXT"],
+  ["workspaces", "served_until", "TEXT"],
   ["remote_calls", "base_stdin", "TEXT"],
   // A call only this user's own Task Runners take: a maintainer's conversation turn runs on their own inference.
   ["remote_calls", "for_login", "TEXT COLLATE NOCASE"],
@@ -311,12 +390,42 @@ export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   // A call a model's safety filter declined: its retry elsewhere, and the runner token it is not offered to again.
   ["remote_calls", "refusals", "INTEGER NOT NULL DEFAULT 0"],
   ["remote_calls", "refused_token", "INTEGER"],
+  // A give-back after a local setup failure: the short wait before the same login may take it again, and how many got it.
+  ["remote_calls", "release_wait_ms", "INTEGER"],
+  ["remote_calls", "setup_retries", "INTEGER NOT NULL DEFAULT 0"],
+  // The runner token of the last give-back or failed try: only that Task Runner skips the call; null on rows of before it, which skip released_by's runners.
+  ["remote_calls", "released_token", "INTEGER"],
+  // A lease whose time limit is cut to the room its Task Runner's harness login had before its refresh (src/remote/view.ts LOGIN_CUT_MIN_MS); null: the call's own timeout_ms.
+  ["remote_calls", "lease_timeout_ms", "INTEGER"],
+  // A run its helper stopped at its progress limits (TaskBundle.capSeconds, idleSeconds): JSON {limit, lastText}; the call failed without a retry.
+  ["remote_calls", "stop", "TEXT"],
+  // The workspace whose tools a workspace session's call uses (src/build/workspace-call.ts): the session's own call, or a
+  // read-only sibling beside it (a review's specialist passes), which workspaces.remote_call_id does not name.
+  ["remote_calls", "workspace_id", "INTEGER"],
+  // When a give-back check first found the call's bound login able to take it or not full (src/runner/core-route.ts
+  // giveBackCheck), so 'stayed full' at the queue limit also counts the looks made before the caller's job parked. NULL: none yet.
+  ["remote_calls", "room_seen_at", "INTEGER"],
+  // The turns of a task run whose call ended because its Task Runner's harness login had to be renewed (TurnCut `login`), summed per task against LOGIN_CUTS_MAX.
+  ["task_runs", "login_cuts", "INTEGER NOT NULL DEFAULT 0"],
+  // The turns of a task run whose call reported no cost (a turn its helper stopped); `cost` holds only the reported costs.
+  ["task_runs", "cost_unreported", "INTEGER NOT NULL DEFAULT 0"],
+  // The run's first model call (task_runs.call_id holds its latest), for the self-evaluation's start-gap detector.
+  ["task_runs", "first_call_id", "TEXT"],
+  // JSON PassRecord: a try's passes plan and each pass's latest call (src/task/session.ts), so a resumed try or a continuation rebuilds the plan and adopts the calls.
+  ["task_runs", "pass_record", "TEXT"],
+  // JSON ReviewSteer: how a review run kept through someone else's push was steered to the new head (src/task/review/steer.ts).
+  ["task_runs", "steer_record", "TEXT"],
+  // When a Task Runner's harness login renews, while its claims name less room on that login than a longer call needs; null after a claim with room.
+  ["remote_helpers", "login_renews_at", "INTEGER"],
   // The login whose conversation message the reply that wrote the choices answered.
   ["decision_choices", "asked_by", "TEXT"],
   // Build pod placement and capacity (src/build/pods.ts, src/build/sizing.ts).
   ["build_pod_runs", "node", "TEXT"],
   ["build_pod_runs", "reserved_cpu_m", "INTEGER"],
   ["build_pod_runs", "reserved_mem_bytes", "INTEGER"],
+  // The run's reserved limits of CPU and memory, which a quota on limits.cpu or limits.memory counts (src/build/launcher.ts readView); null on runs of before them.
+  ["build_pod_runs", "reserved_lim_cpu_m", "INTEGER"],
+  ["build_pod_runs", "reserved_lim_mem_bytes", "INTEGER"],
   ["build_pod_runs", "disruptions", "INTEGER NOT NULL DEFAULT 0"],
   ["build_pod_runs", "replaces", "INTEGER NOT NULL DEFAULT 0"],
   // How far a running step container's output reached the task log (src/build/launcher.ts podLog).
@@ -325,15 +434,101 @@ export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["build_sizes", "warm_target", "TEXT NOT NULL DEFAULT 'auto'"],
   // Whether a repository's memory row is an operator's size, an OOM floor, or unused (src/build/sizing.ts).
   ["build_sizes", "memory_source", "TEXT NOT NULL DEFAULT 'operator'"],
+  // Who queued a workspace call through the MCP Connector's workspace tools (src/build/agent-workspaces.ts); the runner's agent server runs only these.
+  ["workspace_calls", "agent_login", "TEXT"],
+  // A build call on an agent workspace: each line's state as the runner moves through them (JSON BuildProgress), and on the
+  // shell rows the build runs, the build's own row (src/build/agent-workspaces.ts).
+  ["workspace_calls", "progress", "TEXT"],
+  ["workspace_calls", "parent_id", "INTEGER"],
+  // 1: an operator granted the login the workspaces permission (`access workspaces`), which the MCP Connector's workspace tools need; operators and maintainers also have it by default (see workspaces_off).
+  ["access", "workspaces", "INTEGER NOT NULL DEFAULT 0"],
+  // 1: an operator turned the workspaces permission off for the login, which operators and maintainers otherwise have by default.
+  ["access", "workspaces_off", "INTEGER NOT NULL DEFAULT 0"],
+  // An operator's per-login limits for the login's agent workspaces (`access limits`, src/build/agent-workspaces.ts) and agent
+  // build pods at once (src/build/agent-build-slots.ts), 1 to 1000; NULL: the instance setting (agent_workspaces_per_login,
+  // agent_build_slots_per_login) applies. Only operators write them.
+  ["access", "agent_workspaces_max", "INTEGER"],
+  ["access", "agent_build_slots_max", "INTEGER"],
   // The login whose own Task Runners run a try session's model call (src/build/workspace-session.ts).
   ["workspace_sessions", "for_login", "TEXT COLLATE NOCASE"],
+  // Maintainer workflow (src/workflow): which model a repo runs (legacy | new, set by `workflow flip`), the parsed answer of a
+  // GitHub comment, and the workflow a pre-approved merge works for.
+  ["tracked_repos", "workflow", "TEXT NOT NULL DEFAULT 'legacy'"],
+  ["github_commands", "parsed", "TEXT"],
+  ["preapprovals", "workflow_id", "INTEGER"],
+  // What a review of an item on the maintainer workflow adds (JSON {outside_purpose: {lines, note} | null, recommendation: string | null}).
+  ["opus_reviews", "workflow", "TEXT"],
+  // The step a maintainer workflow is at, recorded by its advance pass (src/workflow/advance.ts).
+  ["item_workflows", "step", "TEXT"],
+  // The PR an implement workflow works on, written by linkWorkflows (src/data/workflow/link.ts).
+  ["item_workflows", "pr_number", "INTEGER"],
+  // How often a workflow row was written, and the PR head a person accepted (src/core/evidence.ts acceptedHeads).
+  ["item_workflows", "version", "INTEGER NOT NULL DEFAULT 0"],
+  ["item_workflows", "accepted_head", "TEXT"],
+  // Why a merge leg ended, as a code with what it names (src/core/codes.ts StopCode).
+  // How many drop cool-offs a Task Runner credential had in a row, and when the last one started: the next one lasts twice as long within a day.
+  ["remote_runner_cooloffs", "drop_cooloffs", "INTEGER NOT NULL DEFAULT 0"],
+  ["remote_runner_cooloffs", "drop_cooloff_at", "INTEGER"],
+  ["preapprovals", "reason_code", "TEXT"],
+  ["preapprovals", "reason_params", "TEXT"],
+  // A review a person asked for of a PR that merges without one, and when the question an answer is for was asked.
+  ["item_workflows", "review_asked_at", "TEXT"],
+  // A row the automatic merge rule started: the person whose answer last ran on it (src/workflow/asked.ts).
+  ["item_workflows", "taken_by", "TEXT"],
+  // The waits whose questions closed by themselves at one head (JSON {head, waits}, src/workflow/advance.ts): each closes so once there.
+  ["item_workflows", "closed_waits", "TEXT"],
+  // The PR head a person last started, approved, answered or commanded the workflow at: fork CI runs are approved there only.
+  ["item_workflows", "person_head", "TEXT"],
+  ["workflow_events", "seen_at", "TEXT"],
+  // Why the token endpoint refused the login's refresh token ("<error>: <error_description>"), kept while the row is refresh-failed.
+  ["user_tokens", "refresh_error", "TEXT"],
+  // The workflow a held follow-up issue belonged to and its merge approval when it was held (the old core's held follow-ups).
+  ["held_followups", "workflow_id", "INTEGER"],
+  ["held_followups", "approved_at", "TEXT"],
+  // How a person's close ends the item: completed | not-planned | duplicate <repo>#<n>; null: no reason given (src/act/index.ts).
+  ["workflow_actions", "close_as", "TEXT"],
+  // The chat conversation a turn belongs to: its item's main conversation (src/data/chat).
+  ["conversation_turns", "conversation_id", "INTEGER"],
+  // The question of a status comment whose asked people were last pinged in a reply (src/prstatus/ping.ts).
+  ["pr_status_comments", "pinged", "TEXT"],
+  ["pr_status_comments", "ping_failures", "INTEGER NOT NULL DEFAULT 0"],
+  // Model replies at a red default-branch head that sorted none of its failed checks (src/mainfix): the third gives the head up.
+  ["main_fixes", "tries", "INTEGER NOT NULL DEFAULT 0"],
+  // Who last flipped the repo's switch (tracked_repos.pipeline), and when.
+  ["tracked_repos", "switched_by", "TEXT"],
+  ["tracked_repos", "switched_at", "TEXT"],
+  // When the sync last read the commit among the PR's commits: rows older than the PR's newest are from before a force-push.
+  ["pr_commits", "seen_at", "TEXT"],
+  // The AutoCraft image every pod of a build pod run uses, fixed when its first pod is created (src/build/launcher.ts).
+  ["build_pod_runs", "image", "TEXT"],
+  // Restarts of a build pod run from its first stage on a new volume when its volume's node stayed full (src/build/launcher.ts).
+  ["build_pod_runs", "restarts", "INTEGER NOT NULL DEFAULT 0"],
+  // Time a build pod run's pods waited, unscheduled, for room on a node, and since when its current pod waits: its deadline counts neither (src/build/launcher.ts).
+  ["build_pod_runs", "waited_ms", "INTEGER NOT NULL DEFAULT 0"],
+  ["build_pod_runs", "waiting_since", "TEXT"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.
 // Covering indexes on the hash columns let the planner compare stored hashes without reading item rows.
 // The trigger clears the hashes of an item whose hashed fields were edited without bringing its own (sync does).
-export const ADDED_INDEXES = [
+const BASE_INDEXES = [
+  // A repo's questions of one kind, open or answered since a time: the car repin reads both (src/data/item openQuestionsIn,
+  // answeredQuestionsSince).
+  "CREATE INDEX IF NOT EXISTS main.questions_kind ON questions(repo, kind, state, answered_at)",
+  // The PRs that hold a commit a dependency pin names (src/data/deps prsWithCommits).
+  "CREATE INDEX IF NOT EXISTS main.pr_commits_oid ON pr_commits(repo, oid)",
+  // The refused runs newest first (the Agents page's Refused filter), and the later leases of a refused run's call.
+  "CREATE INDEX IF NOT EXISTS main.agent_runs_refused ON agent_runs(id) WHERE refusal IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS main.agent_runs_call ON agent_runs(call_id, id) WHERE call_id IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS main.workspaces_call ON workspaces(remote_call_id) WHERE remote_call_id IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS main.remote_calls_workspace ON remote_calls(workspace_id) WHERE workspace_id IS NOT NULL",
+  // The runner's agent server polls the queued calls of agent workspaces every second (src/build/agent-workspaces.ts).
+  "CREATE INDEX IF NOT EXISTS main.workspace_calls_agent_queued ON workspace_calls(id) WHERE state = 'queued' AND agent_login IS NOT NULL",
+  // The workspace tool hosts look for queued tool calls, and for running ones under another holder's lease (src/build/workspace-host.ts).
+  "CREATE INDEX IF NOT EXISTS main.workspace_calls_queued ON workspace_calls(workspace_id) WHERE state = 'queued'",
+  "CREATE INDEX IF NOT EXISTS main.workspace_calls_running ON workspace_calls(workspace_id) WHERE state = 'running'",
+  // The health check's read of the failed tool calls that hit a start deadline: the last hour's count and when the run began, walking back newest first (src/data/build/workspace-calls.ts countStartDeadlines).
+  "CREATE INDEX IF NOT EXISTS main.workspace_calls_failed ON workspace_calls(finished_at) WHERE state = 'failed'",
   // Covers the claims' read of the queued remote calls (src/remote/calls.ts queuedCalls) and the room count, so neither walks the overflow pages of each row's bundle.
   // remote_calls_queued, the same index without the pick columns, stays while the previous release may still read it
   // (INDEXED BY) during a rollout: the deploy migrates the database before the old processes restart. The next release drops it.
@@ -351,6 +546,11 @@ export const ADDED_INDEXES = [
   "CREATE TRIGGER IF NOT EXISTS main.decisions_answered_role AFTER UPDATE OF answered_by ON decisions BEGIN UPDATE decisions SET answered_role = (SELECT role FROM access WHERE login = NEW.answered_by) WHERE id = NEW.id; END",
   "CREATE INDEX IF NOT EXISTS main.comments_mention ON comments(created_at) WHERE mentions_pipeline = 1",
   "CREATE INDEX IF NOT EXISTS main.comments_author_item ON comments(author, repo, number)",
+  // Operators' comments by login without letter case: the owner-statement candidates (src/data/memory/statements.ts).
+  "CREATE INDEX IF NOT EXISTS main.comments_author_nocase ON comments(author COLLATE NOCASE)",
+  // The conversations a person wrote in, by login without letter case (src/data/chat/mine.ts loadSaidRefs: the inbox's asked items).
+  "CREATE INDEX IF NOT EXISTS main.chat_messages_author_nocase ON chat_messages(author COLLATE NOCASE, kind)",
+  "CREATE INDEX IF NOT EXISTS main.conversation_turns_operator ON conversation_turns(login COLLATE NOCASE) WHERE kind = 'operator'",
   "CREATE INDEX IF NOT EXISTS main.dupe_carries_item ON dupe_carries(repo, number)",
   "CREATE INDEX IF NOT EXISTS main.classifications_alone ON classifications(at) WHERE classifier = 'haiku' AND input_hash IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS main.jobs_step_repo ON jobs(step, repo, id)",
@@ -374,16 +574,298 @@ export const ADDED_INDEXES = [
     END`,
 ];
 
+// Columns of the module state that moved out of settings and of the set-based loaders (src/data/<module>). Old keys stay
+// next to the new ones: a re-keyed table keeps its old key columns until the code that reads them is gone.
+const STATE_COLUMNS: [table: string, column: string, type: string][] = [
+  // Webhook-first sync: delivery health, the backstop poll and GitHub's delivery list (src/mirror.ts pollReason).
+  ["sync_state", "webhook_at", "TEXT"],
+  ["sync_state", "webhook_started_at", "TEXT"],
+  ["sync_state", "polled_at", "TEXT"],
+  ["sync_state", "poll_missed_at", "TEXT"],
+  ["sync_state", "poll_missed", "TEXT"],
+  ["sync_state", "deliveries_checked_at", "TEXT"],
+  ["sync_state", "deliveries_failed_at", "TEXT"],
+  // When a sync request's CI wait started: the CI wait cap counts from it, NULL meaning requested_at (src/data/mirror/sync.ts loadSyncRequests).
+  ["sync_requests", "first_at", "TEXT"],
+  // How a Discord link was made: code (dashboard link code) or verify (the public /verify pages).
+  ["discord_links", "source", "TEXT NOT NULL DEFAULT 'code'"],
+  // Statements, round trips and database time of a job, and the effects (GitHub writes, model calls, builds) it made.
+  ["jobs", "db_statements", "INTEGER"],
+  ["jobs", "db_round_trips", "INTEGER"],
+  ["jobs", "db_ms", "INTEGER"],
+  ["jobs", "effects", "INTEGER"],
+  // The job's statements by call site, over all its runs: a JSON array of { site, statements, roundTrips, rows, ms }, the top
+  // sites by round trips and the rest as one "other" entry, adding up to db_statements (src/data/jobs/db-sites.ts).
+  ["jobs", "db_sites", "TEXT"],
+  // A path's minute (src/db/path-meter.ts): the units its rounds handled, the p95 and the oldest of their queue ages, and for
+  // `process:<role>` rows the event-loop use (per mille) and an idle round trip; schema.sql says what each holds.
+  ["db_stats", "units", "INTEGER NOT NULL DEFAULT 0"],
+  ["db_stats", "queue_p95_ms", "INTEGER NOT NULL DEFAULT 0"],
+  ["db_stats", "queue_oldest_ms", "INTEGER NOT NULL DEFAULT 0"],
+  ["db_stats", "loop_use", "INTEGER NOT NULL DEFAULT 0"],
+  ["db_stats", "idle_rtt_ms", "INTEGER NOT NULL DEFAULT 0"],
+  // A step's daily-limit reset (copied from limit_reset_at:<step>); limit_set 0: the row only records a reset and the step's default limit applies.
+  ["stage_limits", "reset_at", "TEXT"],
+  ["stage_limits", "limit_set", "INTEGER NOT NULL DEFAULT 1"],
+  // Duplicate groups keyed by their own id (`<repo>:dupegroup:<lowest member>`, the value decision_id holds), not by a decision.
+  ["dupe_groups", "id", "TEXT"],
+  ["dupe_group_items", "group_id", "TEXT"],
+  // The repo of a batch member, from its batch.
+  ["merge_batch_prs", "repo", "TEXT"],
+  // 1: the member entered its merge train car through AutoCraft's conflict resolution (resolutions), not its head alone.
+  ["merge_batch_prs", "resolved", "INTEGER NOT NULL DEFAULT 0"],
+  // The lowest (repo, number) of a model call's items.
+  ["agent_runs", "first_repo", "TEXT"],
+  ["agent_runs", "first_number", "INTEGER"],
+  // The Task Runner credential whose lease ran the call (user-local mode), so the Agents page filters by runner.
+  ["agent_runs", "token_id", "INTEGER"],
+  // A default-branch head's last result (red, green or optional), kept while a rerun of its checks runs (mainci/classify.ts derive).
+  ["main_ci", "settled_state", "TEXT"],
+  // A Task Runner's idle claim and machine, kept with its status row (copied from mcp_tokens).
+  ["remote_helpers", "idle_claim_at", "INTEGER"],
+  ["remote_helpers", "idle_tiers", "TEXT"],
+  ["remote_helpers", "idle_repos", "TEXT"],
+  ["remote_helpers", "machine", "TEXT"],
+  // A statement that is never a memory candidate: AutoCraft's own post.
+  ["owner_statements", "ignored", "INTEGER NOT NULL DEFAULT 0"],
+  // A workflow alert's workflow and recommendation time (decision_id `wf:<workflow_id>:<rec_at>`).
+  ["discord_alert_msgs", "workflow_id", "INTEGER"],
+  ["discord_alert_msgs", "rec_at", "TEXT"],
+  // The model that wrote a question's answer, named in the answer's note line.
+  ["github_commands", "model", "TEXT"],
+  // When a person's turn was answered or failed: a question's lost answer is swept a while after it.
+  ["conversation_turns", "ended_at", "TEXT"],
+  // Review calls at the fail head that ended without a reply (a lost Task Runner, an outage): counted apart from the model's failures.
+  ["review_state", "lost_count", "INTEGER NOT NULL DEFAULT 0"],
+  ["review_state", "lost_at", "TEXT"],
+  // Pre-merge review calls in a row at the head that ended without a reply: they use no try.
+  ["premerge_reviews", "lost", "INTEGER NOT NULL DEFAULT 0"],
+  // Runs of the verification of the head made over an errored one: AutoCraft's own retries of an error.
+  ["verifications", "errors", "INTEGER NOT NULL DEFAULT 0"],
+  // The diff size cap a too-large review hold was made under: a higher cap reviews the head again.
+  ["opus_reviews", "size_cap", "INTEGER"],
+  // The fix session turn (fix_session_turns.id) that wrote a step's stored patch: lint findings go back to that turn's session.
+  ["fixups", "session_turn", "INTEGER"],
+  ["ci_fixes", "session_turn", "INTEGER"],
+  ["conflict_merges", "session_turn", "INTEGER"],
+  ["security_fix_rounds", "session_turn", "INTEGER"],
+  ["main_fixes", "session_turn", "INTEGER"],
+  // Whether a fix session turn's task was a quiet one: a turn whose quiet differs from the last one starts a fresh harness session.
+  ["fix_session_turns", "quiet", "INTEGER NOT NULL DEFAULT 0"],
+  // JSON {kind, question, options}: the one question a review leaves to a person (null: none, and `sure` / `unsure` says so).
+  ["opus_reviews", "decision", "TEXT"],
+  ["opus_review_history", "decision", "TEXT"],
+  ["premerge_reviews", "decision", "TEXT"],
+  // JSON [{doubt, tried}]: correctness questions a review could not settle, filed as follow-ups when a PR approved for merge merges.
+  ["opus_reviews", "doubts", "TEXT"],
+  ["opus_review_history", "doubts", "TEXT"],
+  ["premerge_reviews", "doubts", "TEXT"],
+  // When a history row's unsure no longer sticks to its head: set once for the unsure reviews of the old rules that were reviewed again.
+  ["opus_review_history", "lifted_at", "TEXT"],
+  // JSON Ignored[]: a person's `ignore`s, the links the PR goes on without (src/item/contract.ts ItemRow.ignored).
+  ["item_state", "ignored", "TEXT NOT NULL DEFAULT '[]'"],
+  // What follows the item's next review without asking: 'fix-up' or 'implement' (src/item/contract.ts ItemRow.afterReview).
+  ["item_state", "after_review", "TEXT"],
+  // JSON MergeHeld: a fresh PR kept from merging directly while a car lands (src/item/contract.ts ItemRow.mergeHeld).
+  ["item_state", "merge_held", "TEXT"],
+  // JSON UpdateFirst: the goal work a person set after their `update`, waiting for its merge or held when it will not come (src/item/contract.ts ItemRow.updateFirst).
+  ["item_state", "update_first", "TEXT"],
+  // JSON Carry: a fork's PR AutoCraft carries to a pull request of its own (src/item/contract.ts ItemRow.carry).
+  ["item_state", "carry", "TEXT"],
+  // JSON CarriedFrom: the PR a carrying PR carries, and its author (src/item/contract.ts ItemRow.carriedFrom).
+  ["item_state", "carried_from", "TEXT"],
+  // The head a person's start and merge approval were given at (src/item/contract.ts By.head); a carry needs it at the carried head.
+  ["item_state", "started_head", "TEXT"],
+  ["item_state", "approved_head", "TEXT"],
+  // JSON DroppedWork[]: a person's asked work that did not run on an item approved for merge (src/item/contract.ts ItemRow.droppedWork).
+  ["item_state", "dropped_work", "TEXT"],
+  // 1 while the row's weight is the automatic rule's default, not a number a person gave (src/item/contract.ts ItemRow.weightAuto).
+  ["item_state", "weight_auto", "INTEGER NOT NULL DEFAULT 0"],
+  // 1 when a person's `weight` command set the row's weight, so the automatic rule keeps it (src/item/contract.ts ItemRow.weightGiven).
+  ["item_state", "weight_given", "INTEGER NOT NULL DEFAULT 0"],
+  // JSON ItemKey[]: the items a person's `after #N` holds the item's work behind until they land (src/item/contract.ts ItemRow.after).
+  ["item_state", "after_items", "TEXT NOT NULL DEFAULT '[]'"],
+  // 1 for a dependency the item's text states on a line of its own (`Depends on #N`, src/deps/text.ts holdRefs): its work holds
+  // until the other item lands, not only its merge.
+  ["item_links", "hold", "INTEGER NOT NULL DEFAULT 0"],
+  // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
+  ["task_runs", "fault", "TEXT"],
+  // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.
+  ["remote_calls", "lane", "TEXT"],
+  // When AutoCraft last had the failed runs of the stored head rerun (src/effects/outbox.ts): the first read after it ends the rerun in flight.
+  ["pr_checks", "rerun_at", "TEXT"],
+  // The person whose own Task Runners take an unbound call when no shared runner has room for it (NewCall.fallbackLogin).
+  ["remote_calls", "fallback_login", "TEXT COLLATE NOCASE"],
+  // Whether the Task Runner runs an interactive lane, as its status reports it (HelperStatus.interactiveLane); NULL: not reported.
+  ["remote_helpers", "interactive_lane", "INTEGER"],
+  // The Task Runner's Max calls at once (1 to 64; NULL: DEFAULT_MAX_CALLS), set on the Connect page (src/remote/max-calls.ts).
+  ["remote_helpers", "max_calls", "INTEGER"],
+  // Each writer's latest review of a PR, from the mirror's sync or the landing's live read, and the last failed live read.
+  ["review_gates", "reviews", "TEXT"],
+  ["review_gates", "failed_at", "TEXT"],
+  // The jobs of its task that ended while a run was open and left it to the task's next job (takeOverRun): past RUN_TAKEOVERS_MAX the next job loses it.
+  ["task_runs", "job_ends", "INTEGER NOT NULL DEFAULT 0"],
+  // When an outbox run's claim of a pending effect ends (src/effects/outbox.ts): while it holds, the item's later effects wait.
+  ["effects", "leased_until", "TEXT"],
+  // A parked job (state `waiting`, src/runner/park.ts): the keys whose events wake it (`|call:5|task:9|`), the time the runner
+  // tick wakes it anyway, and how many times it parked (each park is also a resume: `resumes` counts it).
+  ["jobs", "wake_key", "TEXT"],
+  ["jobs", "wake_at", "TEXT"],
+  ["jobs", "waits", "INTEGER NOT NULL DEFAULT 0"],
+  // The workspace a task run requested (src/task/session.ts), noted at the request so the run's next job (after a park or a
+  // restart) goes on in it while it starts; workspace_id stays the workspace the run works in once it is ready.
+  ["task_runs", "requested_workspace_id", "TEXT"],
+  // The process running a workspace call (src/build/holder.ts, `<machine>:<pid>`): a takeover takes only rows whose holder exited.
+  ["workspace_calls", "held_by", "TEXT"],
+  // A gate build task's input (src/build/tasks.ts inputKeyOf): a run that asks again for the same input gets this task back.
+  ["build_tasks", "input_key", "TEXT"],
+  // The task run stage that read a gate build task's result (src/task/build-check.ts, `<run id>/<stage>`): only that stage,
+  // resumed, gets the ended task back.
+  ["build_tasks", "read_by", "TEXT"],
+  // A running job's lease (src/data/jobs/leases.ts): the process that runs it (`<machine>:<pid>`, src/build/holder.ts), the time it
+  // holds it until unless renewed, and the claim number each claim raises, so a holder whose lease was taken over can tell.
+  ["jobs", "held_by", "TEXT"],
+  ["jobs", "held_until", "TEXT"],
+  ["jobs", "hold_epoch", "INTEGER NOT NULL DEFAULT 0"],
+  // A discord.* call's repos that need write permission (src/remote/calls.ts enqueueCall): the private repos its data comes from, a
+  // JSON list; NULL: its items' repos and its job's repo (data/runners callRepos).
+  ["remote_calls", "repos", "TEXT"],
+  // The scheduler's score of a queued call's and a requested workspace's task (src/sched/pass.ts); NULL: no task.
+  ["remote_calls", "sched_score", "REAL"],
+  ["workspaces", "sched_score", "REAL"],
+  // whether the latest lease could be steered (Claim.steer of a protocol 6 claude claim from a helper of 1.16.2 (STEER_HELPER, src/remote/calls.ts) or newer, on a call with stream-json output; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry steer messages (remote_steers).
+  ["remote_calls", "steer", "INTEGER NOT NULL DEFAULT 0"],
+  // Why a merge train car of one rides alone (src/merge/train/risk.ts aloneText): its PR was flagged risky when it was packed; null: not so.
+  ["merge_batches", "alone", "TEXT"],
+  // The workspace pool size the launcher last derived from cluster capacity (src/build/workspace-launch.ts); NULL: workspaceSlots.
+  ["build_envs", "reported_workspace_slots", "INTEGER"],
+  // When a read of the PR's checks last showed CI starting at the stored head (src/github/pr-checks.ts ciStartedIn): the head
+  // changed, a check turned pending or started to run, the set of checks changed, or waiting runs were approved. NULL: no read
+  // showed it since the column was added. The settle bound of the item's CI wait counts from it (CiFacts.held).
+  ["pr_checks", "ci_started_at", "TEXT"],
+  // The default-branch head an update run pinned, which later executions of the open run merge again while the branch holds it (src/task/kinds/update.ts).
+  ["task_runs", "merged_default", "TEXT"],
+  // The saved-state version (src/runner/saved-state.ts) of the build that last parked the job or handed it over because its saved
+  // state was newer than that build: a build older than it does not claim the job. NULL: written before versioning.
+  ["jobs", "saved_version", "INTEGER"],
+  // The saved-state version a journal stage's data and result were written in (src/data/task/stages.ts).
+  ["task_run_stages", "version", "INTEGER NOT NULL DEFAULT 1"],
+  // A job the runner dispatched to the job workers (src/data/jobs/queue.ts dispatchJobs, under job_host `workers`): when it became
+  // claimable (its dispatch, or the wake or resume that queued it again), and its place in the runner's start order, which the
+  // workers claim by. NULL: not dispatched; a job worker claims only dispatched jobs.
+  ["jobs", "dispatched_at", "TEXT"],
+  ["jobs", "dispatch_rank", "INTEGER"],
+  // Since when a job worker's event-loop delay or memory has been at or over its limit (src/jobworker/main.ts); NULL: under both.
+  ["job_workers", "over_since", "TEXT"],
+  // The reference folders whose shingle rebuild keeps failing in that job worker's process, as JSON (src/reference-lint.ts referenceRebuildFailures); NULL: none.
+  ["job_workers", "reference_failing", "TEXT"],
+  // JSON HeadLeft: a run found the PR's live head moved while the mirror still showed the old one (src/item/contract.ts ItemRow.headLeft).
+  ["item_state", "head_left", "TEXT"],
+  // The pull request head in the mirror when a Discord thread's post was written (src/discord/results.ts); '' for an issue or a post before the column.
+  ["discord_follow_posts", "head", "TEXT NOT NULL DEFAULT ''"],
+  // 1 for a turn of an item session (its bundle's itemSession), set when the call is queued, so the queue load reads no bundle.
+  ["remote_calls", "item_session", "INTEGER NOT NULL DEFAULT 0"],
+  // JSON MergeQueued: the head a PR held out of the merge queue only by a merge pause or unread pins was queued at
+  // (src/item/contract.ts ItemRow.mergePaused).
+  ["item_state", "merge_paused", "TEXT"],
+  // What the failing checks' logs a ci-fix run's session was given showed (src/task/kinds/ci-fix.ts), which a resumed run that
+  // goes on in the workspace holding them takes: JSON, the checks with no readable log (unreadChecks), or JSON null when a log was
+  // read. A session started again with logs read afresh records those. SQL NULL: nothing recorded (no such read, or a run started
+  // before the column).
+  ["task_runs", "no_log_checks", "TEXT"],
+  // When a person last asked for a plain issue review, investigated before or not; `investigate` clears it (src/item/contract.ts ItemRow.reviewAskedAt).
+  ["item_state", "review_asked_at", "TEXT"],
+  // When a merge train car's first refused rerun of its failed jobs was taken back (src/merge/train/ci.ts rerunFailed): the
+  // refusal bound counts from it. NULL: none refused, or a rerun started or counts as used since.
+  ["merge_batches", "rerun_refused_at", "TEXT"],
+  // An inbox event's identity (src/data/item/inbox-key.ts): one row per event, so a retry or a resend updates its row. NULL only on a
+  // row an older release stored, which the migration keys (src/db/inbox-keys.ts).
+  ["item_event_inbox", "event_key", "TEXT"],
+  // A re-check event the inbox drain applies in parts (src/item/events.ts drainInbox): the id (`repo#number`) of the last item it
+  // tried, after which the next part goes on. NULL: none tried yet.
+  ["item_event_inbox", "resume_after", "TEXT"],
+  // Restricted Task Runners (src/remote/restricted.ts): a runner credential a Discord member connected from an allowed channel, with
+  // no agent, answering or command scope, that leases only the reviews its owner started from a review channel. `discord_user` is the
+  // keyed hash of the Discord user who connected it.
+  ["mcp_tokens", "restricted", "INTEGER NOT NULL DEFAULT 0"],
+  ["mcp_tokens", "discord_user", "TEXT"],
+  // A channel where `/autocraft runner connect` and `setup` are allowed (a thread counts under its parent's).
+  ["discord_channels", "runner", "INTEGER NOT NULL DEFAULT 0"],
+  // A review that ran (or runs) on its starter's restricted Task Runner: its result is not used for any decision.
+  ["tasks", "restricted", "INTEGER NOT NULL DEFAULT 0"],
+  // A call of a restricted review's run: only then may a restricted Task Runner lease it.
+  ["remote_calls", "restricted", "INTEGER NOT NULL DEFAULT 0"],
+  // 0 for a review-channel review that went to the poster's own restricted Task Runner: not counted against the daily limit.
+  ["discord_review_starts", "shared", "INTEGER NOT NULL DEFAULT 1"],
+  // What a /verify flow is for: 'runner', a restricted Task Runner's posting authorization (/verify/runner); NULL: the contributor role.
+  ["discord_verify_flows", "purpose", "TEXT"],
+  // A job's items and acted when its current run began: a resume or a park carries the earlier runs' counts into the next run, so
+  // the run's own progress is what it added (src/runner/retry-on.ts progressThisRun). NULL: its first run.
+  ["jobs", "items_before", "INTEGER"],
+  ["jobs", "acted_before", "INTEGER"],
+];
+
+const STATE_INDEXES = [
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.dupe_groups_id ON dupe_groups(id)",
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.dupe_group_items_group ON dupe_group_items(group_id, number)",
+  "CREATE INDEX IF NOT EXISTS main.merge_batch_prs_item ON merge_batch_prs(repo, number, head_oid)",
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.discord_alert_msgs_workflow ON discord_alert_msgs(user_hash, workflow_id, rec_at)",
+  "CREATE INDEX IF NOT EXISTS main.fixups_operator_fix ON fixups(operator_fix) WHERE operator_fix IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS main.ci_fixes_lint_task ON ci_fixes(lint_task) WHERE lint_task IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS main.conflict_merges_lint_task ON conflict_merges(lint_task) WHERE lint_task IS NOT NULL",
+  // The calls that ended lately (the live board's workers), and a repo's newest calls (the activity feed of one repo).
+  "CREATE INDEX IF NOT EXISTS main.agent_runs_ended ON agent_runs(ended_at)",
+  "CREATE INDEX IF NOT EXISTS main.agent_runs_first ON agent_runs(first_repo, started_at)",
+  // One Task Runner's or one person's calls, newest first (the Agents page's runner and person filters).
+  "CREATE INDEX IF NOT EXISTS main.agent_runs_token ON agent_runs(token_id, id) WHERE token_id IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS main.agent_runs_login ON agent_runs(user_login, id) WHERE user_login IS NOT NULL",
+  // The implementation a PR belongs to.
+  "CREATE INDEX IF NOT EXISTS main.implementations_pr ON implementations(repo, pr_number) WHERE pr_number IS NOT NULL",
+  // The implement workflows linked to a PR.
+  "CREATE INDEX IF NOT EXISTS main.item_workflows_pr ON item_workflows(repo, pr_number) WHERE pr_number IS NOT NULL",
+  // One active pre-approved merge leg per PR: a second one is refused by the insert.
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.preapprovals_active ON preapprovals(repo, number) WHERE state IN ('fixup', 'review', 'ci', 'queued')",
+  // The runs that ended on AutoCraft's own fault (the health of `harness`): fault 'own', or layer 'harness' alone from a release
+  // before the fault column.
+  "CREATE INDEX IF NOT EXISTS main.task_runs_fault ON task_runs(ended_at) WHERE fault IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS main.task_runs_layer_harness ON task_runs(id) WHERE layer = 'harness'",
+  // A gate build task's earlier tasks of the same input (createTaskOnce), and at most one open task per input.
+  "CREATE INDEX IF NOT EXISTS main.build_tasks_input ON build_tasks(input_key, id) WHERE input_key IS NOT NULL",
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.build_tasks_input_open ON build_tasks(input_key) WHERE input_key IS NOT NULL AND state IN ('queued', 'claimed', 'running')",
+  // The running jobs whose lease ran out (src/data/jobs/leases.ts expiredHolds).
+  "CREATE INDEX IF NOT EXISTS main.jobs_held_until ON jobs(held_until) WHERE state = 'running'",
+  // The dispatched jobs no worker has claimed yet, in the order the workers claim them (src/data/jobs/queue.ts claimReady).
+  "CREATE INDEX IF NOT EXISTS main.jobs_dispatched ON jobs(dispatch_rank, id) WHERE state = 'queued' AND dispatched_at IS NOT NULL",
+  // The tasks finished in the last day (the Overview count): the finished ones are a small part of the table.
+  "CREATE INDEX IF NOT EXISTS main.tasks_done_ended ON tasks(ended_at) WHERE state = 'done'",
+  // One inbox row per event (src/data/item/inbox.ts addInbox inserts or finds it by its key).
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.item_event_inbox_key ON item_event_inbox(event_key)",
+];
+
+// Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.
+export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [...BASE_COLUMNS, ...STATE_COLUMNS];
+// Indexes on added columns: they can only be created once the column exists.
+export const ADDED_INDEXES: string[] = [...BASE_INDEXES, ...STATE_INDEXES];
+
 // Columns removed after their first release.
-export const DROPPED_COLUMNS: [table: string, column: string][] = [["classifications", "topics"], ["classifications", "area"], ["mcp_tokens", "cooloff_until"]];
+export const DROPPED_COLUMNS: [table: string, column: string][] = [
+  ["classifications", "topics"], ["classifications", "area"], ["mcp_tokens", "cooloff_until"],
+  // Link refresh markers: links are found by the mirror, on its events (src/deps/links.ts).
+  ["pr_deps", "linked_head"], ["pr_deps", "linked_body"], ["pr_deps", "linked_at"],
+  ["item_event_inbox", "linked_head"], ["item_event_inbox", "linked_body"], ["item_event_inbox", "linked_at"],
+  // An autorepin's upstream is its task's trigger (TaskTrigger.upstream), not a link row.
+  ["item_links", "task_id"],
+  // Builds from agents run on their workspaces (src/build/agent-workspaces.ts), not as build tasks.
+  ["build_tasks", "started_by"],
+];
 
 /** Appends the stored review rows that the history does not hold yet. */
-export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, trigger, job_id)
-  SELECT repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, NULL, NULL FROM main.opus_reviews o
+export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, decision, doubts, trigger, job_id)
+  SELECT repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, decision, doubts, NULL, NULL FROM main.opus_reviews o
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 21;
+const MIGRATION_VERSION = 38;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -412,20 +894,29 @@ function backfill(db: DatabaseSync): void {
   db.exec("DELETE FROM main.ever_tracked_repos WHERE name LIKE '(security):%'");
   // The GitHub identity is one instance-wide setting; per-repo rows no longer mean anything.
   db.prepare("DELETE FROM main.settings WHERE key LIKE 'repo_identity:%'").run();
-  // Reviews and pre-merge reviews stored before the base branch was recorded count as read against the PR's base at the upgrade,
-  // so the upgrade itself voids no answer or pre-merge review. Once only: a row stored later without a base keeps meaning the default branch.
+  // Reviews stored before the base branch was recorded count as read against the PR's base at the upgrade. Once only: a row
+  // stored later without a base keeps meaning the default branch.
   if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'review_base_backfilled'").get()) {
     db.exec(`UPDATE main.opus_reviews SET base_ref = (SELECT i.base_ref FROM main.items i WHERE i.repo = opus_reviews.repo AND i.number = opus_reviews.number)
-      WHERE base_ref IS NULL`);
-    db.exec(`UPDATE main.premerge_reviews SET base_ref = COALESCE(
-        (SELECT o.base_ref FROM main.opus_reviews o WHERE o.repo = premerge_reviews.repo AND o.number = premerge_reviews.number AND o.head_oid = premerge_reviews.head_oid),
-        (SELECT i.base_ref FROM main.items i WHERE i.repo = premerge_reviews.repo AND i.number = premerge_reviews.number))
       WHERE base_ref IS NULL`);
     db.exec("INSERT OR IGNORE INTO main.settings (key, value) VALUES ('review_base_backfilled', '1')");
   }
   splitRunnerTokens(db);
-  retireFixAttemptsSqlite(db);
   featuresRepoOnlySqlite(db);
+  backfillRefusalsSqlite(db);
+  backfillRunTokensSqlite(db);
+  backfillItemSessionsSqlite(db);
+  sonarOptionalSqlite(db);
+  sonarPrefixSqlite(db);
+  repoSwitchSqlite(db);
+  switchOffUnapprovedSqlite(db);
+  runsRecheckSqlite(db);
+  ownersExplicitSqlite(db);
+  linksOnRowsSqlite(db);
+  weightAutoSqlite(db);
+  workspacesOffSqlite(db);
+  passRecordsEndedSqlite(db);
+  inboxKeysSqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);
@@ -438,10 +929,6 @@ function backfill(db: DatabaseSync): void {
   }
   // The history starts with the stored rows, so an unsure review made before it existed is not lost by a re-review.
   db.exec(HISTORY_COPY_SQL);
-  // Merge? questions of PRs that merged or closed before questions were closed on merge.
-  db.prepare(`UPDATE main.decisions SET answer = 'withdrawn', answered_by = 'pipeline', answered_at = :at, applied_at = :at,
-      answer_note = CASE WHEN (SELECT state FROM main.items i WHERE i.repo = decisions.repo AND i.number = decisions.number) = 'MERGED' THEN 'the PR merged' ELSE 'the PR is closed' END
-    WHERE kind = 'merge' AND answer IS NULL AND EXISTS (SELECT 1 FROM main.items i WHERE i.repo = decisions.repo AND i.number = decisions.number AND i.state IN ('MERGED', 'CLOSED'))`).run({ at: now });
   db.exec("UPDATE main.jobs SET repo = json_extract(params, '$.repo') WHERE repo IS NULL AND json_valid(params) AND json_type(params, '$.repo') = 'text'");
   // Jev's stored flags follow the yes thresholds of src/classify/parse.ts; only rows whose flags differ are written.
   db.prepare(`UPDATE main.classifications SET flags = CASE
@@ -528,37 +1015,12 @@ function migrateValues(db: DatabaseSync): void {
   }
   // The mention flag for the pipeline login and app slugs the comments were last flagged for.
   const settingOf = (key: string) => (db.prepare("SELECT value FROM main.settings WHERE key = ?").get(key) as { value: string } | undefined)?.value;
-  const names = JSON.stringify(namesOf(settingOf("pipeline_login"), parseSlugs(settingOf(SLUGS_KEY))));
+  const names = JSON.stringify(namesOf(settingOf("pipeline_login"), parseSlugs(settingOf(SLUGS_KEY)), null, settingOf(MENTION_KEY) || null));
   const built = (db.prepare("SELECT value FROM main.settings WHERE key = 'mentions_built'").get() as { value: string } | undefined)?.value ?? "";
   if (names !== built) {
     db.exec("BEGIN IMMEDIATE");
     db.prepare("UPDATE main.comments SET mentions_pipeline = body IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(?) j WHERE j.value <> '' AND instr(lower(body), lower('@' || j.value)) > 0)").run(names);
     db.prepare("INSERT INTO main.settings (key, value) VALUES ('mentions_built', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(names);
-    db.exec("COMMIT");
-  }
-  // Once: open decisions whose last prepare kept no card because every drafted card was dropped are prepared again, with the repeat that carries the drop notes.
-  if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'prepare_dropped_redone'").get()) {
-    db.exec("BEGIN IMMEDIATE");
-    db.exec(`UPDATE main.decisions SET prepared_at = NULL, prepared_head = NULL
-      WHERE answer IS NULL AND number IS NOT NULL AND id NOT LIKE '%:dupegroup:%' AND prepared_at IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM main.conversation_cards c WHERE c.repo = decisions.repo AND c.number = decisions.number AND c.state = 'proposed')
-        AND COALESCE((SELECT t.notes FROM main.conversation_turns t WHERE t.repo = decisions.repo AND t.number = decisions.number AND t.kind = 'opus' ORDER BY t.id DESC LIMIT 1), '[]') <> '[]'`);
-    db.exec("INSERT INTO main.settings (key, value) VALUES ('prepare_dropped_redone', '1') ON CONFLICT (key) DO NOTHING");
-    db.exec("COMMIT");
-  }
-  // Once: open decisions prepared before the pick had to keep its card (a pick whose card was dropped) or before an Out of scope
-  // card could carry its public reason are prepared again. Merge and close questions at an old head are left to the set-aside.
-  if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'prepare_pick_redone'").get()) {
-    db.exec("BEGIN IMMEDIATE");
-    db.exec(`UPDATE main.decisions SET prepared_at = NULL, prepared_head = NULL
-      WHERE answer IS NULL AND number IS NOT NULL AND id NOT LIKE '%:dupegroup:%' AND prepared_at IS NOT NULL
-        AND NOT (kind IN ('merge', 'close', 'hold') AND instr(id, '@') > 0
-          AND substr(id, instr(id, '@') + 1) IS NOT (SELECT i.head_oid FROM main.items i WHERE i.repo = decisions.repo AND i.number = decisions.number))
-        AND ((recommended IS NOT NULL AND NOT EXISTS (SELECT 1 FROM main.conversation_cards c WHERE c.repo = decisions.repo AND c.number = decisions.number AND c.state = 'proposed'
-              AND (json_extract(c.params, '$.settle.option') = decisions.recommended OR json_extract(c.params, '$.option') = decisions.recommended)))
-          OR (kind = 'scope' AND EXISTS (SELECT 1 FROM main.conversation_cards c WHERE c.repo = decisions.repo AND c.number = decisions.number AND c.state = 'proposed'
-              AND json_extract(c.params, '$.settle.kind') = 'answer' AND json_extract(c.params, '$.settle.option') = 'close' AND json_extract(c.params, '$.settle.reason') IS NULL)))`);
-    db.exec("INSERT INTO main.settings (key, value) VALUES ('prepare_pick_redone', '1') ON CONFLICT (key) DO NOTHING");
     db.exec("COMMIT");
   }
   // Looked up first: an UPDATE that changes nothing still takes the write lock.
@@ -569,50 +1031,13 @@ function migrateValues(db: DatabaseSync): void {
     const lv = (c: string) => `CASE ${c} WHEN 'critical' THEN 'P0' WHEN 'high' THEN 'P1' WHEN 'normal' THEN 'P2' WHEN 'low' THEN 'P3' ELSE ${c} END`;
     db.exec(`UPDATE main.item_priority SET impact = ${lv("impact")}, jev_impact = ${lv("jev_impact")}, haiku_impact = ${lv("haiku_impact")}`);
   }
-  // Scope recommendations written by the old label mapping (no model behind them) are dropped from open decisions.
-  const MECHANICAL = "kind = 'scope' AND answer IS NULL AND recommended IS NOT NULL AND recommended_by IS NULL";
-  if (db.prepare(`SELECT 1 FROM main.decisions WHERE ${MECHANICAL} LIMIT 1`).get()) db.exec(`UPDATE main.decisions SET recommended = NULL WHERE ${MECHANICAL}`);
-  // Turns stored before seq existed take their place in id order, after the turns that have one; queued, claimed and held turns get theirs when answered.
-  const UNSEQ = "seq IS NULL AND (status IS NULL OR status NOT IN ('pending', 'answering', 'held'))";
-  if (db.prepare(`SELECT 1 FROM main.conversation_turns WHERE ${UNSEQ} LIMIT 1`).get()) {
-    const next = db.prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM main.conversation_turns WHERE repo = ? AND number = ?");
-    const set = db.prepare("UPDATE main.conversation_turns SET seq = ? WHERE id = ?");
-    for (const t of db.prepare(`SELECT id, repo, number FROM main.conversation_turns WHERE ${UNSEQ} ORDER BY id`).all() as { id: number; repo: string; number: number }[])
-      set.run((next.get(t.repo, t.number) as { n: number }).n, t.id);
-  }
-  // Ask comments that failed on the GitHub App's installation token never reached GitHub: they are asked again, as an unsent comment is.
-  const UNSENT_REASONS = ["app identity: no installation token%", "app identity: the GitHub App is not installed%", "app identity: % is not in the GitHub App''s installation%"];
-  const unsentWhere = (prefix: string) => `state = 'comment-failed' AND (${UNSENT_REASONS.map((r) => `reason LIKE '${prefix}${r}'`).join(" OR ")})`;
-  for (const [table, prefix] of [["fixups", ""], ["conflict_merges", ""], ["ci_fixes", "the comment failed: "]] as const) {
-    if (db.prepare(`SELECT 1 FROM main.${table} WHERE ${unsentWhere(prefix)} LIMIT 1`).get()) db.exec(`UPDATE main.${table} SET state = 'comment-unsent' WHERE ${unsentWhere(prefix)}`);
-  }
-  // Conflict merges refused or skipped for size under the whole-file rule are tried again under the section rule.
-  const OLD_SIZE = "state IN ('skipped', 'refused') AND (reason = 'the conflicted files are over the size limit' OR reason LIKE 'the merge is over the % character limit for the check')";
-  if (db.prepare(`SELECT 1 FROM main.conflict_merges WHERE ${OLD_SIZE} LIMIT 1`).get()) db.exec(`DELETE FROM main.conflict_merges WHERE ${OLD_SIZE}`);
-  // Conflict merges skipped or refused for CRLF files or whole-PR size limits are tried again under the per-file rules; the rows stay as history.
-  const OLD_LIMITS = "state IN ('skipped', 'refused') AND (reason LIKE '% has CRLF line endings or is not UTF-8' OR reason IN ('the conflict sections are over the size limit', 'the conflict sections are over the 80000 character limit for the check', 'the resolved sections are over the 80000 character limit for the check'))";
-  if (db.prepare(`SELECT 1 FROM main.conflict_merges WHERE ${OLD_LIMITS} LIMIT 1`).get()) db.exec(`UPDATE main.conflict_merges SET state = 'superseded' WHERE ${OLD_LIMITS}`);
-  // Fix-ups and CI fixes held or failed because a file was over the size limit are tried again: large files are shown in part.
-  const OLD_FIXUP_SIZE = "state = 'too-large' AND reason LIKE '% is over the 40000 character limit'";
-  if (db.prepare(`SELECT 1 FROM main.fixups WHERE ${OLD_FIXUP_SIZE} LIMIT 1`).get()) db.exec(`UPDATE main.fixups SET state = 'superseded' WHERE ${OLD_FIXUP_SIZE}`);
-  // Carry-overs held for the same reason are queued again. A carry has no fixups row, only its own outcome.
+  // Carry-overs held because a file was over the size limit are queued again: large files are shown in part. A carry has only its own outcome.
   const OLD_CARRY_SIZE = "state = 'held' AND outcome LIKE 'too-large: % is over the 40000 character limit'";
   if (db.prepare(`SELECT 1 FROM main.dupe_carries WHERE ${OLD_CARRY_SIZE} LIMIT 1`).get()) db.exec(`UPDATE main.dupe_carries SET state = 'queued', outcome = 'retried: ' || outcome WHERE ${OLD_CARRY_SIZE}`);
-  const OLD_CIFIX_SIZE = "state = 'failed' AND reason = 'the files the failure names are over the size limit'";
-  if (db.prepare(`SELECT 1 FROM main.ci_fixes WHERE ${OLD_CIFIX_SIZE} LIMIT 1`).get()) db.exec(`UPDATE main.ci_fixes SET state = 'superseded' WHERE ${OLD_CIFIX_SIZE}`);
-  // Fix-ups held because they name files a fix-up may not edit are tried again when every named file is editable under the current rule
-  // (Markdown is). Carry-overs skip that check, so they have no such hold. Rows naming build scripts or TOML files stay held.
-  const NOT_EDITABLE = "state = 'too-large' AND reason = 'the fixes name files a fix-up may not edit'";
-  const held = db.prepare(`SELECT rowid AS id, files FROM main.fixups WHERE ${NOT_EDITABLE}`).all() as { id: number; files: string | null }[];
-  for (const h of held) {
-    let files: unknown;
-    try { files = JSON.parse(h.files ?? "[]"); } catch { continue; }
-    if (Array.isArray(files) && files.length && files.every((f) => typeof f === "string" && fixupEditable(f))) db.prepare("UPDATE main.fixups SET state = 'superseded' WHERE rowid = ?").run(h.id);
-  }
-  // Every tracked repo starts with SonarCloud's scan as an optional check, once: an operator's later removal stays.
+  // Every tracked repo starts with SonarCloud's checks as optional, once: an operator's later removal stays.
   if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'optional_checks_seeded'").get()) {
     const put = db.prepare("INSERT OR IGNORE INTO main.settings (key, value) VALUES (?, ?)");
-    for (const r of db.prepare("SELECT name FROM main.tracked_repos").all() as { name: string }[]) put.run(`optional_checks:${r.name}`, JSON.stringify(["sonarcloud / SonarCloud Scan"]));
+    for (const r of db.prepare("SELECT name FROM main.tracked_repos").all() as { name: string }[]) put.run(`optional_checks:${r.name}`, JSON.stringify(DEFAULT_OPTIONAL_CHECKS));
     put.run("optional_checks_seeded", new Date().toISOString());
   }
   // Whole-repo pilot entries became the repo's pipeline flag.
@@ -622,51 +1047,24 @@ function migrateValues(db: DatabaseSync): void {
   if (db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'review_crosschecks'").get()) db.exec("DROP TABLE main.review_crosschecks");
   if (db.prepare("SELECT 1 FROM main.settings WHERE key LIKE 'review\\_batch\\_size:%' ESCAPE '\\' LIMIT 1").get()) db.exec("DELETE FROM main.settings WHERE key LIKE 'review\\_batch\\_size:%' ESCAPE '\\'");
   if (db.prepare("SELECT 1 FROM main.stage_limits WHERE step = 'review-batch'").get()) db.exec("DELETE FROM main.stage_limits WHERE step = 'review-batch'");
+  // The retired batch_size repo setting: the merge train sizes its layers from the repo's ejection share. Rows from before the state
+  // copy (src/db/state-copy.ts) are its input, so they go only once it ran.
+  if (db.prepare(RETIRED_BATCH_SIZE_ROWS("main.")).get()) db.exec(RETIRED_BATCH_SIZE_DELETE("main."));
+  // Failed-alone holds of the merge queue before the train become ejections, keeping their CI fixes.
+  db.exec(FAILED_ALONE_EJECTIONS("main."));
   // The owner directions and their proposals, replaced by owner statements.
   db.exec("DROP TABLE IF EXISTS main.repo_directions; DROP TABLE IF EXISTS main.direction_proposals");
   db.prepare("DELETE FROM main.settings WHERE key = 'direction_proposals_since'").run();
-  if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'ci_first_done'").get()) ciFirst(db);
-  // Once: breaker rows of a whole push stage are split into one row per repo.
-  splitStageTripsSqlite(db);
+  // A user's Max calls at once becomes each of their Task Runners' own.
+  runnerMaxCallsSqlite(db);
+  // The review takeover's days become hours.
+  takeoverHoursSqlite(db);
+  // Build environments that stored the old default priority class give each build pod its own.
+  buildClassAutoSqlite(db);
   // Jev usage saved without a cost is priced from its input tokens.
   const JEV_UNPRICED = "model LIKE 'jev%' AND cost_usd IS NULL AND input_tokens IS NOT NULL";
   if (db.prepare(`SELECT 1 FROM main.token_usage WHERE ${JEV_UNPRICED} LIMIT 1`).get()) {
     db.prepare(`UPDATE main.token_usage SET cost_usd = input_tokens * ? WHERE ${JEV_UNPRICED}`).run(JEV_USD_PER_INPUT_TOKEN);
-  }
-}
-
-// Upstream CI is the check for PRs and batches in repos that have it: queued `tests` verifications are settled as
-// ci-enough (their sandbox tasks cancelled), batches still in the sandbox check go on without it, and stored batch
-// sizes below the starting size of 20 are raised to it. Runs once.
-function ciFirst(db: DatabaseSync): void {
-  const at = new Date().toISOString();
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'ci_first_done'").get()) {
-      const cancel = db.prepare("UPDATE main.build_tasks SET state = 'cancelled', ended_at = ?, cancel_requested_at = ?, summary = 'Cancelled: upstream CI is the check.' WHERE id = ? AND state IN ('queued', 'claimed', 'running')");
-      const settle = db.prepare(`UPDATE main.verifications SET kind = 'ci-enough', state = 'ci-enough', plan = NULL, head_task_id = NULL, base_task_id = NULL,
-        reason = 'Upstream CI runs the full gate; the merge waits for it to be green.', summary = 'Upstream CI runs the full gate; the merge waits for it to be green.', finished_at = ?
-        WHERE repo = ? AND number = ? AND head_sha = ?`);
-      const stage = db.prepare("INSERT INTO main.stages (repo, number, stage, at, actor, note) VALUES (?, ?, 'verify-ci-enough', ?, 'verify', ?)");
-      for (const v of db.prepare("SELECT repo, number, head_sha, head_task_id, base_task_id FROM main.verifications WHERE kind = 'tests' AND state IN ('planned', 'running')").all() as
-        { repo: string; number: number; head_sha: string; head_task_id: number | null; base_task_id: number | null }[]) {
-        if (noCiFrom(db.prepare(NO_CI_SQL).all(v.repo, NO_CI_SAMPLE) as { overall: string | null }[])) continue;
-        for (const t of [v.head_task_id, v.base_task_id]) if (t !== null) cancel.run(at, at, t);
-        settle.run(at, v.repo, v.number, v.head_sha);
-        stage.run(v.repo, v.number, at, `ci-enough at ${v.head_sha.slice(0, 7)}: upstream CI is the check`);
-      }
-      // A batch that was checking in the sandbox has its PR opened by the next merge run.
-      for (const b of db.prepare("SELECT id, task_id FROM main.merge_batches WHERE state = 'checking' AND task_id IS NOT NULL").all() as { id: number; task_id: number }[]) {
-        cancel.run(at, at, b.task_id);
-        db.prepare("UPDATE main.merge_batches SET task_id = NULL, summary = NULL, retries = 0, updated_at = ? WHERE id = ?").run(at, b.id);
-      }
-      db.prepare("UPDATE main.settings SET value = '20' WHERE key LIKE 'batch\\_size:%' ESCAPE '\\' AND CAST(value AS INTEGER) < 20").run();
-      db.exec("INSERT INTO main.settings (key, value) VALUES ('ci_first_done', '1')");
-    }
-    db.exec("COMMIT");
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
   }
 }
 
@@ -743,23 +1141,6 @@ function buildItemStage(db: DatabaseSync): void {
   }
 }
 
-// Fills decision_items once for batch decisions asked before the triggers existed.
-function buildDecisionItems(db: DatabaseSync): void {
-  if (db.prepare("SELECT 1 FROM main.settings WHERE key = 'decision_items_built'").get()) return;
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    db.exec(`INSERT OR IGNORE INTO main.decision_items (repo, number, decision_id)
-      SELECT json_extract(j.value, '$.repo'), json_extract(j.value, '$.number'), d.id FROM main.decisions d, json_each(d.items) j
-      WHERE d.number IS NULL AND json_valid(d.items) AND json_type(d.items) = 'array'
-        AND typeof(json_extract(j.value, '$.repo')) = 'text' AND typeof(json_extract(j.value, '$.number')) = 'integer'`);
-    db.exec("INSERT OR IGNORE INTO main.settings (key, value) VALUES ('decision_items_built', '1')");
-    db.exec("COMMIT");
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
-  }
-}
-
 /** Identifies the schema this code expects; the database stores the stamp it was last migrated with. */
 function schemaStamp(sql: string): string {
   return createHash("sha256").update(sql).update(JSON.stringify([ADDED_COLUMNS, DROPPED_COLUMNS, ADDED_INDEXES, MIGRATION_VERSION, liveSql(), planChangesSql(), BOOKKEEPING_COLUMNS])).digest("hex").slice(0, 16);
@@ -773,7 +1154,10 @@ function stampOf(db: DatabaseSync): string | null {
   }
 }
 
-const ownerRows = (db: DatabaseSync): OwnerRow[] => db.prepare("SELECT name, owner FROM main.repos").all() as OwnerRow[];
+const ownerRows = (db: DatabaseSync): OwnerTable => ({
+  rows: db.prepare("SELECT name, owner FROM main.repos").all() as OwnerRow[],
+  home: (db.prepare("SELECT value FROM main.settings WHERE key = ?").get(HOME_OWNER_KEY) as { value: string } | undefined)?.value ?? null,
+});
 
 /**
  * Opens the database and brings its schema up to date. `busyTimeoutMs` replaces the 30-second busy timeout once the
@@ -788,24 +1172,18 @@ export function connect(path: string = dbPath(), opts: { busyTimeoutMs?: number 
 /** Whether `e` is a lock wait that ran out (SQLITE_BUSY or Postgres 55P03): another connection held the write lock past the timeout. */
 export const isBusy = isLockTimeout;
 
-let newDbSeed: (() => string | undefined) | undefined;
-
-/**
- * Test hook: a SQLite file that does not exist yet starts as a copy of the file `seed()` names (a database migrated to
- * the current schema), so opening it takes the up-to-date path instead of migrating from nothing. Files that exist,
- * and `:memory:`, open as they are.
- */
-export function setNewDbSeed(seed: (() => string | undefined) | undefined): void {
-  newDbSeed = seed;
-}
-
 function open(path: string): DatabaseSync {
   mkdirSync(dirname(path), { recursive: true });
-  if (newDbSeed && path !== ":memory:" && !existsSync(path)) {
-    const from = newDbSeed();
+  const seed = newDbSeed();
+  if (seed && path !== ":memory:" && !existsSync(path)) {
+    const from = seed.file();
     if (from) copyFileSync(from, path);
   }
   const db = new DatabaseSync(path, { timeout: 30_000 });
+  if (seed && path === ":memory:") {
+    const bytes = seed.bytes();
+    if (bytes) db.deserialize(bytes);
+  }
   // WAL so the dashboard can read while a sync writes
   db.exec("PRAGMA journal_mode=WAL");
   // WAL needs no fsync per commit for consistency; a power cut can lose the last commits, not corrupt the file
@@ -821,9 +1199,10 @@ function open(path: string): DatabaseSync {
     return db;
   }
   db.exec(schema);
+  widenTaskKinds(db);
   addColumns(db);
   dropColumns(db);
-  for (const ix of ADDED_INDEXES) db.exec(ix);
+  for (const ix of ADDED_INDEXES) if (!builtAfterCopy(ix)) db.exec(ix);
   // The triggers are dropped and created again in one transaction: no write lands between, and a second process that
   // finished migrating first leaves them as they are.
   db.exec("BEGIN IMMEDIATE");
@@ -839,11 +1218,12 @@ function open(path: string): DatabaseSync {
   }
   migrateValues(db);
   backfill(db);
+  copyStateSqlite(db);
+  for (const ix of ADDED_INDEXES) if (builtAfterCopy(ix)) db.exec(ix);
   buildSearchIndex(db);
   buildHashes(db);
   buildTextRefs(db);
   buildItemStage(db);
-  buildDecisionItems(db);
   // Progress counts from here: the first sync, or now for a new database.
   db.exec(`INSERT OR IGNORE INTO main.settings (key, value) SELECT 'tracking_started_at',
     COALESCE((SELECT MIN(synced_at) FROM main.repos), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`);

@@ -4,12 +4,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fillHarness } from "../src/prompts/harness.ts";
-import { CLAUDE_PROMPTS, EXAMPLES, REFERENCE_NOTE, REFERENCE_TOOLS_NOTE, claudeArgs, claudeParts, joinParts, withoutRepoDir, type ClaudePromptId } from "../src/prompts/index.ts";
+import { CLAUDE_PROMPTS, EXAMPLES, REFERENCE_NOTE, REFERENCE_TOOLS_NOTE, TASK_BUDGET_CLAUDE, claudeArgs, claudeParts, joinParts, withoutRepoDir, type ClaudePromptId } from "../src/prompts/index.ts";
 import { forHarness } from "../src/remote/calls.ts";
 import { agentsDefinition, MCP_PATH } from "../src/sandbox/agents.ts";
 import type { TaskBundle } from "../src/remote/protocol.ts";
 
-const BUNDLE: Omit<TaskBundle, "callId"> = { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "high", timeoutSeconds: 60, maxTurns: 20, stdin: "", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} };
+const BUNDLE: Omit<TaskBundle, "callId"> = { promptId: "dupes.compare-prs.opus", promptVersion: "1", tier: "top", effort: "high", timeoutSeconds: 60, maxTurns: 20, stdin: "", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} };
 
 /** Every way a call of each prompt is rendered: without a checkout, and sandboxed with the reference and docs flags. */
 function cases(): { name: string; id: ClaudePromptId; input: never; sandboxed: boolean; reference: boolean }[] {
@@ -61,18 +61,25 @@ test("a helper's path root moves only the marked sandbox paths and the path argu
   }
   assert.ok(paths > 0 && seen > 0);
 
-  const args = claudeArgs("review.opus", "opus", true, { config: MCP_PATH, servers: ["items"] }, null, false, true, true);
+  const args = claudeArgs("dupes.compare-prs.opus", "opus", true, { config: MCP_PATH, servers: ["items"] }, null, false, true, true);
   const agents = JSON.stringify(agentsDefinition(["items"]));
   const b = { ...BUNDLE, hints: { claude: { args, agents } } };
-  assert.deepEqual(forHarness(b, "claude"), b);
-  const h = forHarness(b, "claude", root).hints.claude!;
+  // A Claude Code that takes every flag the arguments carry (the task budget included).
+  assert.deepEqual(forHarness(b, "claude", "", TASK_BUDGET_CLAUDE), b);
+  const h = forHarness(b, "claude", root, TASK_BUDGET_CLAUDE).hints.claude!;
   const value = (flag: string) => h.args.flatMap((a, i) => (h.args[i - 1] === flag ? [a] : []));
-  assert.deepEqual(value("--add-dir"), [`${root}/repo`, `${root}/repos`, `${root}/repo-docs`]);
+  assert.deepEqual(value("--add-dir"), [`${root}/repo`, `${root}/repos`]);
   assert.deepEqual(value("--mcp-config"), [`${root}/mcp.json`]);
   assert.deepEqual(value("--agents"), [`${root}/agents.json`]);
-  assert.deepEqual(value("--allowedTools")[0]!.split(",").filter((t) => t.startsWith("Read(")), [`Read(/${root}/repo/**)`, `Read(/${root}/repos/**)`, `Read(/${root}/repo-docs/**)`]);
+  assert.deepEqual(value("--allowedTools")[0]!.split(",").filter((t) => t.startsWith("Read(")), [`Read(/${root}/repo/**)`, `Read(/${root}/repos/**)`]);
   assert.deepEqual(value("--disallowedTools"), args.flatMap((a, i) => (args[i - 1] === "--disallowedTools" ? [a] : [])));
-  assert.equal(h.args.filter((a, i) => a !== args[i]).length, 6);
+  assert.equal(h.args.filter((a, i) => a !== args[i]).length, 5);
   assert.ok(h.agents!.includes(`Search ${root}/repo (`) && h.agents!.includes(`${root}/repos/*`));
   assert.equal(h.agents!.split(root).join(""), agents);
+
+  // The prompt with the repo docs (no workspace) roots its /repo-docs mount the same way.
+  const docsArgs = claudeArgs("eval.investigate", "opus", true, undefined, null, false, false, true);
+  const d = forHarness({ ...BUNDLE, hints: { claude: { args: docsArgs } } }, "claude", root, TASK_BUDGET_CLAUDE).hints.claude!;
+  const dirs = d.args.flatMap((a, i) => (d.args[i - 1] === "--add-dir" ? [a] : []));
+  assert.deepEqual(dirs, [`${root}/repo`, `${root}/repo-docs`]);
 });

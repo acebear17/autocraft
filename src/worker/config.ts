@@ -30,7 +30,11 @@ export type WorkerConfig = {
   display: boolean;
   gpu: boolean;
   userns: string;
-  maxSourceMb: number;
+  /**
+   * A local cap on the source a task may unpack to, in MB (MiB), below the coordinator's source size limit the task carries
+   * (`source_max_mib`); absent: the task's limit alone.
+   */
+  maxSourceMb?: number;
   maxStepSec: number;
   /** Shared snapshot store for warm target dirs (see docs/operations.md). */
   warmStore?: { url: string; readKey: string; writeKey?: string; signKey?: KeyObject; verifyKeys: KeyObject[]; timeoutSec: number };
@@ -149,7 +153,7 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
     display: o.display === true,
     gpu: o.gpu === true,
     userns,
-    maxSourceMb: num(o.maxSourceMb, "maxSourceMb", 300, 1, 5000),
+    ...(o.maxSourceMb !== undefined && { maxSourceMb: num(o.maxSourceMb, "maxSourceMb", 0, 1, 16_384) }),
     maxStepSec: num(o.maxStepSec, "maxStepSec", 4 * 3600, 10, 48 * 3600),
   };
 }

@@ -1,5 +1,4 @@
-// The item snapshot and the item tools: the snapshot holds GitHub data and
-// decision outcomes only, search finds a word in a comment, results frame
+// The item snapshot and the item tools: the snapshot holds GitHub data only, search finds a word in a comment, results frame
 // GitHub text as untrusted, arguments are validated, and the MCP server
 // answers over stdio.
 import assert from "node:assert/strict";
@@ -9,8 +8,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { connectDb } from "../src/db/open.ts";
-import { writeSnapshot } from "../src/itemtools/snapshot.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
+import type { SnapshotStats } from "../src/itemtools/snapshot.ts";
+import { writeTestSnapshot } from "./test-db.ts";
 import { callTool, openDb } from "../src/itemtools/server/tools.ts";
 import { SCRATCH } from "./scratch.ts";
 
@@ -22,14 +23,14 @@ const cfg = { db: snap, diffs };
 const vec = (...x: number[]) => new Uint8Array(new Float32Array(x).buffer);
 const PRIVATE = "dashboard-only-note-x9";
 let db: DatabaseSync;
-let first: ReturnType<typeof writeSnapshot>;
+let first: SnapshotStats;
 const mirror = () => new DatabaseSync(join(dir, "mirror.db"));
 
 before(async () => {
   mkdirSync(join(diffs, "photocraft"), { recursive: true });
   writeFileSync(join(diffs, "photocraft", "7-abc1234.diff"), "diff --git a/src/a.rs b/src/a.rs\n+let x = 1;\ndiff --git a/src/b.rs b/src/b.rs\n+let y = 2;\n");
   const src = await connectDb(join(dir, "mirror.db"));
-  for (const [name, vis] of [["photocraft", "public"], ["pdfcraft", "public"], ["secretcraft", "internal"]]) await src.prepare("INSERT INTO repos (name, visibility) VALUES (?,?)").run(name, vis);
+  await putRepos(src, [{ name: "photocraft", visibility: "public" }, { name: "pdfcraft", visibility: "public" }, { name: "secretcraft", visibility: "internal" }]);
   await src.prepare(`INSERT INTO items (repo, number, kind, state, title, body) VALUES ('secretcraft', 1, 'issue', 'OPEN', 'Internal plan', 'ligature roadmap')`).run();
   await src.prepare(`INSERT INTO comments (repo, number, id, kind, body) VALUES ('secretcraft', 1, 'sc1', 'comment', 'ligature internal')`).run();
   const item = src.prepare(`INSERT INTO items (repo, number, kind, state, title, body, author, author_association, labels, head_oid) VALUES (?,?,?,?,?,?,?,?,?,?)`);
@@ -45,20 +46,21 @@ before(async () => {
   await e.run("pdfcraft", 1, "m", "h", vec(0, 1), "t");
   await src.prepare("INSERT INTO settings VALUES ('secret_setting', 'SETTING-VALUE')").run();
   await src.prepare("INSERT INTO audit (at, login, action, details) VALUES ('t', 'a', 'x', 'AUDIT-VALUE')").run();
-  await src.prepare(`INSERT INTO decisions (id, kind, repo, number, question, options, asked_at, answer, answer_note, answered_by, answered_at)
-    VALUES ('d1', 'scope', 'photocraft', 7, 'Take it?', '[{"key":"take","label":"Take it"}]', 't', 'take', ?, 'op', '2026-02-01T00:00:00Z')`).run(PRIVATE);
+  await src.prepare(`INSERT INTO questions (repo, number, kind, text, recommendation, cause, asked_at, state, answered_by, answered_at, answer_text)
+    VALUES ('photocraft', 7, 'decision', 'Take it?', '[]', '{}', 't', 'answered', 'op', '2026-02-01T00:00:00Z', ?)`).run(PRIVATE);
+  await src.prepare("INSERT INTO item_events (repo, number, at, kind, actor, state_after, line) VALUES ('photocraft', 7, 't', 'answer', 'op', 'idle', ?)").run(PRIVATE);
+  await src.prepare("INSERT INTO tasks (repo, number, kind, scope, instruction, state, created_at) VALUES ('photocraft', 7, 'do', 'read-only', ?, 'queued', 't')").run(PRIVATE);
   await src.close();
-  first = writeSnapshot(join(dir, "mirror.db"), snap);
+  first = await writeTestSnapshot(join(dir, "mirror.db"), snap);
   db = openDb(snap);
 });
 
 describe("snapshot", () => {
-  test("holds items, comments and decision outcomes, and nothing private", () => {
+  test("holds items and comments, and nothing private", () => {
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((t) => t.name);
-    for (const t of ["settings", "audit", "access", "sessions", "decisions", "decision_comments", "decision_opinions"]) assert.ok(!tables.includes(t), t);
-    const dump = JSON.stringify([db.prepare("SELECT * FROM decision_outcomes").all(), db.prepare("SELECT * FROM meta").all()]);
+    for (const t of ["settings", "audit", "access", "sessions", "questions", "item_events", "item_state", "tasks", "task_runs"]) assert.ok(!tables.includes(t), t);
+    const dump = JSON.stringify(db.prepare("SELECT * FROM meta").all());
     assert.ok(!dump.includes(PRIVATE) && !dump.includes("SETTING-VALUE") && !dump.includes("AUDIT-VALUE"));
-    assert.deepEqual(db.prepare("SELECT kind, answer, answer_label FROM decision_outcomes").all().map((r) => ({ ...r })), [{ kind: "scope", answer: "take", answer_label: "Take it" }]);
     assert.equal((db.prepare("SELECT COUNT(*) AS n FROM comments").get() as { n: number }).n, 2);
   });
 });
@@ -71,7 +73,6 @@ describe("tools", () => {
     assert.match(r.text, /untrusted data/);
     assert.equal(r.text.split("<<<end untrusted>>>").length, 2, "only the real end marker");
     assert.match(r.text, /review approved by dave/);
-    assert.match(r.text, /scope: take \(Take it\), 2026-02-01/);
     assert.ok(!r.text.includes(PRIVATE));
   });
 
@@ -128,10 +129,10 @@ describe("refresh", () => {
   });
 
 
-  test("a snapshot of another schema version is rebuilt", () => {
+  test("a snapshot of another schema version is rebuilt", async () => {
     const x = new DatabaseSync(snap);
     x.exec("UPDATE meta SET value = 'old' WHERE key = 'schema'");
     x.close();
-    assert.equal(writeSnapshot(join(dir, "mirror.db"), snap).rebuilt, true);
+    assert.equal((await writeTestSnapshot(join(dir, "mirror.db"), snap)).rebuilt, true);
   });
 });

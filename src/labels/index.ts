@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { Client } from "../mirror.ts";
-import { approvalOf } from "./approval.ts";
+import { loadRepoSwitches } from "../data/control/index.ts";
 import { applyLabels, ensureLabels, LabelsError } from "./github.ts";
 import { countPlan, planCsv, planLabels } from "./plan.ts";
 import { openDb } from "../db/open.ts";
@@ -55,9 +55,9 @@ async function plan(args: string[]): Promise<void> {
   const path = o.csv ?? join(cacheDir(), `labels-plan-${o.repo}.csv`);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, csv);
-  const a = await approvalOf(await openDb(), o.repo);
+  const a = (await loadRepoSwitches(await openDb(), [o.repo])).get(o.repo);
   console.log(`${o.repo}: ${rows.length} open items; to add ${c.toAdd}, already labelled ${c.already}, unsettled ${c.unsettled}, conflicts ${c.conflicts}`);
-  console.log(`approved for labelling: ${a ? `yes (${a.by}, ${a.at})` : "no"}; csv: ${path}`);
+  console.log(`AutoCraft ${a?.on ? "on" : "off"} for the repo; csv: ${path}`);
   for (const r of rows.filter((x) => x.status === "conflict")) console.log(`  conflict ${o.repo}#${r.number}: settled ${r.settled}, ${r.note}`);
 }
 
@@ -68,8 +68,8 @@ async function apply(args: string[]): Promise<void> {
     const client = new Client(500);
     const r = await applyLabels(await openDb(), client, o.repo, { runId: o.run!, limit: o.limit, apply: o.apply, log: console.log });
     console.log(r.dryRun
-      ? `dry run: ${r.planned} items would be labelled; add --apply to write (needs operator approval)`
-      : `labelled ${r.labeled} of ${r.planned} items in ${r.batches} batches, ${r.skipped} skipped (no longer open), ${r.failed.length} failed${r.failed.length ? ` (${r.failed.join(", ")})` : ""}; points ${client.spent}`);
+      ? `dry run: ${r.planned} items would be labelled${r.capped ? `, ${r.capped.waiting} more wait for the hourly label cap until ${r.capped.until.slice(11, 16)} UTC` : ""}${r.held ? `, ${r.held}` : ""}; add --apply to write`
+      : `labelled ${r.labeled} of ${r.planned} items in ${r.batches} batches, ${r.skipped} skipped (closed or no longer due), ${r.failed.length} failed${r.failed.length ? ` (${r.failed.join(", ")})` : ""}${r.capped ? `; ${r.capped.waiting} wait for the hourly label cap until ${r.capped.until.slice(11, 16)} UTC` : ""}; points ${client.spent}${r.held ? `; ${r.held}` : ""}`);
   } catch (e) {
     if (!(e instanceof LabelsError)) throw e;
     console.error(e.message);

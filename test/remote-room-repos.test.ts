@@ -8,30 +8,35 @@ import { queueRoom, queueRoomPass, setCallContext } from "../src/agents/call.ts"
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { enqueueCall } from "../src/remote/calls.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
-import { setInferenceMode } from "../src/remote/mode.ts";
 import { setUserRepos } from "../src/remote/my-repos.ts";
 import { setUserTasks, TASK_CHOICES } from "../src/remote/my-tasks.ts";
 import { remoteRoom } from "../src/remote/room.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
+import { dropQueueCache } from "../src/data/runners/calls-shared.ts";
+import { markHelperIdle } from "../src/data/runners/index.ts";
+import type { Role } from "../src/dash/types.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 
 test("room is counted per repo: runners with disjoint repos, a call nobody may take", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-room-repos-")), "t.db"));
-  await setInferenceMode(db, "user-local", "test");
   const at = new Date().toISOString();
   const runner = async (login: string, role: string) => {
     await db.run(db.k.insertInto("access").values({ login, role }));
     const id = (await createToken(db, login, "helper", { kind: "runner" })).row.id;
     await storeStatus(db, id, login, parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }));
-    await db.run(db.k.updateTable("mcp_tokens").set({ idle_claim_at: Date.now() }).where("id", "=", id));
+    await markHelperIdle(db, { tokenId: id, login, role: role as Role }, { now: Date.now(), tiers: ["top"] });
     return id;
   };
   const perm = async (login: string, repo: string, permission: string) =>
     await db.run(db.k.insertInto("repo_permissions").values({ login, repo, permission, checked_at: at }).onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet(excluded(["permission", "checked_at"]))));
-  const room = async (repos?: string[]) => await remoteRoom(db, 0, Date.now(), repos);
+  // Rows are written directly: each question is answered from a new reading.
+  const room = async (repos?: string[]) => {
+    dropQueueCache(db);
+    return await remoteRoom(db, 0, Date.now(), repos);
+  };
 
   // The operator takes deckcraft and designcraft only; no permission of theirs on designcraft is cached yet.
   await runner("olga", "operator");
@@ -63,7 +68,7 @@ test("room is counted per repo: runners with disjoint repos, a call nobody may t
   assert.equal(await room(["photocraft", "deckcraft"]), 0, "nobody takes a call on both");
 
   // A job's repo param is added to the repos a pool names.
-  await db.run(db.k.updateTable("mcp_tokens").set({ idle_claim_at: null }).where("id", "=", dave));
+  await db.run(db.k.updateTable("remote_helpers").set({ idle_claim_at: null }).where("token_id", "=", dave));
   await setUserRepos(db, "olga", ["designcraft"]);
   assert.equal(await queueRoom(db, 0, ["designcraft"]), 1);
   const job = (repo: string) => setCallContext({ jobId: 1, step: "opus-review", stage: 5, repo, cancelled: async () => false });
@@ -80,22 +85,21 @@ test("room is counted per repo: runners with disjoint repos, a call nobody may t
 
 test("room and takers count only the runners whose users take the call's task (My tasks)", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-room-tasks-")), "t.db"));
-  await setInferenceMode(db, "user-local", "test");
   await db.run(db.k.insertInto("access").values({ login: "olga", role: "operator" }));
   const id = (await createToken(db, "olga", "helper", { kind: "runner" })).row.id;
   await storeStatus(db, id, "olga", parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }));
-  await db.run(db.k.updateTable("mcp_tokens").set({ idle_claim_at: Date.now() }).where("id", "=", id));
-  await setUserTasks(db, "olga", TASK_CHOICES.map((t) => t.id).filter((t) => t !== "review"));
+  await markHelperIdle(db, { tokenId: id, login: "olga", role: "operator" }, { now: Date.now(), tiers: ["top"] });
+  await setUserTasks(db, "olga", TASK_CHOICES.map((t) => t.id).filter((t) => t !== "dupes"));
   const room = async (repos: string[] | undefined, step: string) => await remoteRoom(db, 0, Date.now(), repos, step);
   assert.ok(await room(["deckcraft"], "fixissue") > 0);
-  assert.equal(await room(["deckcraft"], "opus-review"), 0, "the only runner's user unticked Review");
-  assert.equal(await room(undefined, "opus-review"), 0, "with no repo named as well");
+  assert.equal(await room(["deckcraft"], "dupes-compare"), 0, "the only runner's user unticked Duplicates");
+  assert.equal(await room(undefined, "dupes-compare"), 0, "with no repo named as well");
   const pass = await queueRoomPass(db);
-  assert.equal(await pass.taker(["deckcraft"], "opus-review"), false, "no taker for the unticked task");
+  assert.equal(await pass.taker(["deckcraft"], "dupes-compare"), false, "no taker for the unticked task");
   assert.equal(await pass.taker(["deckcraft"], "fixissue"), true);
-  setCallContext({ jobId: 1, step: "opus-review", stage: 5, repo: "deckcraft", cancelled: async () => false });
+  setCallContext({ jobId: 1, step: "dupes-compare", stage: 3, repo: "deckcraft", cancelled: async () => false });
   try {
-    assert.equal(await queueRoom(db, 0, ["deckcraft"]), 0, "a review job's calls get no room");
+    assert.equal(await queueRoom(db, 0, ["deckcraft"]), 0, "a duplicates job's calls get no room");
   } finally {
     setCallContext(null);
   }

@@ -5,8 +5,15 @@ import { readFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { wsConnect, WsHandshakeError, type WsConn } from "./ws-client.ts";
+import { fakeKubeApi } from "./kube-fake.ts";
 
 export const SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+/**
+ * A failure of an exec's input itself (the local process that produces it failed), not of the connection to the pod: an exec
+ * whose stdin iterator throws one is not marked `transport`.
+ */
+export class LocalInputError extends Error {}
 
 export type ContainerState = {
   waiting?: { reason?: string; message?: string };
@@ -14,7 +21,7 @@ export type ContainerState = {
   terminated?: { exitCode: number; reason?: string; message?: string; startedAt?: string; finishedAt?: string };
 };
 export type ContainerStatus = { name: string; ready?: boolean; state?: ContainerState };
-export type KContainerSpec = { name?: string; resources?: { requests?: Record<string, string>; limits?: Record<string, string> }; restartPolicy?: string };
+export type KContainerSpec = { name?: string; resources?: { requests?: Record<string, string>; limits?: Record<string, string> }; restartPolicy?: string; env?: { name: string; value?: string }[] };
 export type KPod = {
   metadata: { name: string; labels?: Record<string, string>; creationTimestamp?: string; deletionTimestamp?: string };
   spec?: {
@@ -31,15 +38,19 @@ export type KPod = {
     message?: string;
     /** When the kubelet took the pod; unset while it waits for a node. */
     startTime?: string;
-    conditions?: { type: string; status: string; reason?: string; message?: string }[];
+    conditions?: { type: string; status: string; reason?: string; message?: string; lastTransitionTime?: string }[];
     initContainerStatuses?: ContainerStatus[];
     containerStatuses?: ContainerStatus[];
   };
 };
-export type KPvc = { metadata: { name: string; labels?: Record<string, string>; deletionTimestamp?: string } };
+export type KPvc = {
+  metadata: { name: string; labels?: Record<string, string>; annotations?: Record<string, string>; creationTimestamp?: string; deletionTimestamp?: string };
+  spec?: { storageClassName?: string; resources?: { requests?: Record<string, string> } };
+  status?: { phase?: "Pending" | "Bound" | "Lost" };
+};
 export type KNode = {
   metadata: { name: string; labels?: Record<string, string> };
-  spec?: { unschedulable?: boolean };
+  spec?: { unschedulable?: boolean; taints?: { key: string; value?: string; effect: string }[] };
   status?: { conditions?: { type: string; status: string; lastTransitionTime?: string }[]; allocatable?: Record<string, string> };
 };
 export type KResourceQuota = { metadata: { name: string }; status?: { hard?: Record<string, string>; used?: Record<string, string> } };
@@ -74,17 +85,25 @@ export interface EndpointSliceApi {
 /** Cluster reads for the capacity model; a 403 KubeError means the service account may not read that. */
 export interface CapacityApi {
   listNodes(): Promise<KNode[]>;
-  /** Every pod in the cluster that is not finished (Succeeded or Failed). */
-  listClusterPods(): Promise<KPod[]>;
+  /** The namespace's pods that are not finished (Succeeded or Failed). Never cluster-wide: other namespaces' pod specs are not ours to read. */
+  listNamespacePods(ns: string): Promise<KPod[]>;
   /** The namespace's ResourceQuotas. */
   getQuota(ns: string): Promise<KResourceQuota[]>;
+  /** Each node's CPU use in millicores from the metrics API (metrics.k8s.io, metrics-server); absent where no such read exists. */
+  nodeCpuUse?(): Promise<Map<string, number>>;
+}
+
+/** A metrics API CPU quantity (`123456789n`, `1500u`, `250m`, `2`) in millicores, or NaN. */
+export function metricsCpuM(q: string | undefined): number {
+  const m = /^([0-9]+(?:\.[0-9]+)?)(n|u|m)?$/.exec(q ?? "");
+  return m ? Number(m[1]) * { n: 1e-6, u: 1e-3, m: 1, "": 1000 }[m[2] ?? ""]! : NaN;
 }
 
 export interface KubeApi {
   listPods(ns: string, selector: string): Promise<KPod[]>;
   createPod(ns: string, pod: object): Promise<void>;
-  /** A pod that is already gone counts as deleted. */
-  deletePod(ns: string, name: string): Promise<void>;
+  /** A pod that is already gone counts as deleted. `graceSec`: its termination grace (default 5 s; 0 kills it at once). */
+  deletePod(ns: string, name: string, opts?: { graceSec?: number }): Promise<void>;
   /**
    * A container's output, at most `limitBytes` from its start, or from `sinceTime` (RFC 3339, whole seconds: the lines
    * stamped at or after it). `timestamps` puts each line's RFC 3339 nanosecond time and a space before it.
@@ -103,6 +122,11 @@ export interface KubeApi {
    * an ExecResult.
    */
   exec(ns: string, pod: string, container: string, argv: string[], opts: ExecOptions): Promise<ExecResult>;
+  /**
+   * Sets a container's CPU request in place (the pod's `resize` subresource) and returns the pod. The kubelet applies it
+   * afterwards; one it cannot apply now shows as the pod condition PodResizePending (reason Deferred or Infeasible).
+   */
+  resizePodCpu(ns: string, name: string, container: string, cpu: string): Promise<KPod>;
 }
 
 /** `api` with `guard` awaited before every call that changes the cluster or runs a command in it (a fenced leader's check). */
@@ -110,10 +134,11 @@ export function guardedApi(api: KubeApi, guard: () => Promise<void>): KubeApi {
   return {
     ...api,
     createPod: async (ns, pod) => (await guard(), await api.createPod(ns, pod)),
-    deletePod: async (ns, name) => (await guard(), await api.deletePod(ns, name)),
+    deletePod: async (ns, name, opts) => (await guard(), await api.deletePod(ns, name, opts)),
     createPvc: async (ns, pvc) => (await guard(), await api.createPvc(ns, pvc)),
     deletePvc: async (ns, name) => (await guard(), await api.deletePvc(ns, name)),
     exec: async (ns, pod, container, argv, opts) => (await guard(), await api.exec(ns, pod, container, argv, opts)),
+    resizePodCpu: async (ns, name, container, cpu) => (await guard(), await api.resizePodCpu(ns, name, container, cpu)),
   };
 }
 
@@ -122,13 +147,24 @@ export type ExecOptions = {
   stdin?: Buffer | AsyncIterable<Buffer>;
   /** Bytes of stdout and stderr together; past it the stream is closed and `truncated` set. */
   maxOut: number;
+  /**
+   * Takes stdout as it arrives instead of the result's `stdout` (which stays empty; `maxOut` then counts stderr only). A promise
+   * returned holds the stream's reading until it settles, so a slow consumer bounds what is buffered.
+   */
+  onStdout?: (chunk: Buffer) => void | Promise<void>;
+  /** Ends the exec at once when aborted (`error` "aborted", a transport failure). */
+  signal?: AbortSignal;
   /** From the upgrade to the end of the stream. */
   timeoutMs: number;
   /** Default 10 s. */
   connectTimeoutMs?: number;
 };
-/** `exitCode` is null when the command's end was not seen (timeout, truncation, lost stream) or exec failed; `error` says why. */
-export type ExecResult = { exitCode: number | null; stdout: Buffer; stderr: Buffer; truncated: boolean; error?: string };
+/**
+ * `exitCode` is null when the command's end was not seen (timeout, truncation, lost stream) or exec failed; `error` says why.
+ * `transport`: the exec connection failed, not the command: the stream closed before the exit status, the input could not be sent,
+ * the exec passed its time limit, or the kubelet could not run the command.
+ */
+export type ExecResult = { exitCode: number | null; stdout: Buffer; stderr: Buffer; truncated: boolean; error?: string; transport?: true };
 
 /** Where an API server is and how to authenticate to it. `tls: false` is for tests only. */
 export type KubeConn = { host: string; port: number; tls?: boolean; ca?: string | Buffer; token?: string; cert?: string | Buffer; key?: string | Buffer };
@@ -141,10 +177,17 @@ export class KubeError extends Error {
   }
 }
 
+/** A KubeError status of a failure that passes: no connection or answer (0), a timeout, a conflict, a rate limit, a 5xx. */
+export const passingStatus = (status: number): boolean => status === 0 || status === 408 || status === 409 || status === 429 || status >= 500;
+
 const enc = encodeURIComponent;
 
-/** The client for the cluster the runner runs in, or null outside a cluster (no KUBERNETES_SERVICE_HOST). */
+/**
+ * The client for the cluster the runner runs in, or null outside a cluster (no KUBERNETES_SERVICE_HOST). With
+ * AUTOCRAFT_KUBE_FAKE (the load test's cluster stand-in), the client of that fake.
+ */
 export function inClusterApi(env: NodeJS.ProcessEnv = process.env, dir = SA_DIR): (KubeApi & ConfigMapApi & CapacityApi & EndpointSliceApi) | null {
+  if (env.AUTOCRAFT_KUBE_FAKE) return fakeKubeApi(env.AUTOCRAFT_KUBE_FAKE);
   const host = env.KUBERNETES_SERVICE_HOST;
   if (!host) return null;
   const port = Number(env.KUBERNETES_SERVICE_PORT || 443);
@@ -216,13 +259,19 @@ export function kubeApi(conn: KubeConn | (() => KubeConn)): KubeApi & ConfigMapA
   return {
     listPods: async (ns, selector) => (JSON.parse(await call("GET", `${pods(ns)}?labelSelector=${enc(selector)}`)) as { items: KPod[] }).items,
     createPod: async (ns, pod) => void (await call("POST", pods(ns), pod)),
-    deletePod: (ns, name) => call("DELETE", `${pods(ns)}/${enc(name)}?gracePeriodSeconds=5`).then(() => {}, gone),
+    deletePod: (ns, name, opts) => call("DELETE", `${pods(ns)}/${enc(name)}?gracePeriodSeconds=${Math.max(0, Math.floor(opts?.graceSec ?? 5))}`).then(() => {}, gone),
+    resizePodCpu: async (ns, name, container, cpu) => JSON.parse(await call("PATCH", `${pods(ns)}/${enc(name)}/resize`,
+      { spec: { containers: [{ name: container, resources: { requests: { cpu } } }] } }, "application/json", "application/strategic-merge-patch+json")) as KPod,
     podLog: (ns, name, container, limitBytes, opts) => call("GET", `${pods(ns)}/${enc(name)}/log?container=${enc(container)}&limitBytes=${Math.max(1, limitBytes)}${opts?.timestamps ? "&timestamps=true" : ""}${opts?.sinceTime ? `&sinceTime=${enc(opts.sinceTime)}` : ""}`, undefined, "*/*"),
     listPvcs: async (ns, selector) => (JSON.parse(await call("GET", `${pvcs(ns)}?labelSelector=${enc(selector)}`)) as { items: KPvc[] }).items,
     createPvc: async (ns, pvc) => void (await call("POST", pvcs(ns), pvc)),
     deletePvc: (ns, name) => call("DELETE", `${pvcs(ns)}/${enc(name)}`).then(() => {}, gone),
     listNodes: async () => (JSON.parse(await call("GET", "/api/v1/nodes")) as { items: KNode[] }).items,
-    listClusterPods: async () => (JSON.parse(await call("GET", `/api/v1/pods?fieldSelector=${enc("status.phase!=Succeeded,status.phase!=Failed")}`)) as { items: KPod[] }).items,
+    listNamespacePods: async (ns) => (JSON.parse(await call("GET", `${pods(ns)}?fieldSelector=${enc("status.phase!=Succeeded,status.phase!=Failed")}`)) as { items: KPod[] }).items,
+    nodeCpuUse: async () => {
+      const items = (JSON.parse(await call("GET", "/apis/metrics.k8s.io/v1beta1/nodes")) as { items: { metadata: { name: string }; usage?: { cpu?: string } }[] }).items;
+      return new Map(items.flatMap((n) => { const v = metricsCpuM(n.usage?.cpu); return Number.isFinite(v) ? [[n.metadata.name, Math.round(v)] as const] : []; }));
+    },
     getQuota: async (ns) => (JSON.parse(await call("GET", `/api/v1/namespaces/${enc(ns)}/resourcequotas`)) as { items: KResourceQuota[] }).items,
     getNode: (name) => call("GET", `/api/v1/nodes/${enc(name)}`).then((t) => JSON.parse(t) as KNode, (e: unknown) => {
       if (e instanceof KubeError && e.status === 404) return null;
@@ -277,24 +326,41 @@ function execStream(ws: WsConn, o: ExecOptions): Promise<ExecResult> {
   return new Promise((resolve) => {
     const out: Buffer[] = [], err: Buffer[] = [];
     let used = 0, truncated = false, ended = false, sawStatus = false;
-    let exitCode: number | null = null, error: string | undefined;
+    let exitCode: number | null = null, error: string | undefined, transport = false, paused = 0;
     const end = () => {
       if (ended) return;
       ended = true;
       clearTimeout(timer);
       ws.close();
-      resolve({ exitCode, stdout: Buffer.concat(out), stderr: Buffer.concat(err), truncated, ...(error !== undefined ? { error } : {}) });
+      resolve({ exitCode, stdout: Buffer.concat(out), stderr: Buffer.concat(err), truncated, ...(error !== undefined ? { error } : {}), ...(transport ? { transport: true as const } : {}) });
     };
     const timer = setTimeout(() => {
       exitCode = null;
       error = "timed out";
+      transport = true;
       end();
     }, o.timeoutMs);
+    const abort = () => {
+      exitCode = null;
+      error = "aborted";
+      transport = true;
+      end();
+    };
+    if (o.signal?.aborted) queueMicrotask(abort);
+    else o.signal?.addEventListener("abort", abort, { once: true });
     ws.start({
       onMessage: (m) => {
         if (ended || m.length === 0) return;
         const ch = m[0], data = m.subarray(1);
-        if (ch === 1 || ch === 2) {
+        if (ch === 1 && o.onStdout) {
+          const held = o.onStdout(Buffer.from(data));
+          if (held) {
+            if (paused++ === 0) ws.pause();
+            void held.catch(() => {}).then(() => {
+              if (--paused === 0) ws.resume();
+            });
+          }
+        } else if (ch === 1 || ch === 2) {
           const take = data.subarray(0, Math.max(0, o.maxOut - used));
           if (take.length) {
             (ch === 1 ? out : err).push(Buffer.from(take));
@@ -307,10 +373,14 @@ function execStream(ws: WsConn, o: ExecOptions): Promise<ExecResult> {
         } else if (ch === 3) {
           sawStatus = true;
           ({ exitCode, error } = execStatus(data));
+          transport = exitCode === null;
         }
       },
       onClose: (code, reason) => {
-        if (!sawStatus) error = clean(`the stream closed without an exit status (${code}${reason ? ` ${reason}` : ""})`);
+        if (!sawStatus) {
+          error = clean(`the stream closed without an exit status (${code}${reason ? ` ${reason}` : ""})`);
+          transport = true;
+        }
         end();
       },
     });
@@ -331,6 +401,8 @@ function execStream(ws: WsConn, o: ExecOptions): Promise<ExecResult> {
       } catch (e) {
         exitCode = null;
         error = clean(`the input failed: ${(e as Error).message}`);
+        // The input's own failure (LocalInputError: a local process that produced it failed) says nothing about the connection.
+        transport = !(e instanceof LocalInputError);
         return end();
       }
       if (!ended) ws.send(Buffer.from([255, 0]));

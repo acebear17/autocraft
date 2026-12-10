@@ -4,8 +4,8 @@
 import type { Querier } from "./mirror.ts";
 import { ownerOf } from "./owners.ts";
 import type { Db } from "./db/index.ts";
-import { excluded } from "./db/kx.ts";
-// Local, as in mirror.ts: importing it from review/checks.ts closes an import cycle through mirror.ts.
+import { listActivityDue, saveActivity, type ActivityAttempt, type ActivityRead } from "./data/mirror/index.ts";
+// Local, as in mirror.ts: importing it from github/pr-checks.ts closes an import cycle through mirror.ts.
 
 /** Items read per sync pass; a backlog drains over several passes. */
 export const ACTIVITY_PER_PASS = 20;
@@ -18,7 +18,6 @@ export const ACTIVITY_WINDOW_MS = 14 * 86_400_000;
 /** The sync leaves this many points for its other work. */
 const ACTIVITY_MIN_REMAINING = 2000;
 /** Files and commits per query; the same cap the other per-PR reads use. */
-const CAP = 100;
 
 export const ACTIVITY_QUERY = `
 query($owner: String!, $name: String!, $number: Int!) {
@@ -53,55 +52,30 @@ export function commitLogins(authors: Node[]): string[] {
   return [...out].sort();
 }
 
-export async function saveActivity(db: Db, repo: string, number: number, node: Node, item: { head: string | null; updated_at: string | null }, at: string): Promise<void> {
-  await db.write(async () => {
-    const events: Node[] = (node.prTimeline ?? node.issueTimeline)?.nodes ?? [];
-    for (const e of events) {
-      if (!e?.id) continue;
-      const kind = e.__typename === "LabeledEvent" ? "labeled" : e.__typename === "UnlabeledEvent" ? "unlabeled" : e.__typename === "HeadRefForcePushedEvent" ? "force-push" : null;
-      if (!kind) continue;
-      await db.run(db.k.insertInto("item_activity")
-        .values({ repo, number, id: e.id, kind, at: e.createdAt, actor: e.actor?.login ?? null, label: e.label?.name ?? null, before_oid: e.beforeCommit?.oid ?? null, after_oid: e.afterCommit?.oid ?? null })
-        .onConflict((oc) => oc.columns(["repo", "number", "id"]).doUpdateSet(excluded(["kind", "at", "actor", "label", "before_oid", "after_oid"]))));
-    }
-    if (node.__typename === "PullRequest") {
-      const head = node.headRefOid as string;
-      await db.run(db.k.deleteFrom("pr_files").where("repo", "=", repo).where("number", "=", number));
-      for (const f of node.files?.nodes ?? []) {
-        if (!f?.path) continue;
-        await db.run(db.k.insertInto("pr_files")
-          .values({ repo, number, head, path: f.path, additions: f.additions ?? 0, deletions: f.deletions ?? 0, change_type: f.changeType ?? "CHANGED" })
-          .onConflict((oc) => oc.columns(["repo", "number", "head", "path"]).doUpdateSet(excluded(["additions", "deletions", "change_type"]))));
-      }
-      for (const c of node.commits?.nodes ?? []) {
-        if (!c?.commit?.oid) continue;
-        const authors = c.commit.authors?.nodes as Node[] | undefined;
-        await db.run(db.k.insertInto("pr_commits")
-          .values({
-            repo, number, oid: c.commit.oid, committed_at: c.commit.committedDate, author: c.commit.author?.user?.login ?? null, first_seen_at: at,
-            message: c.commit.messageHeadline ?? null, co_authors: authors ? JSON.stringify(commitLogins(authors)) : null,
-          })
-          .onConflict((oc) => oc.columns(["repo", "number", "oid"]).doUpdateSet((eb) => ({
-            committed_at: eb.ref("excluded.committed_at"),
-            author: eb.ref("excluded.author"),
-            message: eb.fn.coalesce("excluded.message", "pr_commits.message"),
-            co_authors: eb.fn.coalesce("excluded.co_authors", "pr_commits.co_authors"),
-          }))));
-      }
-    }
-    await saveSyncState(db, { repo, number, ...item }, at, null, null);
-  });
+/** The read of one item from its GraphQL node: events, and for a PR its files and commits. */
+export function activityRead(repo: string, number: number, node: Node, item: { head: string | null; updated_at: string | null }, at: string): ActivityRead {
+  const events: ActivityRead["events"] = [];
+  for (const e of ((node.prTimeline ?? node.issueTimeline)?.nodes ?? []) as Node[]) {
+    if (!e?.id) continue;
+    const kind = e.__typename === "LabeledEvent" ? "labeled" : e.__typename === "UnlabeledEvent" ? "unlabeled" : e.__typename === "HeadRefForcePushedEvent" ? "force-push" : null;
+    if (!kind) continue;
+    events.push({ id: e.id, kind, at: e.createdAt, actor: e.actor?.login ?? null, label: e.label?.name ?? null, before_oid: e.beforeCommit?.oid ?? null, after_oid: e.afterCommit?.oid ?? null });
+  }
+  const read: ActivityRead = { repo, number, head: item.head, updatedAt: item.updated_at, readAt: at, events };
+  if (node.__typename === "PullRequest") {
+    const files = ((node.files?.nodes ?? []) as Node[]).filter((f) => f?.path)
+      .map((f) => ({ path: f.path as string, additions: f.additions ?? 0, deletions: f.deletions ?? 0, change_type: f.changeType ?? "CHANGED" }));
+    const commits = ((node.commits?.nodes ?? []) as Node[]).filter((c) => c?.commit?.oid).map((c) => {
+      const authors = c.commit.authors?.nodes as Node[] | undefined;
+      return { oid: c.commit.oid as string, committed_at: c.commit.committedDate as string, author: c.commit.author?.user?.login ?? null, message: c.commit.messageHeadline ?? null, co_authors: authors ? JSON.stringify(commitLogins(authors)) : null };
+    });
+    read.pr = { head: node.headRefOid as string, files, commits };
+  }
+  return read;
 }
 
-/**
- * Records the read or the attempt, so the item waits for its next change or the retry time instead of heading every pass.
- * Every column is written: a successful read clears the error and retry time of an earlier failed one.
- */
-async function saveSyncState(db: Db, it: { repo: string; number: number; head: string | null; updated_at: string | null }, at: string, error: string | null, retryAt: string | null): Promise<void> {
-  await db.run(db.k.insertInto("activity_sync")
-    .values({ repo: it.repo, number: it.number, head: it.head, updated_at: it.updated_at, read_at: at, error, retry_at: retryAt })
-    .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(excluded(["head", "updated_at", "read_at", "error", "retry_at"]))));
-}
+/** Items stored in one write. */
+const STORE_EVERY = 20;
 
 /**
  * Reads the items whose head or update time moved since their last read, newest update first, and the ones whose read failed once their
@@ -109,39 +83,55 @@ async function saveSyncState(db: Db, it: { repo: string; number: number; head: s
  */
 export async function syncActivity(db: Db, client: Querier, now: Date = new Date()): Promise<number> {
   const since = new Date(now.getTime() - ACTIVITY_WINDOW_MS).toISOString();
-  const due = await db.all(db.k.selectFrom("items as i")
-    .innerJoin("tracked_repos as t", "t.name", "i.repo")
-    .leftJoin("activity_sync as s", (j) => j.onRef("s.repo", "=", "i.repo").onRef("s.number", "=", "i.number"))
-    .select(["i.repo", "i.number", "i.head_oid as head", "i.updated_at"])
-    .where((eb) => eb.and([
-      eb.or([eb("i.state", "=", "OPEN"), eb("i.updated_at", ">=", since)]),
-      eb.or([
-        eb("s.repo", "is", null),
-        eb("s.head", "is distinct from", eb.ref("i.head_oid")),
-        eb("s.updated_at", "is distinct from", eb.ref("i.updated_at")),
-        eb.and([eb("s.retry_at", "is not", null), eb("s.retry_at", "<=", now.toISOString())]),
-      ]),
-    ]))
-    // SQLite's order for DESC; Postgres would put NULLs first.
-    .orderBy("i.updated_at", (o) => o.desc().nullsLast())
-    .limit(ACTIVITY_PER_PASS));
+  const due = await listActivityDue(db, { since, now: now.toISOString(), limit: ACTIVITY_PER_PASS });
   const started = Date.now();
+  const at = now.toISOString();
+  let reads: ActivityRead[] = [], attempts: ActivityAttempt[] = [];
+  const retryAt = new Date(now.getTime() + RETRY_AFTER_MS).toISOString();
+  // What was read is stored as the pass goes, in one write. When the database rejects a write, its reads are halved until the
+  // rejected ones stand alone, each then recorded as a failed attempt: one bad item among n costs about 2·log2(n) writes, and the
+  // rest of the pass is kept.
+  const save = async (rs: ActivityRead[], as: ActivityAttempt[]): Promise<void> => {
+    try {
+      await saveActivity(db, { reads: rs, attempts: as });
+    } catch (e) {
+      if (!rs.length) throw e;
+      if (rs.length === 1) {
+        const r = rs[0]!;
+        await saveActivity(db, { reads: [], attempts: [...as, { repo: r.repo, number: r.number, head: r.head, updatedAt: r.updatedAt, at, error: String((e as Error)?.message ?? e).slice(0, 200), retryAt }] });
+        return;
+      }
+      const half = Math.ceil(rs.length / 2);
+      await save(rs.slice(0, half), as);
+      await save(rs.slice(half), []);
+    }
+  };
+  const store = async (): Promise<void> => {
+    const part = { reads, attempts };
+    reads = []; attempts = [];
+    await save(part.reads, part.attempts);
+  };
   let read = 0;
+  let limited: unknown = null;
   for (const it of due) {
     if (client.remaining !== null && client.remaining < ACTIVITY_MIN_REMAINING) break;
     if (read > 0 && Date.now() - started > ACTIVITY_PASS_MS) break;
+    const base = { repo: it.repo, number: it.number, head: it.head, updatedAt: it.updated_at };
     try {
       const node = ((await client.query(ACTIVITY_QUERY, { owner: ownerOf(it.repo), name: it.repo, number: it.number })) as Node).repository?.issueOrPullRequest;
       // A deleted or transferred item has no node; the attempt is still recorded.
-      if (node) await saveActivity(db, it.repo, it.number, node, it, now.toISOString());
-      else await saveSyncState(db, it, now.toISOString(), null, null);
+      if (node) reads.push(activityRead(it.repo, it.number, node, { head: it.head, updated_at: it.updated_at }, at));
+      else attempts.push({ ...base, at });
     } catch (e) {
       const msg = String((e as Error)?.message ?? e);
       // The limit applies to every item; the caller logs it and the next pass starts again.
-      if (/rate limit/i.test(msg)) throw e;
-      await saveSyncState(db, it, now.toISOString(), msg.slice(0, 200), new Date(now.getTime() + RETRY_AFTER_MS).toISOString());
+      if (/rate limit/i.test(msg)) { limited = e; break; }
+      attempts.push({ ...base, at, error: msg.slice(0, 200), retryAt });
     }
     read++;
+    if (reads.length + attempts.length >= STORE_EVERY) await store();
   }
+  await store();
+  if (limited) throw limited;
   return read;
 }

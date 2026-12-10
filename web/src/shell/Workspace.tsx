@@ -2,6 +2,7 @@ import { Suspense, useMemo, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle, type ImperativePanelHandle } from "react-resizable-panels";
 import { ArrowLineLeftIcon, ArrowLineRightIcon } from "@phosphor-icons/react";
 import type { PanelDef, ViewDef, ViewProps } from "../registry/types";
+import { LayoutBoundary } from "./LayoutBoundary";
 import { layoutStorage } from "./layoutStorage";
 import { useIsPhone } from "./useMedia";
 import { cn } from "../ui/cn";
@@ -26,7 +27,7 @@ export function Workspace({ view, props }: { view: ViewDef; props: ViewProps }) 
         {view.panels
           .filter((p) => !p.hideOnPhone)
           .map((p) => (
-            <section key={p.id} aria-label={p.title} className="border-b border-line">
+            <section key={p.id} aria-label={p.title} className="border-b border-line last:border-b-0">
               <Suspense fallback={null}><p.component {...props} /></Suspense>
             </section>
           ))}
@@ -41,11 +42,15 @@ export function Workspace({ view, props }: { view: ViewDef; props: ViewProps }) 
           <Suspense fallback={null}><view.toolbar {...props} /></Suspense>
         </div>
       )}
-      <PanelGroup direction="horizontal" autoSaveId={`layout:${view.id}`} storage={storage} className="min-h-0 flex-1">
-        {view.panels.map((p, i) => (
-          <PanelSlot key={p.id} def={p} index={i} last={i === view.panels.length - 1} props={props} />
-        ))}
-      </PanelGroup>
+      <LayoutBoundary autoSaveId={`layout:${view.id}`} storage={storage}>
+        {(gen) => (
+        <PanelGroup key={gen} direction="horizontal" autoSaveId={`layout:${view.id}`} storage={storage} className="min-h-0 flex-1">
+          {view.panels.map((p, i) => (
+            <PanelSlot key={p.id} def={p} index={i} last={i === view.panels.length - 1} props={props} />
+          ))}
+        </PanelGroup>
+        )}
+      </LayoutBoundary>
     </div>
   );
 }

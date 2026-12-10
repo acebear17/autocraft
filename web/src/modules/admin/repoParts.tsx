@@ -1,11 +1,12 @@
 import { useApi } from "../../api/client";
 import type { TrackedRepo } from "../../api/types";
+import { t } from "../../../../src/i18n/index.ts";
 import { Badge } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
+import { Switch } from "../../ui/atoms/Switch";
 import { num, eventTime } from "../../lib/format";
 import { useUser } from "../../shell/UserContext";
 import { ConfirmButton } from "../../ui/molecules/ConfirmButton";
-import { Switch } from "../../ui/atoms/Switch";
 import { useWrite } from "../../lib/hooks";
 import { setRepoOwners } from "../../lib/links";
 import { useCallback, useRef, useState } from "react";
@@ -99,105 +100,6 @@ export function useRepoWrite(): Write {
   );
   return { ...w, run };
 }
-type WriteField = "labels" | "commenting" | "pushing" | "fixing" | "mainFixing" | "ciApproving" | "merging" | "statusComments";
-
-export interface WriteKind {
-  field: WriteField;
-  /** Row title on the detail page */
-  name: string;
-  /** Short badge on the list */
-  short: string;
-  /** What the pipeline does on GitHub when approved */
-  line: string;
-  run: (
-    api: ReturnType<typeof useApi>,
-    name: string,
-    on: boolean,
-  ) => Promise<unknown>;
-}
-
-/** In pipeline order. */
-export const WRITES: WriteKind[] = [
-  {
-    field: "labels",
-    name: "Labels",
-    short: "Labels",
-    line: "Writes labels to issues and pull requests",
-    run: (a, n, on) => a.repoAdmin.approveLabels(n, on),
-  },
-  {
-    field: "commenting",
-    name: "Comment and close",
-    short: "Comment",
-    line: "Comments on and closes issues and pull requests",
-    run: (a, n, on) => a.repoAdmin.approveCommenting(n, on),
-  },
-  {
-    field: "pushing",
-    name: "Push fix-ups",
-    short: "Push",
-    line: "Pushes fix-up commits to contributor branches",
-    run: (a, n, on) => a.repoAdmin.approvePushing(n, on),
-  },
-  {
-    field: "fixing",
-    name: "Issue implementations",
-    short: "Implement",
-    line: "Implements queued issues: pushes to the pipeline fork, opens pull requests and comments on issues",
-    run: (a, n, on) => a.repoAdmin.approveFixing(n, on),
-  },
-  {
-    field: "mainFixing",
-    name: "Fix red main",
-    short: "Main",
-    line: "Reruns flaky failed jobs on a red default branch and opens an issue on an operator's answer",
-    run: (a, n, on) => a.repoAdmin.approveMainFixing(n, on),
-  },
-  {
-    field: "ciApproving",
-    name: "CI runs",
-    short: "CI",
-    line: "Approves waiting CI runs of reviewed outside pull requests",
-    run: (a, n, on) => a.repoAdmin.approveCiRuns(n, on),
-  },
-  {
-    field: "merging",
-    name: "Merge",
-    short: "Merge",
-    line: "Merges pull requests that pass the merge rules, through safe-merge",
-    run: (a, n, on) => a.repoAdmin.approveMerging(n, on),
-  },
-  {
-    field: "statusComments",
-    name: "PR status comment",
-    short: "Status",
-    line: "Keeps one status comment on each pull request, edited in place as it moves through review and the merge queue",
-    run: (a, n, on) => a.repoAdmin.approveStatusComments(n, on),
-  },
-];
-
-/** The repo with one write's approval switched, as the press shows it before the server answers. */
-export const approvalPatch = (w: WriteKind, on: boolean, by: string) => (r: TrackedRepo): Partial<TrackedRepo> => ({
-  [w.field]: { ...r[w.field], approved: on, approvedBy: on ? by : null, approvedAt: null },
-});
-
-export const approved = (r: TrackedRepo) =>
-  WRITES.filter((w) => r[w.field]?.approved);
-
-export function WriteBadges({ r }: { r: TrackedRepo }) {
-  const on = approved(r);
-  if (!on.length) return <span className="text-ink/40">None</span>;
-  return (
-    <span className="flex flex-wrap gap-1">
-      {on.map((w) => (
-        <Badge key={w.field} tone="ok">
-          {w.short}
-        </Badge>
-      ))}
-    </span>
-  );
-}
-
 export function Toggle({ r, write }: { r: TrackedRepo; write: Write }) {
   const api = useApi();
   const operator = useUser().role === "operator";
@@ -222,20 +124,6 @@ export function Toggle({ r, write }: { r: TrackedRepo; write: Write }) {
       onConfirm={() => void write.run(key, () => api.repoAdmin.untrack(r.name))}
     />
   );
-}
-
-export function PipelineBadge({ r }: { r: TrackedRepo }) {
-  if (!r.tracked) return <span className="text-ink/40">–</span>;
-  return r.pipeline ? <Badge tone="ok">On</Badge> : <Badge>Off</Badge>;
-}
-
-/** The repo's pipeline switch for whoever may switch it (operators, maintainers with write access); others see the state. */
-export function PipelineSwitch({ r, write }: { r: TrackedRepo; write: Write }) {
-  const api = useApi();
-  const key = `pipeline:${r.name}`;
-  if (!r.tracked) return null;
-  if (!r.canSwitch) return <PipelineBadge r={r} />;
-  return <Switch on={r.pipeline} label={`Pipeline in ${r.name}`} onChange={(on) => void write.run(key, () => api.repoAdmin.setPipeline(r.name, on), { repo: r.name, patch: () => ({ pipeline: on }) })} />;
 }
 
 export const synced = (r: TrackedRepo) =>
@@ -279,6 +167,46 @@ export function OptionalChecks({ r, write }: { r: TrackedRepo; write: Write }) {
           </Button>
         </div>
       )}
+    </Block>
+  );
+}
+
+/** Fix red main: its own approval beside the repo switch; a person gives it, so it acts whether or not automatic work is on. A switch for whoever may manage the repo, the state for others. */
+export function MainFixing({ r, write }: { r: TrackedRepo; write: Write }) {
+  const api = useApi();
+  const me = useUser().login;
+  const m = r.mainFixing;
+  if (!m) return null;
+  const name = t("Fix red main");
+  const key = `mainFixing:${r.name}`;
+  return (
+    <Block className="mt-4" flush title={name}>
+      <div className="flex items-center gap-x-4 gap-y-2 px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-sm text-ink/60">{t("Reruns flaky failed jobs on a red default branch, pushes a fix pull request and opens an issue for an infrastructure failure")}</div>
+          {m.approved && (
+            <div className="num text-xs text-ink/50">
+              {m.approvedBy} {m.approvedAt ? eventTime(m.approvedAt) : ""}
+            </div>
+          )}
+        </div>
+        {r.canManage ? (
+          <Switch
+            on={m.approved}
+            label={name}
+            onChange={(on) =>
+              void write.run(key, () => api.repoAdmin.approveMainFixing(r.name, on), {
+                repo: r.name,
+                patch: () => ({ mainFixing: { approved: on, approvedBy: on ? me : null, approvedAt: null } }),
+              })
+            }
+          />
+        ) : m.approved ? (
+          <Badge tone="ok">{t("Approved")}</Badge>
+        ) : (
+          <Badge>{t("Not approved")}</Badge>
+        )}
+      </div>
     </Block>
   );
 }

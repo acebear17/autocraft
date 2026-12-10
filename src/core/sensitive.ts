@@ -1,18 +1,17 @@
 // Content a person looks at before it merges, whatever the review says: the README, brand files, CI and build configuration,
-// submodules, symlinks, modes and binaries, lockfile changes beyond registry updates, test files the review could not show,
-// and third-party links or images in docs. Pure: it reads a unified diff and the whole files cached beside it (see facts.ts).
-import { MAX_DIFF_CHARS, codeDiff, isDeletedFile, isNewFile, splitDiff, textBefore, wholeInDiff, type FileDiff } from "../review/diff.ts";
+// submodules, symlinks, modes and binaries, lockfile changes beyond registry updates and
+// third-party links or images in docs. Pure: it reads a unified diff and the whole files cached beside it (see facts.ts).
+import { isDeletedFile, isNewFile, splitDiff, textBefore, wholeInDiff, type FileDiff } from "../task/review/diff.ts";
 import { isTrustPath } from "./trust-paths.ts";
+import { packageJsonChanges } from "./package-json.ts";
 import { manifestRiskChanged } from "./cargo-manifest.ts";
 import { lockfileReasons } from "./lockfiles.ts";
 import { SCRIPT_LIKE, runByWorkflow, runPaths, type WorkflowSteps } from "./workflow-runs.ts";
 
 export const README_REASON = "changes the README";
-export const UNCHECKED_REASON = "diff not checked for README or third-party links";
 export const BRAND_REASON = "changes brand files";
 export const CI_FILES_REASON = "changes CI or build configuration";
 export const FILE_KIND_REASON = "changes a submodule, symlink, file mode or binary file";
-export const TESTS_UNREAD_REASON = "test files left out of the review for size";
 export const UNREADABLE_PATH_REASON = "changes a file whose name the check cannot read";
 export const EXTERNAL_LINK_REASON = "adds a third-party image or link";
 export const EXTRAS_PENDING_REASON = "waiting to read the files the merge rule checks beside the diff";
@@ -67,15 +66,8 @@ function npmScriptsChanged(f: FileDiff, files: Record<string, string>): boolean 
   if (!f.body.length && f.path === f.oldPath) return false;
   const s = sides(f, files);
   if (!s) return true;
-  const scripts = (t: string | null): string | null => {
-    if (t === null) return "{}";
-    try {
-      const v = JSON.parse(t.replace(/^\uFEFF/, "")) as unknown;
-      return v && typeof v === "object" && !Array.isArray(v) ? JSON.stringify((v as Record<string, unknown>)["scripts"] ?? {}) : null;
-    } catch { return null; }
-  };
-  const a = scripts(s.before), b = scripts(s.after);
-  return a === null || b === null || a !== b;
+  const c = packageJsonChanges(s.before, s.after);
+  return c === null || c.some((x) => x.key.startsWith("scripts."));
 }
 
 const BRAND_FILE = /brand|logo/i;
@@ -156,10 +148,9 @@ export function sensitiveReasons(diff: string, org: string, ctx: { files?: Recor
     if (oddKind(f)) kind = true;
     if (!external && DOC_FILE.test(f.path) && externalLink(f, own, org)) external = true;
   }
-  const unread = codeDiff(diff, MAX_DIFF_CHARS).testsOmitted.length > 0;
   return [
     ...(readme ? [README_REASON] : []), ...(brand ? [BRAND_REASON] : []), ...(ci ? [CI_FILES_REASON] : []), ...(kind ? [FILE_KIND_REASON] : []),
-    ...lockfileReasons(sections, files), ...(unread ? [TESTS_UNREAD_REASON] : []), ...(unreadable ? [UNREADABLE_PATH_REASON] : []),
+    ...lockfileReasons(sections, files), ...(unreadable ? [UNREADABLE_PATH_REASON] : []),
     ...(external ? [EXTERNAL_LINK_REASON] : []),
   ];
 }

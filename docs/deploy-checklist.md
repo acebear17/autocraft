@@ -9,10 +9,21 @@ Build and push from a checkout, on any machine with Docker or Podman. No CI is i
 ```
 AUTOCRAFT_REGISTRY=registry.example.com/team/autocraft deploy/container/build-push.sh
 deploy/container/build-push.sh --no-push     # build only; local name autocraft
+deploy/container/build-push.sh --standalone --no-push     # standalone image, see below
 ```
 
 - The script refuses a working tree with uncommitted or untracked changes, tags the image with the 12-character commit id and `latest`, and pushes both tags. `DOCKER_HOST` is honoured. Extra build arguments go in `BUILD_ARGS`, for example `BUILD_ARGS="--build-arg CLAUDE_CODE_VERSION=2.1.309"`.
 - Contents: Docker Hardened Images for Node 26 on Debian 13 (the shell-less runtime variant; the build stages use the dev variant), `git`, `bubblewrap`, `sqlite3`, `curl`, `zstd`, `tini`, `bash`, `dash` (`/bin/sh`), coreutils, grep, sed, tar, gzip, findutils, `script`, `pnpm`, `gh` (pinned by checksum), the Claude CLI (pinned, auto-update off), the production dependencies and the built dashboard. It runs as uid 10001 and declares the volumes `/data` and `/config`.
+- `--standalone` builds the image for an installation outside Craft from the checkout you upgrade to, with no registry login: the public Node 26 images on Debian 13 (`docker.io/library/node`, `trixie` for the build stages and `trixie-slim` for the runtime, exact release tags set at the top of the script), the neutral dashboard (`BRANDING=neutral`), no Claude CLI (`CLAUDE_CODE_VERSION` empty), the label `org.opencontainers.image.revision` with the full commit id, and the tags `standalone-<commit>` and `standalone`. Its predecessor, whose recent dashboard assets it keeps, is the local `standalone` image when the machine has it, else none, so a first build pulls nothing from Craft's registry. The runtime tools are the same as in the default image. Without the Claude CLI the service runs no sandboxed local Claude call, so model calls need a Task Runner; `BUILD_ARGS="--build-arg CLAUDE_CODE_VERSION=2.1.309"` puts the CLI back. `--standalone` cannot be combined with `--toolchain`.
+- Startup check of a standalone image, with development sign-in, which needs no secrets file or base URL:
+
+  ```
+  id=$(docker run -d --network none -e AUTOCRAFT_DEV_AUTH=1 -e AUTOCRAFT_LISTEN=127.0.0.1:3005 autocraft:standalone)
+  docker exec "$id" curl -fsS http://127.0.0.1:3005/healthz          # ok
+  docker exec "$id" cat /app/web/dist/branding.json /app/.source-commit  # neutral, and the commit of HEAD
+  docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' autocraft:standalone
+  docker rm -f "$id"
+  ```
 - Not in the image: `jev` (set the three `AUTOCRAFT_JEV_CLOUDFLARE_*` variables to call Jev through Cloudflare Workers AI instead; without them Haiku does Jev's work) and the sandbox build workers.
 - One image serves every process. The first argument picks it: `dashboard` (default), `runner`, `sync`, `backup`, or any `autocraft` subcommand.
 
@@ -23,7 +34,7 @@ On one VPS, `deploy/compose/compose.yaml` runs the same three processes (dashboa
 - **Proxy.** Any TLS reverse proxy on the VPS forwards the origin to `127.0.0.1:3005`, the only published port. It must pass `Host`, set `X-Forwarded-For` and not buffer `GET /api/live`.
 - **DNS.** Point the origin's record at the VPS. If the origin stays the same, the GitHub App's callback, setup and webhook URLs and the OAuth callback URL stay as they are.
 - **Build workers.** None on the VPS. A separate build box reaches the worker API (8981) through a TLS proxy on its own hostname that accepts only its address, never through the dashboard's site. Register it with `autocraft-server envs add <id> --label TEXT --kind remote --slots N --print` (the full command with the key handling is under "Build workers" in the migration runbook). Disable the old install's `local-sandbox` environments (`envs set <id> --enabled no`), or their health checks fail.
-- **`jev`.** Not in the image. Set the `AUTOCRAFT_JEV_CLOUDFLARE_*` variables to use Cloudflare Workers AI; until then Haiku does the classify, priority, duplicate and signal work through the Claude accounts.
+- **`jev`.** Not in the image. Set the `AUTOCRAFT_JEV_CLOUDFLARE_*` variables to use Cloudflare Workers AI; until then Haiku does the classify, priority, duplicate and signal work through the Task Runners.
 - **Backups.** The daily snapshot sits on the VPS disk. Copy it, and `/config`, off the VPS on a schedule.
 
 ## Processes
@@ -52,14 +63,24 @@ The image sets every path (`/data/...`, `/config/...`). A deployment sets only t
 | `AUTOCRAFT_RUNNER_REPLICAS` | no | `1` | Copies of the runner and periodic containers the deployment runs; set it alike on both. With `1` a database outage never kills running jobs; with `2` or more a leader that has not renewed its lease for 8 seconds stops its jobs so a standby can take it once it expires (10 seconds) (operations.md, Two replicas). |
 | `AUTOCRAFT_WORKER_ENDPOINTSLICE` | no | off | With two runner replicas in Kubernetes: the EndpointSlice of the worker API's selector-less Service, which the leading runner writes its address into; needs `AUTOCRAFT_POD_IP` and `AUTOCRAFT_POD_NAME` from the downward API (operations.md, Two replicas). |
 | `AUTOCRAFT_HEALTH_LISTEN` | no | off | `host:port` of a runner listener that serves only `/healthz` and `/readyz`. |
-| `AUTOCRAFT_NO_SANDBOX` | no | off | `1` runs without bubblewrap, so without tool mode. Use it only if the cluster cannot allow the runner settings below. |
+| `AUTOCRAFT_NO_SANDBOX` | no | off | `1` says this process never runs a local sandboxed Claude call. Model calls run on Task Runners, which get the checkout as a mount and sandbox the call themselves, so they keep their tools whatever this is set to. |
 | `AUTOCRAFT_REVIEW_BOTS` | no | `coderabbitai,dependabot,renovate` | Logins of review bots whose comments never make a review stale. Set it alike for dashboard, runner and periodic. |
 | `AUTOCRAFT_GITHUB_APP_NAME` | no | `AutoCraft` | Name suggested on the GitHub App registration form. |
 | `AUTOCRAFT_IMAGE_TOKEN_FILE` | no | `gh auth token` | File holding the token the dashboard's image proxy uses for GitHub images. |
 | `AUTOCRAFT_DISCORD_TOKEN_FILE` | no | off | File holding a Discord bot token (mode 600). Setting it on the runner turns on Discord mention counting; it needs the key file too. |
 | `AUTOCRAFT_DISCORD_KEY_FILE` | with the token file | none | File of at least 32 random characters (mode 600) that encrypts stored message references. Set it on the dashboard as well to show message links. |
-| `AUTOCRAFT_MERGE_CMD` | no | built-in `safe-merge` | External merge command; it must accept `--head <sha>`. |
-| `AUTOCRAFT_CALL_IDLE_MIN` | no | `15` | Minutes a model call may stay silent before it is stopped. |
+| `AUTOCRAFT_DISCORD_CLIENT_ID` | for `/verify` | off | The Discord application's client id. With it, the client secret file, the key file and the GitHub App, the dashboard serves the public contributor verification under `/verify`. Dashboard only. |
+| `AUTOCRAFT_DISCORD_CLIENT_SECRET_FILE` | with the client id | none | File holding the Discord application's OAuth2 client secret (mode 600). Dashboard only. |
+| `AUTOCRAFT_ATTACH_S3_ENDPOINT` | no | off | S3-compatible endpoint of the screenshot bucket (`https://<account>.r2.cloudflarestorage.com` for Cloudflare R2). With all five `AUTOCRAFT_ATTACH_*` variables set on the runner, the Discord bug form takes up to 3 screenshots and Submit for me copies them into the issue; with any missing the form has no upload field. |
+| `AUTOCRAFT_ATTACH_BUCKET` | with the endpoint | none | Bucket name. Objects go to `discord/<yyyy>/<mm>/<random>.<ext>`. |
+| `AUTOCRAFT_ATTACH_ACCESS_KEY_ID` | with the endpoint | none | Access key id of an API token that may write objects to the bucket. |
+| `AUTOCRAFT_ATTACH_SECRET_ACCESS_KEY` | with the endpoint | none | Its secret access key. Keep it in a Secret. |
+| `AUTOCRAFT_ATTACH_PUBLIC_URL` | with the endpoint | none | Public read origin of the bucket, `https://files.example.com`, no trailing slash. Issue bodies link `<this>/<object key>`. |
+| `AUTOCRAFT_TRANSCRIPT_S3_ENDPOINT` | no | live transcripts only | S3-compatible endpoint of the private transcript bucket (`https://<account>.r2.cloudflarestorage.com` for Cloudflare R2). With all four `AUTOCRAFT_TRANSCRIPT_*` bucket variables set on the dashboard, each model call's full transcript is stored there as gzip JSONL and replaces the live events its Task Runner sent while the call ran (kept in the database meanwhile; those of a call whose transcript does not come are dropped about 15 minutes after it ended); Admin > Storage can set a bucket instead, which wins over these. Without a bucket, Task Runners send no full transcripts: a call's transcript is the live events kept in the database (at most 8 MiB per run, for a week), unless an operator picks the local directory (`<data dir>/transcripts`, single replica only) in Admin > Storage. Never make the bucket public: the dashboard reads it for operators and maintainers. |
+| `AUTOCRAFT_TRANSCRIPT_BUCKET` | with the endpoint | none | Bucket name. Objects go to `<prefix>calls/<yyyy>/<mm>/run-<run>-call-<call>-<attempt>-<random>.jsonl.gz`. |
+| `AUTOCRAFT_TRANSCRIPT_ACCESS_KEY_ID` | with the endpoint | none | Access key id of an API token that may read, write and delete objects in that bucket only. |
+| `AUTOCRAFT_TRANSCRIPT_SECRET_ACCESS_KEY` | with the endpoint | none | Its secret access key. Keep it in a Secret. |
+| `AUTOCRAFT_TRANSCRIPT_PREFIX` | no | none | Key prefix inside the bucket, ending in `/`, for instances that share one bucket. |
 
 Never set `AUTOCRAFT_DEV_AUTH`: it signs in as any login and is allowed only on a loopback address.
 
@@ -68,9 +89,9 @@ Never set `AUTOCRAFT_DEV_AUTH`: it signs in as any login and is allowed only on 
 | Volume | Mount | Holds | Secrets |
 |---|---|---|---|
 | data (20 Gi in the manifest) | `/data` | `mirror.db` (SQLite), the git cache and checkouts, job logs, task artifacts, `HOME`, backups in `/data/backups` | The database holds encrypted GitHub user tokens, agent token hashes and sessions. Treat it, and its backups, as secret. |
-| config (1 Gi) | `/config` | `secrets.json` (mode 0600, owner uid 10001), `accounts.json`, the Claude account directories in `/config/claude`, the `gh` config if `gh auth login` is used instead of `GH_TOKEN` (needed only while the GitHub identity is the box account; under the GitHub App identity every read and write uses installation tokens) | All of it. `secrets.json` holds the OAuth client secret, the session key and the GitHub App private key; the account directories hold Claude logins. |
+| config (1 Gi) | `/config` | `secrets.json` (mode 0600, owner uid 10001), the `gh` config if `gh auth login` is used instead of `GH_TOKEN` (needed only while the GitHub identity is the box account; under the GitHub App identity every read and write uses installation tokens) | All of it. `secrets.json` holds the OAuth client secret, the session key and the GitHub App private key. |
 
-Both are read-write: the dashboard rewrites `secrets.json` (a temporary file in `/config`, then a rename) when the GitHub App is registered, and writes account files, logins and usage readings. `session_key` seals the stored GitHub tokens (`user_tokens` and each session's token set). With a different key those read as unavailable until each user signs in again. Sessions and agent tokens do not depend on it.
+Both are read-write: the dashboard rewrites `secrets.json` (a temporary file in `/config`, then a rename) when the GitHub App is registered. `session_key` seals the stored GitHub tokens (`user_tokens` and each session's token set). With a different key those read as unavailable until each user signs in again. Sessions and agent tokens do not depend on it.
 
 ## Ports and health checks
 
@@ -100,7 +121,7 @@ Tool-using Claude calls run in `bwrap`. Under default container settings it fail
 - container `securityContext.seccompProfile.type: Unconfined`
 - not privileged, no added capabilities (`drop: ["ALL"]`)
 
-`procMount: Unmasked` works only on pods with `hostUsers: false` and on clusters that support it (a feature gate in older releases). These settings were tested with rootless Docker (`--security-opt seccomp=unconfined --security-opt systempaths=unconfined`) and not on a cluster. Test on the real cluster before relying on them: start the runner, then check inside its container that `bwrap --unshare-all --ro-bind / / true` and a Claude call succeed in the runner container. A profile that confines the container (for example AppArmor) and denies user namespaces may need to be relaxed as well. If the cluster refuses these settings, the fallback is `AUTOCRAFT_NO_SANDBOX=1`, which disables tool mode.
+`procMount: Unmasked` works only on pods with `hostUsers: false` and on clusters that support it (a feature gate in older releases). These settings were tested with rootless Docker (`--security-opt seccomp=unconfined --security-opt systempaths=unconfined`) and not on a cluster. Test on the real cluster before relying on them: start the runner, then check inside its container that `bwrap --unshare-all --ro-bind / / true` and a Claude call succeed in the runner container. A profile that confines the container (for example AppArmor) and denies user namespaces may need to be relaxed as well. If the cluster refuses these settings, the fallback is `AUTOCRAFT_NO_SANDBOX=1`; calls on Task Runners keep their tools.
 
 ## Outside access
 
@@ -108,13 +129,13 @@ Tool-using Claude calls run in `bwrap`. Under default container settings it fail
 |---|---|
 | Inbound | The dashboard (3005) over TLS, behind the ingress or proxy, at the public origin. Nothing else. |
 | Inbound, only with separate build boxes | The worker API (8981), over TLS, reachable by those boxes only. Never through the public ingress. |
-| Outbound | GitHub (`github.com`, `api.github.com`, and the hosts for repository and image downloads) and Anthropic (the Claude API). The first use of semantic search also downloads a 34 MB model from Hugging Face; allow it once or pre-seed the cache. |
+| Outbound | GitHub (`github.com`, `api.github.com`, and the hosts for repository and image downloads), Docker Hub (`hub.docker.com`, for image pull counts) and Anthropic (the Claude API). The first use of semantic search also downloads a 34 MB model from Hugging Face; allow it once or pre-seed the cache. |
 
 The proxy must pass `Host`, set `X-Forwarded-For` when `AUTOCRAFT_TRUST_PROXY=1`, and not buffer or time out `GET /api/live` (an event stream) too early.
 
 ## Backups
 
-The periodic container writes `daily-<timestamp>.db.zst` to `/data/backups` once a day and keeps 7. The snapshot is consistent while the services run and passes an integrity check. It sits on the same volume as the database, so it does not protect against losing the volume: copy the files off it on a schedule (a sidecar, a volume snapshot of `data`, or a job that mounts it on the same node). Also keep a copy of `secrets.json` and `accounts.json` and the Claude account directories somewhere safe; the database alone cannot sign anyone in or run a job.
+The periodic container writes `daily-<timestamp>.db.zst` to `/data/backups` once a day and keeps 7. The snapshot is consistent while the services run and passes an integrity check. It sits on the same volume as the database, so it does not protect against losing the volume: copy the files off it on a schedule (a sidecar, a volume snapshot of `data`, or a job that mounts it on the same node). Also keep a copy of `secrets.json` somewhere safe; the database alone cannot sign anyone in or run a job.
 
 To restore, stop the pod (or scale to 0) and stream the snapshot into the volume from a helper container: `zstd -dc daily-<time>.db.zst | <run in the image> sh -c 'rm -f /data/mirror.db-wal /data/mirror.db-shm; cat > /data/mirror.db'`. Then start it. The migration runbook ([migration.md](migration.md)) has the full commands.
 
@@ -150,3 +171,5 @@ Check after the move: sign in, open the GitHub App page, and confirm the item pa
 - Runner settings on the real cluster (see above): untested.
 - Off-volume backup copy: mechanism not chosen (on a VPS, see the migration runbook for an example).
 - `jev` is not in the image; Cloudflare Workers AI serves it when configured, otherwise Haiku does its work (see "Not in the image").
+
+For an installation that ran the old core, the item core is switched on once with `autocraft-server core on` (it runs the item migration first); see the migration runbook, cut-over step 11.

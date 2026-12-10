@@ -1,38 +1,48 @@
-// The one list of feature modules. Adding a feature means adding its module here;
-// the shell builds nav, routes, panels and shortcut help from these declarations.
+// The list of feature modules. Adding a feature means adding its module here; the shell builds routes, panels and shortcut help
+// from these declarations.
 import type { FeatureModule } from "./types";
 import { setListPages } from "../api/scope";
-import { needsModule } from "../modules/needs";
-import { flowModule } from "../modules/flow";
-import { nowModule } from "../modules/now";
-import { itemModule } from "../modules/item";
-import { progressModule } from "../modules/progress";
-import { itemsModule } from "../modules/items";
-import { classifiersModule } from "../modules/classifiers";
-import { costModule } from "../modules/cost";
-import { downloadsModule } from "../modules/downloads";
-import { accessModule, auditModule, contributorsModule, githubAppModule, discordModule, reposModule } from "../modules/admin";
-import { aboutModule } from "../modules/about";
+import { maintainHomeModule } from "../modules/maintain/home";
+import { maintainQueueModule } from "../modules/maintain/queue";
+import { maintainMergeTrainModule } from "../modules/maintain/merge-train";
+import { maintainItemsModule } from "../modules/maintain/items";
+import { maintainItemModule } from "../modules/maintain/item";
+import { helpModule } from "../modules/help";
+import { runnerModule } from "../modules/runner";
+import { referenceModule } from "../modules/reference";
+import { adminHubModule } from "../modules/admin/hub";
+import { auditModule, contributorsModule } from "../modules/admin";
+import { agentsModule } from "../modules/agents";
+import { workspacesModule } from "../modules/workspaces";
 import { connectModule } from "../modules/connect";
 import { pipelineModule } from "../modules/pipeline";
-import { promptsModule } from "../modules/prompts";
-import { accountsModule } from "../modules/accounts";
-import { inferenceModule } from "../modules/inference";
-import { agentsModule } from "../modules/agents";
-import { envsModule } from "../modules/envs";
-import { workspacesModule } from "../modules/workspaces";
-import { ratesModule } from "../modules/rates";
-import { nextModule } from "../modules/next";
-import { similarModule } from "../modules/similar";
 import { mainCiModule } from "../modules/mainci";
-import { nightlyModule } from "../modules/nightly";
-import { stuckModule } from "../modules/stuck";
-import { activityModule } from "../modules/activity";
-import { batchModule } from "../modules/batch";
-import { securityModule } from "../modules/security";
-import { homeModule } from "../modules/home";
-import { hubModule } from "../modules/hub";
+import { statsModule } from "../modules/progress";
+import { overviewModule } from "../modules/overview";
+import { downloadsModule } from "../modules/downloads";
+import { similarModule } from "../modules/similar";
 
-export const modules: FeatureModule[] = [homeModule, hubModule, nowModule, flowModule, needsModule, nextModule, agentsModule, envsModule, workspacesModule, ratesModule, itemModule, progressModule, itemsModule, activityModule, contributorsModule, classifiersModule, costModule, downloadsModule, reposModule, accessModule, githubAppModule, discordModule, auditModule, aboutModule, connectModule, pipelineModule, promptsModule, similarModule, accountsModule, inferenceModule, mainCiModule, nightlyModule, stuckModule, batchModule, securityModule];
+export const modules: FeatureModule[] = [
+  maintainHomeModule,
+  overviewModule,
+  maintainQueueModule,
+  maintainMergeTrainModule,
+  helpModule,
+  runnerModule,
+  maintainItemsModule,
+  maintainItemModule,
+  referenceModule,
+  adminHubModule,
+  agentsModule,
+  workspacesModule,
+  contributorsModule,
+  auditModule,
+  connectModule,
+  pipelineModule,
+  mainCiModule,
+  similarModule,
+  statsModule,
+  downloadsModule,
+];
 
 setListPages(modules.flatMap((m) => m.routes.filter((r) => r.scoped).map((r) => r.path)));

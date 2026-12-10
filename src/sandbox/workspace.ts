@@ -5,15 +5,15 @@
 // per repository); a checkout of a new head is built then, and a call waits
 // for it only briefly: it mounts the previous checkout when the new one is
 // not ready.
-import { existsSync, rmSync, statSync } from "node:fs";
-import { audit } from "../dash/audit.ts";
-import { excluded } from "../db/kx.ts";
-import { trackedNames } from "../repos.ts";
+import { outsideJob } from "../runner/job-scope.ts";
+import { rename, rm, stat } from "node:fs/promises";
+import { loadTrackedRepos, readConfig, saveSettings } from "../data/control/index.ts";
+import { loadRepos } from "../data/mirror/index.ts";
 import { SHARED_NAME } from "./command.ts";
-import { checkoutHeld, touchCheckout } from "./checkout.ts";
-import { checkoutForCommit, sandboxAvailable } from "./index.ts";
+import { checkoutHeld, exists, touchCheckout } from "./checkout.ts";
+import { checkoutForCommit } from "./index.ts";
 import { envVar } from "../env.ts";
-import { setting } from "../settings-read.ts";
+import { limiter } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
@@ -24,13 +24,8 @@ const clean = (names: unknown[]): string[] => [...new Set(names.map((n) => Strin
 
 /** Repositories left out of the workspace (sorted); none until the setting is saved. */
 export async function workspaceExcluded(db: Db): Promise<string[]> {
-  const value = await setting(db, EXCLUDE_KEY);
-  if (value === undefined) return [];
-  try {
-    const v = JSON.parse(value) as unknown;
-    if (Array.isArray(v) && v.every((x) => typeof x === "string" && SHARED_NAME.test(x))) return clean(v);
-  } catch { /* unreadable: nothing is excluded */ }
-  return [];
+  const v = (await readConfig(db, [EXCLUDE_KEY])).workspaceExclude;
+  return v.every((x) => SHARED_NAME.test(x)) ? clean(v) : [];
 }
 
 export async function setWorkspaceExcluded(db: Db, names: unknown, by: string): Promise<string[]> {
@@ -39,8 +34,7 @@ export async function setWorkspaceExcluded(db: Db, names: unknown, by: string): 
   }
   const list = clean(names);
   const was = await workspaceExcluded(db);
-  await db.run(db.k.insertInto("main.settings").values({ key: EXCLUDE_KEY, value: JSON.stringify(list) }).onConflict((oc) => oc.column("key").doUpdateSet(excluded(["value"]))));
-  if (JSON.stringify(list) !== JSON.stringify(was)) await audit(db, by, "workspace-exclude", "sandbox", { repos: list, was });
+  if (JSON.stringify(list) !== JSON.stringify(was)) await saveSettings(db, [{ key: EXCLUDE_KEY, value: JSON.stringify(list) }], by, { action: "workspace-exclude", target: "sandbox", details: { repos: list, was } });
   return list;
 }
 
@@ -71,75 +65,88 @@ export function defaultWorkspaceDeps(): WorkspaceDeps {
 
 type State = { sha?: string; dir?: string; checkedAt?: number; job?: Promise<void> };
 
-const mtimeOf = (dir: string): number => { try { return statSync(dir).mtimeMs; } catch { return 0; } };
+const mtimeOf = (dir: string): Promise<number> => stat(dir).then((s) => s.mtimeMs, () => 0);
 
 /** What is known per repository: the newest ready checkout and its head. */
 export class WorkspaceCache {
   private repos = new Map<string, State>();
   private superseded: { dir: string; at: number; mtime: number }[] = [];
+  private sweeping = false;
+  /** Head lookups, fetches and builds of two repositories at a time, so a first call does not start one per repository. */
+  private readonly lane = limiter(2);
 
   private async refresh(repo: string, branch: string, s: State, d: WorkspaceDeps, log: (l: string) => void): Promise<void> {
     try {
       const head = await d.headOf(repo, branch);
       if (!head) return;
-      if (head === s.sha && s.dir && existsSync(s.dir)) { touchCheckout(s.dir); s.checkedAt = d.now(); return; }
+      if (head === s.sha && s.dir && await exists(s.dir)) { await touchCheckout(s.dir); s.checkedAt = d.now(); return; }
       const dir = await d.checkout(repo, branch, head);
       if (!dir) return;
-      if (s.dir && s.dir !== dir) this.superseded.push({ dir: s.dir, at: d.now(), mtime: mtimeOf(s.dir) });
+      if (s.dir && s.dir !== dir) this.superseded.push({ dir: s.dir, at: d.now(), mtime: await mtimeOf(s.dir) });
       Object.assign(s, { sha: head, dir, checkedAt: d.now() });
     } catch (e) {
       log(`  workspace ${repo}: ${String((e as Error).message).slice(0, 150)}`);
     } finally {
       s.job = undefined;
     }
-    this.sweep(d);
+    // Not waited for: removing a checkout from a network volume takes long.
+    void this.sweep(d).catch((e: Error) => log(`  workspace sweep: ${String(e.message).slice(0, 150)}`));
   }
 
-  private sweep(d: WorkspaceDeps): void {
-    this.superseded = this.superseded.filter((x) => {
-      if (d.now() - x.at < d.keepMs) return true;
-      // Another stage that asked for the same commit after the swap touched it (checkoutForCommit), and a running call holds it: both keep it for another period.
-      const m = mtimeOf(x.dir);
-      if (checkoutHeld(x.dir) || m > x.mtime) { x.at = d.now(); x.mtime = m; return true; }
-      rmSync(x.dir, { recursive: true, force: true });
-      return false;
-    });
+  private async sweep(d: WorkspaceDeps): Promise<void> {
+    if (this.sweeping) return;
+    this.sweeping = true;
+    try {
+      // A copy: a refresh may add to the list while this one waits for the volume.
+      for (const x of [...this.superseded]) {
+        if (d.now() - x.at < d.keepMs) continue;
+        // Another stage that asked for the same commit after the swap touched it (checkoutForCommit), and a running call holds it: both keep it for another period.
+        const m = await mtimeOf(x.dir);
+        if (checkoutHeld(x.dir) || m > x.mtime) { x.at = d.now(); x.mtime = m; continue; }
+        // Renamed first, so no one takes a half-removed directory for a finished checkout; pruning removes a leftover `.tmp-` one.
+        const gone = `${x.dir}.tmp-swept-${process.pid}`;
+        if (await rename(x.dir, gone).then(() => true, () => false)) await rm(gone, { recursive: true, force: true });
+        this.superseded.splice(this.superseded.indexOf(x), 1);
+      }
+    } finally {
+      this.sweeping = false;
+    }
   }
 
   /** The checkout to mount for `repo`: current when it is ready within the bound, else the previous one, else null. */
   async dirOf(repo: string, branch: string, d: WorkspaceDeps, log: (l: string) => void): Promise<string | null> {
     const s = this.repos.get(repo) ?? {};
     this.repos.set(repo, s);
-    if (s.dir && s.checkedAt !== undefined && d.now() - s.checkedAt < d.headTtlMs && existsSync(s.dir)) { touchCheckout(s.dir); return s.dir; }
-    const job = (s.job ??= this.refresh(repo, branch, s, d, log));
+    const had = s.dir;
+    if (had && s.checkedAt !== undefined && d.now() - s.checkedAt < d.headTtlMs && await exists(had)) { await touchCheckout(had); return had; }
+    // Shared by every caller of the process: as no job's (src/runner/job-scope.ts), so a job's end neither refuses nor stops it.
+    const job = (s.job ??= outsideJob(() => this.lane(() => this.refresh(repo, branch, s, d, log))));
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([job, new Promise<void>((r) => { timer = setTimeout(r, d.boundMs); })]);
     clearTimeout(timer);
-    return s.dir && existsSync(s.dir) ? s.dir : null;
+    const dir = s.dir;
+    return dir && await exists(dir) ? dir : null;
   }
 }
 
 const cache = new WorkspaceCache();
 
-async function branchOf(db: Db, repo: string): Promise<string> {
-  return (await db.get(db.k.selectFrom("main.repos").select("default_branch").where("name", "=", repo)))?.default_branch ?? "main";
-}
-
 /** Checkouts of every public tracked repository's default branch (sorted by name) that could be had; the others are left out. */
 export async function workspaceCheckouts(db: Db, log: (line: string) => void = console.log, deps: WorkspaceDeps = defaultWorkspaceDeps(), c: WorkspaceCache = cache): Promise<{ name: string; dir: string }[]> {
   const skip = new Set(await workspaceExcluded(db));
   // Opus replies reach everyone who may view the dashboard, so only public repositories are mounted.
-  const pub = new Set((await db.all(db.k.selectFrom("main.repos").select("name").where("visibility", "=", "public"))).map((r) => r.name));
-  const names = (await trackedNames(db)).filter((n) => pub.has(n) && !skip.has(n) && SHARED_NAME.test(n));
-  const dirs = await Promise.all(names.map(async (n) => c.dirOf(n, await branchOf(db, n), deps, log).catch(() => null)));
+  const tracked = [...(await loadTrackedRepos(db)).keys()];
+  const repos = await loadRepos(db, { names: tracked, all: true });
+  const names = tracked.filter((n) => repos.get(n)?.visibility === "public" && !skip.has(n) && SHARED_NAME.test(n));
+  const dirs = await Promise.all(names.map(async (n) => c.dirOf(n, repos.get(n)?.default_branch ?? "main", deps, log).catch(() => null)));
   const out: { name: string; dir: string }[] = [];
   names.forEach((name, i) => { if (dirs[i]) out.push({ name, dir: dirs[i]! }); else log(`  workspace ${name}: no checkout yet; left out`); });
   return out;
 }
 
-/** The workspace for a call, or none when tool mode is unavailable. */
+/** The workspace for a call, or none when AUTOCRAFT_WORKSPACE=off. */
 export async function defaultWorkspace(db: Db): Promise<{ name: string; dir: string }[]> {
-  if (!sandboxAvailable() || envVar("WORKSPACE") === "off") return [];
+  if (envVar("WORKSPACE") === "off") return [];
   try { return await workspaceCheckouts(db); } catch { return []; }
 }
 
@@ -147,7 +154,6 @@ export const commands = {
   "workspace-exclude": {
     summary: "workspace-exclude [NAME...|none]: show or set the tracked repositories left out of the read-only workspace of Opus calls (default none)",
     async run(args: string[]): Promise<void> {
-      const { connect } = await import("../db.ts");
       const db = await openDb();
       if (args.length) await setWorkspaceExcluded(db, args[0] === "none" && args.length === 1 ? [] : args, "cli");
       console.log(`left out of the workspace: ${(await workspaceExcluded(db)).join(" ") || "none"}`);

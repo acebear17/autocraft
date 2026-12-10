@@ -23,6 +23,20 @@ export async function mapLimit<T, U>(xs: readonly T[], limit: number, fn: Cb<T, 
   return out;
 }
 
+/** A wrapper that runs at most `n` of the functions given to it at once; the others wait in call order. */
+export function limiter(n: number): <T>(fn: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= n) await new Promise<void>((r) => waiting.push(r));
+    else active++;
+    try { return await fn(); } finally {
+      const next = waiting.shift();
+      if (next) next(); else active--;
+    }
+  };
+}
+
 export async function flatMapSeq<T, U>(xs: readonly T[], fn: Cb<T, U | readonly U[]>): Promise<U[]> {
   const out: U[] = [];
   for (let i = 0; i < xs.length; i++) {
@@ -108,9 +122,10 @@ async function mergeSort<T>(xs: T[], cmp: (a: T, b: T) => number | Promise<numbe
 /**
  * `fn` behind a guard so its runs never overlap: timer ticks and other callers in the same process would otherwise
  * interleave at every await. `skip()` does nothing while a run is in progress (for interval ticks); `run()` waits for the
- * run in progress, then runs again (for callers that need a pass that starts after their own write).
+ * run in progress, then runs again (for callers that need a pass that starts after their own write). `idle()` waits for the
+ * run in progress, if any, and starts none (for callers that only need its writes done).
  */
-export function exclusive(fn: () => Promise<void>): { skip(): Promise<void>; run(): Promise<void> } {
+export function exclusive(fn: () => Promise<void>): { skip(): Promise<void>; run(): Promise<void>; idle(): Promise<void> } {
   let cur: Promise<void> | null = null;
   const start = (): Promise<void> => {
     const p: Promise<void> = fn().finally(() => { if (cur === p) cur = null; });
@@ -123,6 +138,9 @@ export function exclusive(fn: () => Promise<void>): { skip(): Promise<void>; run
       while (cur) await cur.catch(() => {});
       return start();
     },
+    idle: async () => {
+      while (cur) await cur.catch(() => {});
+    },
   };
 }
 
@@ -131,4 +149,21 @@ export async function allOf<T extends Record<string, Promise<unknown>>>(o: T): P
   const keys = Object.keys(o);
   const values = await Promise.all(keys.map((k) => o[k]));
   return Object.fromEntries(keys.map((k, i) => [k, values[i]])) as { [K in keyof T]: Awaited<T[K]> };
+}
+
+/**
+ * Stores `rows` with one call of `save`; when it throws, stores each half the same way, until the rows it rejects stand alone,
+ * and hands each of those to `rejected` with its error. One bad row among n costs about 2·log2(n) calls, and the other rows are
+ * stored. An error from `rejected` reaches the caller.
+ */
+export async function saveHalving<T>(rows: readonly T[], save: (rows: readonly T[]) => Promise<void>, rejected: (row: T, e: unknown) => void | Promise<void>): Promise<void> {
+  if (!rows.length) return;
+  try {
+    await save(rows);
+  } catch (e) {
+    if (rows.length === 1) return await rejected(rows[0]!, e);
+    const half = Math.ceil(rows.length / 2);
+    await saveHalving(rows.slice(0, half), save, rejected);
+    await saveHalving(rows.slice(half), save, rejected);
+  }
 }

@@ -4,6 +4,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { DEFAULT_REVIEW_BOTS, withoutBotBlocks } from "./bot-text.ts";
 
 export type Config = { db: string; diffs: string | null };
 export type ToolResult = { text: string; isError?: boolean };
@@ -72,7 +73,7 @@ export const TOOLS = [
   },
   {
     name: "item",
-    description: "One issue or pull request: state, labels, author, dates, body, the latest comments and reviews, and decision outcomes recorded for it.",
+    description: "One issue or pull request: state, labels, author, dates, body, and the latest comments and reviews.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo", "number"],
       properties: {
@@ -143,6 +144,12 @@ function search(db: DatabaseSync, a: Record<string, string | number>): ToolResul
   return { text: frame("search results", lines.join("\n")) };
 }
 
+/** The review bot logins the host passes in the environment (the list `reviewBots()` gives); the default list when it is not set. */
+function reviewBotList(): string[] {
+  const list = process.env.ITEM_TOOLS_REVIEW_BOTS?.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+  return list ?? DEFAULT_REVIEW_BOTS;
+}
+
 function loadItem(db: DatabaseSync, repo: string, number: number): Item {
   const it = db.prepare("SELECT * FROM items WHERE repo = ? AND number = ?").get(repo, number) as Item | undefined;
   if (!it) throw new BadArgs(`no item ${repo}#${number} in the snapshot`);
@@ -152,8 +159,12 @@ function loadItem(db: DatabaseSync, repo: string, number: number): Item {
 function item(db: DatabaseSync, a: Record<string, string | number>): ToolResult {
   const it = loadItem(db, String(a.repo), Number(a.number));
   const n = Math.min(Number(a.comments ?? 10), 30);
+  // Other review tools' comments are left out, as they are from review prompts.
+  const bots = reviewBotList();
   const rows = db.prepare(`SELECT kind, author, created_at, body, review_state, commit_oid FROM (
-      SELECT * FROM comments WHERE repo = ? AND number = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at`).all(it.repo, it.number, n) as
+      SELECT * FROM comments WHERE repo = ? AND number = ? AND NOT (lower(coalesce(author, '')) LIKE '%[bot]'
+        OR replace(lower(coalesce(author, '')), '[bot]', '') IN (${bots.map(() => "?").join(", ")}))
+      ORDER BY created_at DESC LIMIT ?) ORDER BY created_at`).all(it.repo, it.number, ...bots, n) as
     { kind: string | null; author: string | null; created_at: string | null; body: string | null; review_state: string | null; commit_oid: string | null }[];
   const labels = (() => { try { return (JSON.parse(it.labels ?? "[]") as string[]).join(", "); } catch { return ""; } })();
   const head = [
@@ -169,15 +180,12 @@ function item(db: DatabaseSync, a: Record<string, string | number>): ToolResult 
     ] : []),
     `comments: ${it.comments_count ?? 0} (showing the latest ${rows.length})`,
   ];
-  const parts = [head.join("\n"), `--- body ---\n${cut(it.body, 8000)}`];
+  const parts = [head.join("\n"), `--- body ---\n${cut(withoutBotBlocks(it.body), 8000)}`];
   for (const c of rows) {
     const what = c.kind === "review" ? `review${c.review_state ? ` ${c.review_state.toLowerCase()}` : ""}` : "comment";
     parts.push(`--- ${what} by ${c.author ?? "?"} at ${c.created_at ?? ""}${c.commit_oid ? ` on ${c.commit_oid.slice(0, 8)}` : ""} ---\n${cut(c.body, 2000)}`);
   }
-  let body = cut(parts.join("\n"), MAX_RESULT - 4000);
-  const dec = db.prepare("SELECT kind, answer, answer_label, answered_at FROM decision_outcomes WHERE repo = ? AND number = ? ORDER BY answered_at").all(it.repo, it.number) as
-    { kind: string; answer: string; answer_label: string | null; answered_at: string | null }[];
-  if (dec.length) body += `\n\nDecision outcomes (kind: chosen option, date):\n${dec.map((d) => `- ${d.kind}: ${d.answer}${d.answer_label ? ` (${d.answer_label})` : ""}, ${(d.answered_at ?? "").slice(0, 10)}`).join("\n")}`;
+  const body = cut(parts.join("\n"), MAX_RESULT - 4000);
   return { text: frame(`${it.repo}#${it.number}`, body) };
 }
 
@@ -269,6 +277,8 @@ export function callTool(db: DatabaseSync, cfg: Config, name: string, raw: unkno
     return { text: cut(r.text, MAX_RESULT + 1000) };
   } catch (e) {
     if (e instanceof BadArgs) return { text: e.message, isError: true };
+    // A read-only connection cannot roll back the journal of an interrupted refresh; the runner's next build does.
+    if (((e as { errcode?: number })?.errcode ?? 0) % 256 === 8) return { text: "the item snapshot is being repaired after an interrupted refresh; try again in a minute", isError: true };
     return { text: `the tool failed: ${String((e as Error).message).slice(0, 200)}`, isError: true };
   }
 }

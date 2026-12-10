@@ -11,6 +11,7 @@ import { runArgs } from "../src/worker/container.ts";
 import { prepareEnvironment } from "../src/worker/environment.ts";
 import { removeStaleWorkDirs } from "../src/worker/executor.ts";
 import { gateEnv } from "../src/worker/gate.ts";
+import { NO_GATE } from "../src/worker/ext-checkouts.ts";
 import { FETCH_SCRIPT } from "../src/worker/rust.ts";
 import { SCRATCH } from "./scratch.ts";
 
@@ -61,7 +62,7 @@ test("the networked step gets no gate env, the gate keeps only allowed names, an
 
   const urls: string[] = [];
   const fake = (async (u: string) => { urls.push(String(u)); return new Response("", { status: 404 }); }) as unknown as typeof fetch;
-  const env = await prepareEnvironment(cfg, { repo: "pdfcraft", baseSha: null, headSha: "a".repeat(40) }, "rust-stable", "img", "/s", { fetchImpl: fake, log: () => {} });
+  const env = await prepareEnvironment(cfg, { repo: "pdfcraft", baseSha: null, headSha: "a".repeat(40) }, "rust-stable", "img", "/s", { slugOf: (r) => `acme/${r}`, gate: NO_GATE, fetchImpl: fake, log: () => {} });
   assert.deepEqual(urls, []);
   assert.deepEqual(env.env, {});
 });

@@ -10,3 +10,9 @@ export const WORKSPACE_BUILD_COMMANDS = [
   `cargo build --offline --locked ${WORKSPACE_BUILD_TARGETS.join(" ")}`,
   `cargo test --offline --locked ${WORKSPACE_TEST_TARGETS.join(" ")}`,
 ];
+/**
+ * The lint task's clippy invocation (src/task/lint/index.ts). The warm producer (src/worker/rust.ts warmPlan) runs it too, so a
+ * warm start's clippy finds its check units built; change it here only, so the two cannot drift apart. This module imports
+ * nothing, so both can load it in any order.
+ */
+export const CLIPPY_COMMAND = "cargo clippy --offline --locked --workspace --all-targets -- -D warnings";

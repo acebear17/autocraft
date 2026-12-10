@@ -10,25 +10,25 @@ import { VectorIndex } from "../src/embed/vectors.ts";
 import { dispatcher } from "../src/discord/index.ts";
 import { Interactions } from "../src/discord/interactions.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
-import { installAccountCommands } from "../src/discord/commands.ts";
+import { CONTENT_CHARS, V2_TEXT_CHARS, helpReply, installAccountCommands } from "../src/discord/commands.ts";
 import { createLinkCode, loginOf } from "../src/discord/links.ts";
 import { Pings } from "../src/discord/pings.ts";
 import { RestClient, RestError, callbackPayload, type CommandDef, type DiscordRest, type EditBody, type MessageBody } from "../src/discord/rest.ts";
 import { deliver, renderMatches } from "../src/discord/reply.ts";
 import { Search } from "../src/discord/search.ts";
 import { installSearchCommands } from "../src/discord/search-commands.ts";
-import { useTestAccount } from "./accounts-fixture.ts";
 import { SCRATCH } from "./scratch.ts";
 import { mapSeq } from "../src/async-seq.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
 import { sqliteOnly } from "./test-db.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { coreOn, coreRows, startedItems } from "./helpers/core.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-search-"));
 const db = await connectDb(join(dir, "d.db"));
 const keys = new DiscordKeys("k".repeat(40));
-await useTestAccount(db);
 after(async () => {
   await db.close();
   rmSync(dir, { recursive: true, force: true });
@@ -63,6 +63,15 @@ class FakeRest implements DiscordRest {
 
 
 const rest = new FakeRest();
+/** Waits until `ok` holds: replies are asynchronous, and on Postgres slower than on SQLite. */
+const until = async (ok: () => boolean): Promise<void> => {
+  for (let k = 0; k < 1000 && !ok(); k++) await new Promise((r) => setTimeout(r, 5));
+};
+/** The reply edit that follows the first `seen` edits. */
+const editAfter = async (seen: number): Promise<EditBody> => {
+  await until(() => rest.edits.length > seen);
+  return rest.edits.at(-1)!;
+};
 const search = new Search({ db, embedder, index: new VectorIndex(embedder), log: () => {} });
 const pings = new Pings({ db, keys, rest, search, log: (l) => assert.fail(l) });
 // The handler startDiscord gives the gateway: mention rows first, then pings, so a delete finds our reply.
@@ -79,8 +88,7 @@ const emb = async (repo: string, number: number, vec: Uint8Array, at: string) =>
 
 before(async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "secret" }]).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values([{ name: "photocraft", owner: "storytold", visibility: "public" }, { name: "secret", owner: "storytold", visibility: "private" }])
-    .onConflict((oc) => oc.column("name").doUpdateSet(excluded(["visibility"]))));
+  await putRepos(db, [{ name: "photocraft", owner: "storytold", visibility: "public" }, { name: "secret", owner: "storytold", visibility: "private" }]);
   await db.run(db.k.insertInto("discord_channels").values([
     { channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1, default_repo: "photocraft" },
     { channel_id: "c2", guild_id: "g1", guild_name: "G", name: "off", watched: 0, default_repo: null },
@@ -109,6 +117,8 @@ type V2 = { type: number; content?: string; components?: V2[]; accessory?: V2; l
 const v2text = (b: { components?: unknown[] }): string => ((b.components ?? []) as V2[]).flatMap((c) => (c.type === 9 ? c.components! : [c])).filter((c) => c.type === 10).map((c) => c.content).join("\n");
 /** Every button of a Components V2 body in order: section accessories, then the action row. */
 const v2buttons = (b: { components?: unknown[] }): V2[] => ((b.components ?? []) as V2[]).flatMap((c) => (c.type === 9 ? [c.accessory!] : c.type === 1 ? c.components! : []));
+
+const ACCOUNT = ["link", "unlink", "alerts", "optout", "optin"];
 
 describe("ping replies", () => {
   test("a reply-ping searches the quoted text and replies once, publicly, with link buttons and no mentions", async () => {
@@ -189,19 +199,23 @@ describe("commands", () => {
     ix.dispatch("GUILD_CREATE", { id: "g1" });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(rest.commands.length, 1);
-    assert.deepEqual(rest.commands[0]!.commands.map((c) => [c.name, c.type]), [["Find issue", 3]]);
+    assert.deepEqual(rest.commands[0]!.commands.map((c) => [c.name, c.type]), [["autocraft", 1], ["Find issue", 3]]);
+    const seen = rest.edits.length;
     ix.dispatch("INTERACTION_CREATE", { id: "i1", token: "t", type: 2, application_id: "app1", channel_id: "c1", member: { user: { id: "u9" } }, data: { name: "Find issue", type: 3, target_id: "m1", resolved: { messages: { m1: { content: "dark mode layers" } } } } });
-    await new Promise((r) => setTimeout(r, 50));
+    const edit = await editAfter(seen);
     assert.deepEqual(rest.callbacks.at(-1), { type: 5, ephemeral: true, choices: undefined });
-    assert.match(v2text(rest.edits.at(-1)!), /photocraft#2 Dark mode for the layers panel/);
+    assert.match(v2text(edit), /photocraft#2 Dark mode for the layers panel/);
   });
 
   test("/autocraft link, status, and stats: a code links the caller, hidden items are not found, repo choices are public repos", async () => {
     const ix = new Interactions(rest, (l) => assert.fail(l));
     installAccountCommands(ix, { db, keys });
-    const call = (id: string, sub: string, options: unknown[], user = "u50") =>
-      ix.dispatch("INTERACTION_CREATE", { id, token: "t", type: 2, application_id: "app1", channel_id: "c1", member: { user: { id: user } }, data: { name: "autocraft", type: 1, options: [{ name: sub, type: 1, options }] } });
-    const settle = () => new Promise((r) => setTimeout(r, 30));
+    let seen = 0;
+    const call = (id: string, sub: string, options: unknown[], user = "u50") => {
+      seen = rest.edits.length;
+      ix.dispatch("INTERACTION_CREATE", { id, token: "t", type: 2, application_id: "app1", channel_id: "c1", member: { user: { id: user } }, data: { name: "autocraft", type: 1, options: [ACCOUNT.includes(sub) ? { name: "account", type: 1, options: [{ name: "action", type: 3, value: sub }, ...options] } : { name: sub, type: 1, options }] } });
+    };
+    const settle = () => editAfter(seen);
     const { code } = await createLinkCode(db, keys, "mira");
     call("i2", "link", [{ name: "code", type: 3, value: code }]);
     await settle();
@@ -213,12 +227,47 @@ describe("commands", () => {
     call("i4", "status", [{ name: "item", type: 3, value: "photocraft#2" }]);
     await settle();
     assert.match(rest.edits.at(-1)!.content!, /photocraft#2 Dark mode for the layers panel\nNew/);
-    ix.dispatch("INTERACTION_CREATE", { id: "i5", token: "t", type: 4, application_id: "app1", data: { name: "autocraft", options: [{ name: "stats", type: 1, options: [{ name: "repo", type: 3, value: "ph", focused: true }] }] } });
-    await settle();
+    ix.dispatch("INTERACTION_CREATE", { id: "i5", token: "t", type: 4, application_id: "app1", data: { name: "autocraft", options: [{ name: "status", type: 1, options: [{ name: "repo", type: 3, value: "ph", focused: true }] }] } });
+    await until(() => rest.callbacks.at(-1)?.type === 8);
     assert.deepEqual(rest.callbacks.at(-1), { type: 8, ephemeral: undefined, choices: [{ name: "photocraft", value: "photocraft" }] });
     call("i6", "unlink", []);
     await settle();
     assert.equal(await loginOf(db, keys, "u50"), null);
+  });
+});
+
+describe("/autocraft do", () => {
+  const ix = new Interactions(rest, (l) => assert.fail(l));
+  installAccountCommands(ix, { db, keys });
+  const run = async (id: string, user: string, text: string) => {
+    const seen = rest.edits.length;
+    ix.dispatch("INTERACTION_CREATE", { id, token: "t", type: 2, application_id: "app1", channel_id: "c1", member: { user: { id: user } }, data: { name: "autocraft", type: 1, options: [{ name: "do", type: 1, options: [{ name: "text", type: 3, value: text }] }] } });
+    return (await editAfter(seen)).content!;
+  };
+  before(async () => {
+    await coreOn(db);
+    await db.run(db.k.updateTable("main.items").set({ head_oid: "sha4" }).where("repo", "=", "photocraft").where("number", "=", 4));
+    await coreRows(db);
+  });
+  after(async () => await coreOn(db, false));
+
+  test("an unlinked user and a linked user without write access are refused; write access runs it", async () => {
+    const workflows = async () => (await startedItems(db)).length;
+    assert.match(await run("d1", "u70", "review: photocraft#4"), /Link your account/);
+    const { code } = await createLinkCode(db, keys, "nora");
+    const linked = rest.edits.length;
+    ix.dispatch("INTERACTION_CREATE", { id: "d2", token: "t", type: 2, application_id: "app1", channel_id: "c1", member: { user: { id: "u70" } }, data: { name: "autocraft", type: 1, options: [{ name: "account", type: 1, options: [{ name: "action", type: 3, value: "link" }, { name: "code", type: 3, value: code }] }] } });
+    await editAfter(linked);
+    await db.run(db.k.insertInto("main.access").values({ login: "nora", role: "maintainer" }).onConflict((oc) => oc.doNothing()));
+    await db.run(db.k.insertInto("main.settings").values({ key: "github_identity", value: "app" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "app" })));
+    // No check of nora's permission and an app that cannot read it: the reply says it could not be read, not that she has no write access.
+    assert.match(await run("d4", "u70", "review: photocraft#4"), /could not read nora's write access/);
+    await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "photocraft", permission: "read", checked_at: new Date().toISOString() }));
+    assert.match(await run("d6", "u70", "review: photocraft#4"), /no write access/);
+    assert.equal(await workflows(), 0);
+    await db.run(db.k.updateTable("main.repo_permissions").set({ permission: "write", checked_at: new Date().toISOString() }).where("login", "=", "nora").where("repo", "=", "photocraft"));
+    await run("d5", "u70", "review: photocraft#4");
+    assert.equal(await workflows(), 1);
   });
 });
 
@@ -227,9 +276,12 @@ describe("account command limits", () => {
     let now = 1_000_000;
     const ix = new Interactions(rest, (l) => assert.fail(l));
     installAccountCommands(ix, { db, keys, now: () => now });
-    const status = (id: string, user: string) =>
+    let seen = 0;
+    const status = (id: string, user: string) => {
+      seen = rest.edits.length;
       ix.dispatch("INTERACTION_CREATE", { id, token: "t", type: 2, application_id: "app1", channel_id: "c1", member: { user: { id: user } }, data: { name: "autocraft", type: 1, options: [{ name: "status", type: 1, options: [{ name: "item", type: 3, value: "photocraft#2" }] }] } });
-    const settle = () => new Promise((r) => setTimeout(r, 5));
+    };
+    const settle = () => editAfter(seen);
     for (let i = 0; i < 10; i++) { status(`s${i}`, "u60"); await settle(); assert.match(rest.edits.at(-1)!.content!, /photocraft#2/); }
     status("s10", "u60"); await settle();
     assert.match(rest.edits.at(-1)!.content!, /Too many requests/);
@@ -265,7 +317,7 @@ describe("rest", () => {
 describe("repo named in the question", () => {
   before(async () => {
     await db.run(db.k.insertInto("tracked_repos").values({ name: "vectorcraft" }).onConflict((oc) => oc.doNothing()));
-    await db.run(db.k.insertInto("repos").values({ name: "vectorcraft", owner: "storytold", visibility: "public" }).onConflict((oc) => oc.column("name").doUpdateSet(excluded(["visibility"]))));
+    await putRepos(db, { name: "vectorcraft", owner: "storytold", visibility: "public" });
     const title = "Crash in layers";
     await db.run(db.k.insertInto("items").values({ repo: "vectorcraft", number: 1, kind: "issue", state: "OPEN", title, body: "", url: "https://github.com/storytold/vectorcraft/issues/1" }));
     await db.run(db.k.insertInto("item_embeddings").values({ repo: "vectorcraft", number: 1, model: "fake", hash: "h", vec: toBlob((await embedder.embed([title], "item"))[0]!), at: new Date().toISOString() }));
@@ -313,4 +365,18 @@ describe("pull requests", () => {
     assert.deepEqual(v2buttons(bodies[1]!).slice(0, 2).map((b) => b.label), ["1 · photocraft#7", "2 · photocraft#8"]);
     assert.equal(logs.length, 1);
   });
+});
+
+test("/autocraft help fits Discord's limits with a long base URL, in both layouts, and keeps the privacy links", () => {
+  const base = `https://${"a".repeat(380)}.example`;
+  const r = helpReply(base);
+  const texts = r.components.filter((c) => (c as { type: number }).type === 10).map((c) => (c as { content: string }).content);
+  assert.ok(texts.join("").length <= V2_TEXT_CHARS);
+  assert.ok(r.legacy.content!.length <= CONTENT_CHARS);
+  assert.ok(texts.some((x) => x.includes("Verify")) && texts.at(-1)!.includes("Privacy"), "every section is in the message");
+  for (const body of [r, r.legacy]) {
+    const urls = (body.components as { type: number; components?: { url?: string }[] }[]).filter((c) => c.type === 1).flatMap((c) => c.components!.map((b) => b.url!));
+    assert.equal(urls.length, 2);
+    assert.ok(urls.every((u) => u.startsWith(base) && u.length <= 512));
+  }
 });

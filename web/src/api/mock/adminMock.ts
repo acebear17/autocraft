@@ -20,6 +20,7 @@ import type {
   WhitelistRule,
 } from "../types";
 import { AUTHORS, MOCK_REPO_OWNERS, NOW, REPO_OPEN, REPOS, rng } from "./fixtures";
+import { repoOnMock } from "./repoSwitchMock";
 
 const H = 3600_000;
 const D = 24 * H;
@@ -109,23 +110,27 @@ function buildRepos(role: string): TrackedRepo[] {
   const tracked = REPO_OPEN.map(([name, open]) => {
     const prs = Math.round(open * (0.3 + r() * 0.2));
     const toAdd = Math.round(prs * (0.4 + r() * 0.3));
-    const labels = { approved: false, approvedBy: null, approvedAt: null, toAdd, skipped: Math.round(prs * 0.2), conflicts: r() < 0.3 ? Math.floor(r() * 4) : 0 };
-    return { name, owner: MOCK_REPO_OWNERS[name] ?? "storytold", tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, merging: { approved: false, approvedBy: null, approvedAt: null }, pushing: { approved: false, approvedBy: null, approvedAt: null }, commenting: { approved: false, approvedBy: null, approvedAt: null }, fixing: { approved: false, approvedBy: null, approvedAt: null }, mainFixing: { approved: false, approvedBy: null, approvedAt: null }, ciApproving: { approved: false, approvedBy: null, approvedAt: null }, statusComments: { approved: name === "designcraft", approvedBy: name === "designcraft" ? "operator" : null, approvedAt: null }, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], pipeline: name === "designcraft", canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
-      buildFeatures: [{ feature: "screenshots" as const, on: name === "photocraft" }, { feature: "push-tests" as const, on: name === "designcraft" }, { feature: "batch-build" as const, on: false },
-        { feature: "nightly" as const, on: false }, { feature: "implement" as const, on: name === "designcraft" || name === "photocraft" }] };
+    const labels = { toAdd, skipped: Math.round(prs * 0.2), conflicts: r() < 0.3 ? Math.floor(r() * 4) : 0 };
+    return { name, owner: MOCK_REPO_OWNERS[name] ?? "storytold", tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], on: repoOnMock(name), canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
+      mainFixing: name === "designcraft" ? { approved: true, approvedBy: "ochre-fox", approvedAt: iso(3 * D) } : { approved: false, approvedBy: null, approvedAt: null },
+      buildFeatures: [{ feature: "push-tests" as const, on: name === "designcraft" }, { feature: "batch-build" as const, on: false },
+        { feature: "implement" as const, on: name === "designcraft" || name === "photocraft" }] };
   });
-  const rest = UNTRACKED.map((name) => ({ name, owner: "storytold", tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, merging: null, pushing: null, commenting: null, fixing: null, mainFixing: null, ciApproving: null, statusComments: null, optionalChecks: [], seenChecks: [], pipeline: false as const, canSwitch: false, canManage: false, buildFeatures: [] }));
+  const rest = UNTRACKED.map((name) => ({ name, owner: "storytold", tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, canSwitch: false, canManage: false, buildFeatures: [] }));
   return [...tracked, ...rest];
 }
 
 const ACCESS: Omit<AccessEntry, "sessions">[] = [
-  { login: "ochre-fox", role: "operator", addedBy: "cli", addedAt: iso(30 * D), note: null },
-  { login: "kiri-n", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: "Maintainer for the photo and vector apps." },
-  { login: "mosswood", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: null },
-  { login: "glasswing", role: "viewer", addedBy: "ochre-fox", addedAt: iso(12 * D), note: "Reads progress for the monthly report." },
-  { login: "tidewater", role: "viewer", addedBy: "ochre-fox", addedAt: iso(5 * D), note: null },
-  { login: "pixel-wrangler", role: "viewer", addedBy: "kiri-n", addedAt: iso(2 * D), note: "Frequent contributor; asked to follow the queue." },
+  { login: "ochre-fox", role: "operator", addedBy: "cli", addedAt: iso(30 * D), note: null, agentWorkspaces: null, agentBuilds: null },
+  { login: "kiri-n", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: "Maintainer for the photo and vector apps.", agentWorkspaces: 2, agentBuilds: 2 },
+  { login: "mosswood", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: null, agentWorkspaces: null, agentBuilds: null },
+  { login: "glasswing", role: "viewer", addedBy: "ochre-fox", addedAt: iso(12 * D), note: "Reads progress for the monthly report.", agentWorkspaces: null, agentBuilds: null },
+  { login: "tidewater", role: "viewer", addedBy: "ochre-fox", addedAt: iso(5 * D), note: null, agentWorkspaces: null, agentBuilds: null },
+  { login: "pixel-wrangler", role: "viewer", addedBy: "kiri-n", addedAt: iso(2 * D), note: "Frequent contributor; asked to follow the queue.", agentWorkspaces: null, agentBuilds: null },
 ];
+
+/** The instance settings agent_workspaces_per_login and agent_build_slots_per_login. */
+const AGENT_DEFAULTS = { workspaces: 8, builds: 8 };
 
 const UA = [
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
@@ -148,9 +153,9 @@ function buildSessions(): Omit<SessionInfo, "current">[] {
 let appRemoved = false;
 
 export const AUDIT_ACTIONS = [
-  "answer", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role",
+  "answer", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role", "access-agent-limits",
   "session-revoke", "mcp-token-create", "mcp-token-revoke", "usage-reserve", "my-repos", "max-calls", "sign-in", "sign-in-refused", "repo-track", "repo-untrack",
-  "session-revoke", "sign-in", "sign-in-refused", "github-app-register", "github-app-register-failed", "github-app-remove", "github-identity", "github-app-link-create", "github-app-link-revoke", "github-app-link-use", "github-app-manager", "app-owner-allow", "app-owner-remove", "app-install-removed", "repo-track", "repo-untrack",
+  "session-revoke", "sign-in", "sign-in-refused", "github-app-register", "github-app-register-failed", "github-app-remove", "github-identity", "github-app-link-create", "github-app-link-revoke", "github-app-link-use", "github-app-manager", "app-owner-allow", "app-owner-remove", "app-install-removed", "webhook-redeliver", "repo-track", "repo-untrack",
 ];
 
 function buildAudit(): AuditEntry[] {
@@ -179,7 +184,6 @@ type AdminApi = Pick<Api, "contributors" | "repoAdmin" | "access" | "githubApp">
 
 export function createAdminMock(me: User, changed: () => void): AdminApi {
   const authors = buildAuthors();
-  let singleMax = 3;
   let githubIdentity: "box" | "app" = typeof location !== "undefined" && location.search.includes("identity=app") ? "app" : "box";
   const repos = buildRepos(me.role);
   const access = structuredClone(ACCESS);
@@ -196,7 +200,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
   /** The app's owner and owners of tracked repos, which stay allowed. */
   const keptWhy = (login: string): string | null => {
     if (login.toLowerCase() === "glasswing") return "glasswing owns the GitHub App";
-    const r = repos.find((x) => x.tracked && x.owner.toLowerCase() === login.toLowerCase());
+    const r = repos.find((x) => x.tracked && x.owner?.toLowerCase() === login.toLowerCase());
     return r ? `${r.owner} owns the tracked repo ${r.name}` : null;
   };
   const isAllowed = (login: string) => appOwners.some((o) => o.login.toLowerCase() === login.toLowerCase());
@@ -205,7 +209,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
     const registered = !appRemoved && (typeof location === "undefined" || !location.search.includes("unregistered"));
     return {
       configured: registered, identity: githubIdentity, canRegister: true, keysUnreadable: false, defaultName: "AutoCraft", csrf: "mock", authorized: registered ? false : null,
-      app: registered ? { id: "1234567", slug: "autocraft-demo", name: "AutoCraft", installUrl: "https://github.com/apps/autocraft-demo/installations/new", transferUrl: "https://github.com/settings/apps/autocraft-demo/advanced" } : null,
+      app: registered ? { id: "1234567", slug: "autocraft-demo", mention: "autocraft", name: "AutoCraft", installUrl: "https://github.com/apps/autocraft-demo/installations/new", transferUrl: "https://github.com/settings/apps/autocraft-demo/advanced" } : null,
       links: [...setupLinks],
       installations: registered ? [
         { id: 101, owner: "glasswing", type: "Organization" as const, selection: "selected" as const, repos: ["glasswing/photocraft", "glasswing/designcraft", "glasswing/filmcraft"], createdAt: new Date(NOW - 40 * D).toISOString() },
@@ -237,15 +241,6 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
   const requireRun = (name: string) => {
     if (!mayRunMock(me, name)) throw new Error("only an operator, or a maintainer with write access to the repo, changes its settings");
   };
-  const setKind = (field: "pushing" | "commenting" | "fixing" | "mainFixing" | "ciApproving" | "statusComments", audit: string, name: string, approved: boolean) => {
-    requireRun(name);
-    const a = repos.find((x) => x.name === name)?.[field];
-    if (!a) throw new Error(`${name} is not tracked`);
-    if (a.approved === approved) throw new Error(`${name} is ${approved ? "already" : "not"} approved for ${field}`);
-    Object.assign(a, approved ? { approved, approvedBy: me.login, approvedAt: nowIso() } : { approved, approvedBy: null, approvedAt: null });
-    log(approved ? `${audit}-approve` : `${audit}-revoke`, name);
-    changed();
-  };
   const write = <T>(v: T) => {
     changed();
     return wait(v, 40);
@@ -264,6 +259,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
     entries: access.map((e) => ({ ...e, sessions: sessions.filter((s) => s.login === e.login).length })).sort((a, b) => a.role.localeCompare(b.role) || a.login.localeCompare(b.login)),
     sessions: sessions.map((s, i) => ({ ...s, current: s.login === me.login && i === sessions.findIndex((x) => x.login === me.login) })),
     tokens: structuredClone(agentTokens),
+    agentDefaults: { ...AGENT_DEFAULTS },
   });
   const entry = (login: string) => {
     const e = access.find((x) => x.login.toLowerCase() === login.toLowerCase());
@@ -330,17 +326,11 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         if (!/^[A-Za-z0-9._-]{1,100}$/.test(bare)) throw new Error("Not a repo name.");
         let r = repos.find((x) => x.name === bare);
         if (r?.tracked) throw new Error(`${name} is already tracked`);
-        if (!r) repos.push((r = { name: bare, owner, tracked: true, openPrs: null, openIssues: null, mirrored: 0, syncedAt: null, labels: null, merging: null, pushing: null, commenting: null, fixing: null, mainFixing: null, ciApproving: null, statusComments: null, optionalChecks: [], seenChecks: [], pipeline: false, canSwitch: operator, canManage: operator,
-          buildFeatures: (["screenshots", "push-tests", "batch-build", "nightly", "implement"] as const).map((feature) => ({ feature, on: false })) }));
+        if (!r) repos.push((r = { name: bare, owner, tracked: true, openPrs: null, openIssues: null, mirrored: 0, syncedAt: null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, canSwitch: operator, canManage: operator,
+          buildFeatures: (["push-tests", "batch-build", "implement"] as const).map((feature) => ({ feature, on: false })) }));
         r.tracked = true;
-        r.labels ??= { approved: false, approvedBy: null, approvedAt: null, toAdd: 0, skipped: 0, conflicts: 0 };
-        r.merging ??= { approved: false, approvedBy: null, approvedAt: null };
-        r.pushing ??= { approved: false, approvedBy: null, approvedAt: null };
-        r.commenting ??= { approved: false, approvedBy: null, approvedAt: null };
-        r.fixing ??= { approved: false, approvedBy: null, approvedAt: null };
+        r.labels ??= { toAdd: 0, skipped: 0, conflicts: 0 };
         r.mainFixing ??= { approved: false, approvedBy: null, approvedAt: null };
-        r.ciApproving ??= { approved: false, approvedBy: null, approvedAt: null };
-        r.statusComments ??= { approved: false, approvedBy: null, approvedAt: null };
         log("repo-track", name);
         changed();
         return this.list();
@@ -351,61 +341,11 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         if (!r?.tracked) throw new Error(`${name} is not tracked`);
         r.tracked = false;
         r.labels = null;
-        r.merging = null;
-        r.pushing = null;
-        r.commenting = null;
-        r.fixing = null;
         r.mainFixing = null;
-        r.ciApproving = null;
-        r.statusComments = null;
-        r.pipeline = false;
+        r.on = false;
         log("repo-untrack", name);
         changed();
         return this.list();
-      },
-      async singleMerge() {
-        return { max: singleMax };
-      },
-      async setSingleMerge(max) {
-        requireOperator("change the single-merge limit");
-        if (!Number.isInteger(max) || max < 0 || max > 100) throw new Error("the single-merge limit must be a whole number from 0 to 100");
-        singleMax = max;
-        log("single-merge-max", "merge");
-        return { max };
-      },
-      async approveMerging(name, approved) {
-        requireRun(name);
-        const r = repos.find((x) => x.name === name);
-        if (!r?.merging) throw new Error(`${name} is not tracked`);
-        if (r.merging.approved === approved) throw new Error(`${name} is ${approved ? "already" : "not"} approved for merging`);
-        Object.assign(r.merging, approved ? { approved, approvedBy: me.login, approvedAt: nowIso() } : { approved, approvedBy: null, approvedAt: null });
-        log(approved ? "merge-approve" : "merge-revoke", name);
-        changed();
-        return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
-      },
-      async approvePushing(name, approved) {
-        setKind("pushing", "push", name, approved);
-        return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
-      },
-      async approveCommenting(name, approved) {
-        setKind("commenting", "comment", name, approved);
-        return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
-      },
-      async approveFixing(name, approved) {
-        setKind("fixing", "fixissue", name, approved);
-        return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
-      },
-      async approveStatusComments(name, approved) {
-        setKind("statusComments", "prstatus", name, approved);
-        return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
-      },
-      async approveCiRuns(name, approved) {
-        setKind("ciApproving", "ci", name, approved);
-        return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
-      },
-      async approveMainFixing(name, approved) {
-        setKind("mainFixing", "mainfix", name, approved);
-        return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
       },
       async setOptionalCheck(name, check, on) {
         requireRun(name);
@@ -417,16 +357,15 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         changed();
         return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
       },
-      async setPipeline(name, on) {
+      async approveMainFixing(name, approved) {
+        requireRun(name);
         const r = repos.find((x) => x.name === name);
-        if (!r?.tracked) throw new Error(`${name} is not tracked`);
-        if (!r.canSwitch) throw new Error("only an operator, or a maintainer with write access to the repo, switches its pipeline");
-        if (r.pipeline !== on) {
-          r.pipeline = on;
-          log("repo-pipeline", name, { on });
-          changed();
-        }
-        return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
+        if (!r?.tracked || !r.mainFixing) throw new Error(`${name} is not tracked`);
+        if (r.mainFixing.approved === approved) throw new Error(`${name} is ${approved ? "already" : "not"} approved for fixing a red main`);
+        r.mainFixing = approved ? { approved, approvedBy: me.login, approvedAt: new Date().toISOString() } : { approved, approvedBy: null, approvedAt: null };
+        log(approved ? "mainfix-approve" : "mainfix-revoke", name);
+        changed();
+        return wait(structuredClone(r), 40);
       },
       async setBuildFeature(name, feature, on) {
         const r = repos.find((x) => x.name === name);
@@ -439,16 +378,6 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
           log("build-feature", name, { feature, on });
           changed();
         }
-        return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
-      },
-      async approveLabels(name, approved) {
-        requireRun(name);
-        const r = repos.find((x) => x.name === name);
-        if (!r?.labels) throw new Error(`${name} is not tracked`);
-        if (r.labels.approved === approved) throw new Error(`${name} is ${approved ? "already" : "not"} approved for labelling`);
-        Object.assign(r.labels, approved ? { approved, approvedBy: me.login, approvedAt: nowIso() } : { approved, approvedBy: null, approvedAt: null });
-        log(approved ? "labels-approve" : "labels-revoke", name);
-        changed();
         return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
       },
     },
@@ -527,7 +456,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         requireOperator("manage access");
         if (!/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(login)) throw new Error(`not a GitHub login: "${login}"`);
         if (access.some((x) => x.login.toLowerCase() === login.toLowerCase())) throw new Error(`${login} is already on the access list`);
-        access.push({ login, role, addedBy: me.login, addedAt: nowIso(), note: note?.trim() || null });
+        access.push({ login, role, addedBy: me.login, addedAt: nowIso(), note: note?.trim() || null, agentWorkspaces: null, agentBuilds: null });
         log("access-add", login, { role });
         return write(overview());
       },
@@ -569,9 +498,29 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         log("mcp-token-revoke", t.login, { id });
         return write(overview());
       },
+      async setLimits(login, limits) {
+        requireOperator("manage access");
+        const e = entry(login);
+        const of = (v: number | null | undefined, what: string): number | null | undefined => {
+          if (v === undefined) return undefined;
+          if (v === null || v === 0) return null;
+          if (!Number.isInteger(v) || v < 1 || v > 1000) throw new Error(`${what} must be a whole number from 1 to 1000, or null or 0 for the instance setting`);
+          return v;
+        };
+        const workspaces = of(limits.workspaces, "workspaces"), builds = of(limits.builds, "builds");
+        if (workspaces === undefined && builds === undefined) throw new Error("give workspaces or builds");
+        const from = { workspaces: e.agentWorkspaces, builds: e.agentBuilds };
+        const to = { workspaces: workspaces === undefined ? from.workspaces : workspaces, builds: builds === undefined ? from.builds : builds };
+        if (to.workspaces !== from.workspaces || to.builds !== from.builds) {
+          e.agentWorkspaces = to.workspaces;
+          e.agentBuilds = to.builds;
+          log("access-agent-limits", e.login, { from, to });
+        }
+        return write(overview());
+      },
       audit(f) {
         if (me.role === "viewer") throw new Error("only operators and maintainers read the audit log");
-        const hidden = operator ? [] : ["access-add", "access-remove", "access-role", "session-revoke", "mcp-token-create", "mcp-token-revoke", "usage-reserve", "my-repos", "max-calls", "sign-in", "sign-in-refused", "account-change"];
+        const hidden = operator ? [] : ["access-add", "access-remove", "access-role", "access-agent-limits", "session-revoke", "mcp-token-create", "mcp-token-revoke", "usage-reserve", "my-repos", "max-calls", "sign-in", "sign-in-refused", "account-change"];
         const l = f.login?.trim().toLowerCase();
         const rows = auditLog.filter((e) => !hidden.includes(e.action) && (!l || e.login.toLowerCase() === l || e.target?.toLowerCase() === l) && (!f.action || e.action === f.action));
         const from = f.offset ?? 0;

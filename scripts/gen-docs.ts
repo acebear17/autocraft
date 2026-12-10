@@ -1,9 +1,12 @@
 // Renders the blocks of docs/pipeline.md and README.md that come from the stage registry
-// (src/stages/registry.ts). `node scripts/gen-docs.ts` writes them; `--check` exits 1 when a
+// (src/stages/registry.ts), the skills registry (src/skills/registry.ts) and the item core's wait table (src/item/contract.ts). `node scripts/gen-docs.ts` writes them; `--check` exits 1 when a
 // committed block differs. Each block sits between `<!-- stages:begin NAME ... -->` and
 // `<!-- stages:end NAME -->`.
 import { readFileSync, writeFileSync } from "node:fs";
-import { GLOBAL_WAITS, stagesInOrder, type StageDef } from "../src/stages/registry.ts";
+import { CORE_TIMERS, stagesInOrder, type StageDef } from "../src/stages/registry.ts";
+import { WAIT_KINDS, WAIT_TABLE, type WaitBound } from "../src/item/contract.ts";
+import { REGISTRY, type RegistryEntry } from "../src/skills/registry.ts";
+import { CAUSE_KEYS, DETECTOR_RULES, type Detector } from "../src/eval/rules.ts";
 
 export type Target = { file: string; blocks: Record<string, () => string> };
 
@@ -41,9 +44,36 @@ function limitsTable(): string {
   return table(["Step", "Default limit (new database)", "Step", "Default limit (new database)"], rows);
 }
 
+/** A wait kind's bound before the row reads Delayed, in words. */
+function bound(b: WaitBound): string {
+  if (b === null) return "none";
+  if (b === "ci-median-x2") return "2 × the repo's median CI time";
+  if (b === "follows-item") return "that item's bound";
+  if (b === "until") return "its time";
+  if (b === 0) return "at once";
+  return b % 3_600_000 === 0 ? `${b / 3_600_000} h` : `${b / 60_000} min`;
+}
+
+function period(ms: number): string {
+  return ms % 3_600_000 === 0 ? `${ms / 3_600_000} h` : ms % 60_000 === 0 ? `${ms / 60_000} min` : `${ms / 1000} s`;
+}
+
 function waits(): string {
-  const all = [...stagesInOrder().flatMap((s) => s.waits), ...GLOBAL_WAITS];
-  return table(["Wait", "Why", "How long", "Shows as"], all.map((w) => [w.name, w.why, w.howLong, w.showsAs]));
+  const kinds = table(["Wait", "The item waits for", "Ends on", "Re-checked on", "Delayed after"], WAIT_KINDS.map((k) => {
+    const w = WAIT_TABLE[k];
+    return [`\`${k}\``, w.waitsFor, w.endsOn, w.recheck, bound(w.delayedAfter)];
+  }));
+  const timers = table(["Core timer", "Why", "Every", "Shows as"], CORE_TIMERS.map((x) => [x.name, x.why, typeof x.everyMs === "number" ? period(x.everyMs) : x.everyMs.map(period).join(", "), x.showsAs]));
+  return `${kinds}\n\n${timers}`;
+}
+
+const KIND_NAMES: Record<RegistryEntry["applies"]["kinds"][number], string> = { issue: "issue", pr: "PR" };
+
+/** The runnable skills, the listed sequences, then ask and do, as every surface lists them. */
+function commandsTable(): string {
+  return table(["Command", "Item", "What it does", "Comes back", "Also written"], REGISTRY.filter((e) => e.available).map((e) => [
+    `\`${e.usage}\``, e.applies.kinds.map((k) => KIND_NAMES[k]).join(", "), e.does, e.back, e.aliases.map((a) => `\`${a}\``).join(", "),
+  ]));
 }
 
 function stageTable(): string {
@@ -53,8 +83,13 @@ function stageTable(): string {
   }));
 }
 
+/** The self-evaluation's detectors: name, rule and cause keys. */
+function evalDetectors(): string {
+  return table(["Detector", "Rule", "Cause key"], (Object.keys(DETECTOR_RULES) as Detector[]).map((d) => [`\`${d}\``, DETECTOR_RULES[d], CAUSE_KEYS[d].split(", ").map((k) => `\`${k}\``).join(", ")]));
+}
+
 export const TARGETS: Target[] = [
-  { file: "docs/pipeline.md", blocks: { "stage-list": stageList, "model-table": modelTable, "limits-table": limitsTable, waits } },
+  { file: "docs/pipeline.md", blocks: { "stage-list": stageList, "commands-table": commandsTable, "model-table": modelTable, "limits-table": limitsTable, waits, "eval-detectors": evalDetectors } },
   { file: "README.md", blocks: { "stage-table": stageTable } },
 ];
 

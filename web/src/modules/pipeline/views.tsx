@@ -2,26 +2,26 @@
 // cost. Everyone signed in sees it; only operators flip the switch, change
 // limits and cancel jobs. The runner process does the work.
 import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeftIcon } from "@phosphor-icons/react";
 import { useApi, useQuery } from "../../api/client";
-import type { Job, JobItem, JobParams, JobState, PipelineOverview, SyncRun } from "../../api/types";
+import type { Job, JobDbSite, JobItem, JobParams, JobState, PipelineOverview, SyncRun } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { Badge, type Tone } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
 import { cn } from "../../ui/cn";
 import { num, eventTime } from "../../lib/format";
+import { t } from "../../../../src/i18n/index.ts";
 import { TimeAgo } from "../../ui/atoms/TimeAgo";
 import { Block, ConfirmButton, ErrorLine, Page, useWrite, when } from "../admin/parts";
-import { JudgementModel, OutsideLimits, PilotPanel, PipelineSwitch, StageLimits } from "./controls";
+import { OutsideLimits, PipelineSwitch, StageLimits } from "./controls";
 import { useNow } from "../../lib/useNow";
-import { decisionPath } from "../../lib/links";
 import { ItemRef } from "../../ui/molecules/ItemRef";
 
 // ---- helpers -------------------------------------------------------------------
 
-const STATE_TONE: Record<JobState, Tone> = { queued: "neutral", running: "accent", done: "ok", failed: "bad", cancelled: "warn" };
-const STATE_LABEL: Record<JobState, string> = { queued: "Queued", running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled" };
+const STATE_TONE: Record<JobState, Tone> = { queued: "neutral", running: "accent", waiting: "neutral", done: "ok", failed: "bad", cancelled: "warn" };
+const STATE_LABEL: Record<JobState, string> = { queued: "Queued", running: "Running", waiting: "Waiting", done: "Done", failed: "Failed", cancelled: "Cancelled" };
 export const JobBadge = ({ j }: { j: Job }) => (
   <Badge tone={STATE_TONE[j.state]}>{j.state === "running" && j.cancelRequested ? "Stopping" : STATE_LABEL[j.state]}</Badge>
 );
@@ -82,11 +82,14 @@ function SyncRuns({ runs, last }: { runs: SyncRun[]; last: string | null }) {
 
 // ---- jobs ----------------------------------------------------------------------
 
-const FILTERS: (JobState | "")[] = ["", "queued", "running", "done", "failed", "cancelled"];
+const FILTERS: (JobState | "")[] = ["", "queued", "running", "waiting", "done", "failed", "cancelled"];
 
 function Jobs({ selected }: { selected?: number }) {
   const navigate = useNavigate();
-  const [state, setState] = useState<JobState | "">("");
+  // A link may open the list filtered (`/pipeline?state=failed`, from the Overview page).
+  const [params] = useSearchParams();
+  const asked = params.get("state") as JobState | null;
+  const [state, setState] = useState<JobState | "">(asked && FILTERS.includes(asked) ? asked : "");
   const [limit, setLimit] = useState(25);
   const q = useQuery(`pipeline-jobs:${state}:${limit}`, (a) => a.pipeline.jobs({ state: state || undefined, limit }));
   useNow(q.data?.jobs.some((j) => j.state === "running") ? 1000 : undefined);
@@ -136,10 +139,9 @@ function Jobs({ selected }: { selected?: number }) {
                   <td className="px-3">
                     <span className="code">{j.step}</span>
                     {Object.keys(j.params).length > 0 && <span className="ml-1.5 text-xs text-ink/45">{paramText(j.params)}</span>}
-                    {(j.models.length > 0 || j.accounts.length > 0) && (
+                    {j.models.length > 0 && (
                       <div className="text-xs text-ink/55">
                         {j.models.join(", ")}
-                        {j.accounts.length > 0 && <span className="ml-1.5">on {j.accounts.join(", ")}</span>}
                       </div>
                     )}
                   </td>
@@ -180,7 +182,7 @@ function RunnerLine({ o }: { o: PipelineOverview }) {
       <span className={cn("size-2 rounded-full", o.runner.alive ? "bg-ok" : "bg-bad")} aria-hidden />
       {o.runner.alive ? "Runner running" : o.runner.lastSeen ? `Runner not running since ${eventTime(o.runner.lastSeen)}: jobs wait until it starts` : "Runner not started: jobs wait until it starts"}
       {" · "}
-      {o.counts.running} running, {o.counts.queued} queued
+      {o.counts.running} running, {o.counts.queued} queued{o.counts.waiting ? `, ${o.counts.waiting} waiting` : ""}
     </span>
   );
 }
@@ -194,8 +196,6 @@ export function PipelineView({ params }: ViewProps) {
     <Page title="Pipeline" sub={o && <RunnerLine o={o} />}>
       <ErrorLine error={q.error?.message} className="mt-3" />
       <PipelineSwitch className="mt-4" />
-      <JudgementModel className="mt-4" />
-      <PilotPanel className="mt-4" />
       <OutsideLimits className="mt-4" />
       <div className="mt-4">
         <StageLimits />
@@ -214,7 +214,7 @@ export function PipelineView({ params }: ViewProps) {
 
 const INLINE_JOB_ITEMS = 5;
 
-/** The items a job handled, one per line with what happened to each and the decision it asked; more than five fold behind "+N more". */
+/** The items a job handled, one per line with what happened to each; more than five fold behind "+N more". */
 function JobItems({ items }: { items: JobItem[] }) {
   const [open, setOpen] = useState(false);
   const shown = open ? items : items.slice(0, INLINE_JOB_ITEMS);
@@ -228,11 +228,6 @@ function JobItems({ items }: { items: JobItem[] }) {
             <ItemRef repo={i.repo} number={i.number} kind={i.kind} state={i.state} title={i.title} size="sm" className="sm:flex-1" />
             <span className="flex flex-wrap items-center gap-x-2 text-xs text-ink/65 sm:max-w-[45%] sm:justify-end">
               {i.outcome}
-              {i.decision && (
-                <Link to={decisionPath({ id: i.decision, repo: i.repo, number: i.number })} className="font-medium text-accent-ink hover:underline max-md:py-2">
-                  Decision
-                </Link>
-              )}
             </span>
           </li>
         ))}
@@ -246,6 +241,39 @@ function JobItems({ items }: { items: JobItem[] }) {
   );
 }
 
+/** A job's database statements by call site, over all its runs: folded by default. */
+function JobDbSites({ sites }: { sites: JobDbSite[] }) {
+  return (
+    <details className="rounded border border-line">
+      <summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-ink/65 max-md:min-h-11">{t("Database statements by call site ({count})", { count: num(sites.length) })}</summary>
+      <div className="overflow-x-auto border-t border-line">
+        <table className="w-full text-xs">
+          <thead className="text-ink/55">
+            <tr>
+              <th scope="col" className="px-3 py-1 text-left font-normal">{t("Site")}</th>
+              <th scope="col" className="px-2 py-1 text-right font-normal">{t("Statements")}</th>
+              <th scope="col" className="px-2 py-1 text-right font-normal">{t("Round trips")}</th>
+              <th scope="col" className="px-2 py-1 text-right font-normal">{t("Rows")}</th>
+              <th scope="col" className="px-3 py-1 text-right font-normal">{t("ms")}</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {sites.map((s) => (
+              <tr key={s.site}>
+                <td className="code break-all px-3 py-1">{s.site}</td>
+                <td className="num px-2 py-1 text-right">{num(s.statements)}</td>
+                <td className="num px-2 py-1 text-right">{num(s.roundTrips)}</td>
+                <td className="num px-2 py-1 text-right">{num(s.rows)}</td>
+                <td className="num px-3 py-1 text-right">{num(s.ms)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  );
+}
+
 export function JobPanel({ params }: ViewProps) {
   const id = params.id ? Number(params.id) : null;
   if (!id) return <div className="grid h-full place-items-center p-6 text-sm text-ink/50">Pick a job to see its progress and log.</div>;
@@ -255,7 +283,7 @@ export function JobPanel({ params }: ViewProps) {
 function JobDetailView({ id, back }: { id: number; back?: boolean }) {
   const api = useApi();
   // The log tail is read from a file the job writes, which raises no change event: poll while the job runs.
-  const q = useQuery(`pipeline-job:${id}`, (a) => a.pipeline.job(id), { pollMs: (d) => (!d || d.state === "queued" || d.state === "running" ? 2000 : false) });
+  const q = useQuery(`pipeline-job:${id}`, (a) => a.pipeline.job(id), { pollMs: (d) => (!d || d.state === "queued" || d.state === "running" || d.state === "waiting" ? 2000 : false) });
   const j = q.data;
   useNow(j && (j.state === "queued" || j.state === "running") ? 1000 : undefined);
   const write = useWrite();
@@ -276,8 +304,8 @@ function JobDetailView({ id, back }: { id: number; back?: boolean }) {
           <h2 className="text-base font-semibold">Job #{id}</h2>
           {j && <span className="code text-sm text-ink/70">{j.step}</span>}
           {j && <JobBadge j={j} />}
-          {j && j.canCancel && (j.state === "queued" || j.state === "running") && !j.cancelRequested && (
-            <ConfirmButton className="ml-auto" label={j.state === "queued" ? "Cancel" : "Stop"} confirmLabel={j.state === "queued" ? "Cancel this job" : "Stop this job"} loading={write.busy === "cancel"} onConfirm={() => void write.run("cancel", () => api.pipeline.cancel(id))} />
+          {j && j.canCancel && (j.state === "queued" || j.state === "waiting" || j.state === "running") && !j.cancelRequested && (
+            <ConfirmButton className="ml-auto" label={j.state === "running" ? "Stop" : "Cancel"} confirmLabel={j.state === "running" ? "Stop this job" : "Cancel this job"} loading={write.busy === "cancel"} onConfirm={() => void write.run("cancel", () => api.pipeline.cancel(id))} />
           )}
         </div>
         <ErrorLine error={write.error ?? q.error?.message} className="mt-2" />
@@ -301,7 +329,16 @@ function JobDetailView({ id, back }: { id: number; back?: boolean }) {
                 </dd>
               </>
             )}
+            {j.db && j.db.statements > 0 && (
+              <>
+                <dt className="text-ink/55">{t("Database")}</dt>
+                <dd className="num">
+                  {t("{statements} statements · {roundTrips} round trips · {ms} ms", { statements: num(j.db.statements), roundTrips: num(j.db.roundTrips), ms: num(j.db.ms) })}
+                </dd>
+              </>
+            )}
           </dl>
+          {j.db && j.db.sites.length > 0 && <JobDbSites sites={j.db.sites} />}
           {j.cancelRequested && j.state === "running" && <p className="text-sm text-warn">Stop requested; the runner is ending the job.</p>}
           {j.waiting && <p className="text-sm text-warn">{j.waiting}</p>}
           {j.progress && j.state === "running" && <p className="text-sm">{j.progress}</p>}

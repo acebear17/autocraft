@@ -1,18 +1,24 @@
 // Workspaces over JSON: the list, one workspace with its sessions, its call log and the screenshots of its calls. Everyone
-// signed in sees a workspace of a repo they can see (repo, state, node, times). Operators and maintainers with write on the
-// repo also read errors, sessions' prompts, replies and outcomes, call arguments, outputs and screenshots (the rule for job logs
-// and model outputs). Everything a pod or a model wrote is text, never HTML; images are served with a sandbox policy.
-import type { WorkspaceCall, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, WorkspaceSession, WorkspaceState, WorkspaceSummary } from "../../../web/src/api/types.ts";
+// signed in sees a workspace of a repo they can see (repo, state, node, times); a security fix session's workspace only those who
+// see the repo's security pseudo repo (operators, and maintainers who can see the repo). Operators and maintainers with write on
+// the repo also read errors, sessions' prompts, replies and outcomes, call arguments, outputs and screenshots (the rule for job
+// logs and model outputs). Everything a pod or a model wrote is text, never HTML; images are served with a sandbox policy.
+import type { AgentBuildQueue, WorkspaceCall, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, WorkspaceSession, WorkspaceState, WorkspaceSummary } from "../../../web/src/api/types.ts";
 import { OWN_CALLS } from "../../build/workspace-tools.ts";
 import { warmOf } from "../../build/workspace-layout.ts";
-import { LIVE_STATES } from "../../build/workspaces.ts";
-import * as kx from "../../db/kx.ts";
+import { isSecurityWorkspace, loadCallImage, loadCallOutput, loadWorkspaceCalls, loadWorkspacePage, loadWorkspaces } from "../../data/build/index.ts";
+import { loadSessionCosts, loadSessionDetails } from "../../data/views/workspace-sessions.ts";
+import { isHiddenRepo } from "../../data/control/index.ts";
+import { securityRepo } from "../../security/rules.ts";
 import type { Db } from "../../db/index.ts";
+import { audit } from "../audit.ts";
+import { agentOf } from "../../build/agent-workspaces.ts";
+import { agentBuildQueue } from "../../build/agent-build-slots.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req, Res } from "../types.ts";
-import { isHiddenRepo } from "../../hidden-sql.ts";
-import { excludeHiddenExpr, hiddenRepos } from "./visible.ts";
+import { hiddenRepos } from "./visible.ts";
+import { canSeeInternals } from "./staff.ts";
 
 const PAGE = 30;
 const CALL_PAGE = 60;
@@ -46,37 +52,38 @@ const warmText = (w: { warm: string | null }): string | null => {
   const warm = warmOf(w);
   if (!warm) return null;
   if (warm.note) return warm.note;
+  if (warm.use?.cargoOnly) return `started cold: ${warm.why ?? "the target has no warm version"}; CARGO_HOME from ${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node}`;
   if (warm.use) return `copied ${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node}`;
   return warm.why ? `started cold: ${warm.why}` : null;
 };
 
-/** Only what the cost needs: the list never reads prompts or replies. */
-const costRows = (db: Db, ids: number[]) => db.all(db.k.selectFrom("workspace_sessions as s").leftJoin("remote_calls as c", "c.id", "s.remote_call_id")
-  .select(["s.workspace_id", "s.item", "c.usage"]).where("s.workspace_id", "in", ids.length ? ids : [0]).orderBy("s.id"));
-
-const sessionRows = (db: Db, id: number) => db.all(db.k.selectFrom("workspace_sessions as s").leftJoin("remote_calls as c", "c.id", "s.remote_call_id")
-  .select(["s.id", "s.kind", "s.item", "s.state", "s.outcome", "s.for_login", "s.requested_by", "s.created_at", "s.ended_at", "s.job_id", "s.prompt", "c.reply", "c.usage"])
-  .where("s.workspace_id", "=", id).orderBy("s.id"));
-
-type Row = { id: number; repo: string; base_sha: string; app: string | null; state: string; state_at: string; node: string | null; warm: string | null; created_at: string; ended_at: string | null; error?: string | null };
+type Row = { id: number; repo: string; base_sha: string; app: string | null; state: string; state_at: string; node: string | null; warm: string | null; owner: string | null; created_at: string; ended_at: string | null; error?: string | null };
 
 async function summaries(db: Db, req: Req, rows: Row[]): Promise<WorkspaceSummary[]> {
-  const sessions = await costRows(db, rows.map((r) => r.id));
-  const can = new Map<string, boolean>();
-  for (const repo of new Set(rows.map((r) => r.repo))) can.set(repo, await mayRunRepo(req.user, repo));
+  const repos = [...new Set(rows.map((r) => r.repo))];
+  const [sessions, allowed] = await Promise.all([loadSessionCosts(db, rows.map((r) => r.id)), Promise.all(repos.map((repo) => mayRunRepo(req.user, repo)))]);
+  const can = new Map(repos.map((repo, i) => [repo, allowed[i]!]));
   return rows.map((r) => {
-    const mine = sessions.filter((s) => s.workspace_id === r.id);
+    const mine = sessions.get(r.id) ?? [];
     const costs = mine.map((s) => costOf(s.usage)).filter((c): c is number => c !== null);
     const canSee = can.get(r.repo) === true;
     return {
-      id: r.id, repo: r.repo, baseSha: r.base_sha, app: r.app, state: r.state as WorkspaceState, stateAt: r.state_at, node: r.node, warm: warmText(r),
+      // A security fix session's workspace names its repo's security pseudo repo, so its item is the finding's run, never an item of the repo.
+      id: r.id, repo: isSecurityWorkspace(r) ? securityRepo(r.repo) : r.repo, baseSha: r.base_sha, app: r.app, state: r.state as WorkspaceState, stateAt: r.state_at, node: r.node, warm: warmText(r),
       createdAt: r.created_at, endedAt: r.ended_at, item: mine[0]?.item ?? null, sessions: mine.length,
       costUsd: canSee && costs.length ? costs.reduce((a, b) => a + b, 0) : null, canSee,
     };
   });
 }
 
-const COLUMNS = ["id", "repo", "base_sha", "app", "state", "state_at", "node", "warm", "created_at", "ended_at"] as const;
+/**
+ * The agent build share (src/build/agent-build-slots.ts): who has agent workspaces and builds, the slots in use of the total and
+ * the line. Operators and maintainers only; other users' workspace ids only for operators, as in workspace_queue.
+ */
+export async function agentBuilds(db: Db, req: Req): Promise<AgentBuildQueue> {
+  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers see the agent build share");
+  return await agentBuildQueue(db, { login: req.user.login, operator: req.user.role === "operator" });
+}
 
 /** Newest first, keyset-paged by id; `state=live` (default) leaves out ended and failed ones. */
 export async function list(db: Db, req: Req): Promise<WorkspacePage> {
@@ -85,20 +92,22 @@ export async function list(db: Db, req: Req): Promise<WorkspacePage> {
   const cursor = req.query.get("cursor");
   if (cursor && !/^\d{1,15}$/.test(cursor)) throw new HttpError(400, "bad cursor");
   const limit = limitOf(req, PAGE, 100);
-  const hide = excludeHiddenExpr(db, "repo", await hiddenRepos(db, req));
-  let q = db.k.selectFrom("workspaces").select(COLUMNS).orderBy("id", "desc").limit(limit + 1);
-  if (hide) q = q.where(hide);
-  if (state === "live") q = q.where("state", "in", LIVE_STATES);
-  if (cursor) q = q.where("id", "<", Number(cursor));
-  const rows = await db.all(q);
-  const page = rows.slice(0, limit);
-  return { workspaces: await summaries(db, req, page), next: rows.length > limit ? String(page[page.length - 1]!.id) : null };
+  const page = await loadWorkspacePage(db, { state, cursor: cursor || undefined, limit }, { hiddenRepos: await hiddenRepos(db, req), staff: canSeeInternals(req) });
+  // An agent workspace (opened over MCP) is its starter's; operators see all.
+  const rows = page.rows.filter((r) => mayOpenAgent(req, r));
+  return { workspaces: await summaries(db, req, rows), next: page.next };
 }
 
+const mayOpenAgent = (req: Req, w: { owner: string | null }): boolean => {
+  const agent = agentOf(w);
+  return agent === null || req.user.role === "operator" || agent.toLowerCase() === req.user.login.toLowerCase();
+};
+
 async function visibleWorkspace(db: Db, req: Req, id: number) {
-  const w = await db.get(db.k.selectFrom("workspaces").select([...COLUMNS, "error", "pod", "env_id", "layout"]).where("id", "=", id));
+  const w = (await loadWorkspaces(db, { ids: [id] })).get(id);
   // The list's rule: the same answer for a workspace that does not exist and one of a repo the viewer cannot see.
-  if (!w || isHiddenRepo(await hiddenRepos(db, req), w.repo)) throw new HttpError(404, "no such workspace");
+  if (!w || isHiddenRepo(await hiddenRepos(db, req), isSecurityWorkspace(w) ? securityRepo(w.repo) : w.repo)) throw new HttpError(404, "no such workspace");
+  if (!mayOpenAgent(req, w)) throw new HttpError(404, "no such workspace");
   return w;
 }
 
@@ -106,9 +115,9 @@ export async function detail(db: Db, req: Req): Promise<WorkspaceDetail> {
   const w = await visibleWorkspace(db, req, idOf(req.params.id, "workspace"));
   const [s] = await summaries(db, req, [w]);
   const see = s!.canSee;
-  const sessionList: WorkspaceSession[] = !see ? [] : (await sessionRows(db, w.id)).map((r) => ({
-    id: r.id, kind: r.kind, item: r.item, state: r.state as WorkspaceSession["state"], forLogin: r.for_login, requestedBy: r.requested_by,
-    outcome: r.outcome, createdAt: r.created_at, endedAt: r.ended_at, costUsd: costOf(r.usage), reply: r.reply, prompt: r.prompt, jobId: r.job_id,
+  const sessionList: WorkspaceSession[] = !see ? [] : (await loadSessionDetails(db, w.id)).map((r) => ({
+    id: r.id, kind: r.kind, item: r.item, state: r.state as WorkspaceSession["state"], forLogin: r.forLogin, requestedBy: r.requestedBy,
+    outcome: r.outcome, createdAt: r.createdAt, endedAt: r.endedAt, costUsd: costOf(r.usage), reply: r.reply, prompt: r.prompt, jobId: r.jobId,
   }));
   return { ...s!, error: see ? w.error : null, pod: see ? w.pod : null, env: see ? w.env_id : null, layout: see ? w.layout : null, sessionList };
 }
@@ -137,7 +146,14 @@ function cutOutput(text: string): { output: string; chars: number } {
 async function seenWorkspace(db: Db, req: Req) {
   const w = await visibleWorkspace(db, req, idOf(req.params.id, "workspace"));
   if (!(await mayRunRepo(req.user, w.repo))) throw new HttpError(403, "only operators and maintainers of the repo read a workspace's calls");
+  await auditOverride(db, req, w, "calls");
   return w;
+}
+
+/** An operator reading another login's agent workspace is an override, audited as on the MCP path. */
+async function auditOverride(db: Db, req: Req, w: { id: number; repo: string; owner: string | null }, tool: string): Promise<void> {
+  const agent = agentOf(w);
+  if (agent !== null && agent.toLowerCase() !== req.user.login.toLowerCase()) await audit(db, req.user.login, "mcp-workspace-override", w.repo, { workspace: w.id, owner: agent, tool, via: "dashboard" });
 }
 
 /**
@@ -158,22 +174,14 @@ export async function calls(db: Db, req: Req): Promise<WorkspaceCalls> {
   if (runningParam && !/^\d{1,15}(,\d{1,15}){0,49}$/.test(runningParam)) throw new HttpError(400, "bad running");
   const running = runningParam ? runningParam.split(",").map(Number) : [];
   const limit = limitOf(req, CALL_PAGE, 200);
-  let q = db.k.selectFrom("workspace_calls")
-    .select((eb) => ["id", "n", "tool", "args", "state", "created_at", "started_at", "finished_at", eb.case().when("result", "is not", null).then(1).else(0).end().as("has_result"),
-      kx.jsonBool(db, "result", "$.isError").as("is_error"), kx.jsonNum(db, "result", "$.acct.images").as("images")] as const)
-    .where("workspace_id", "=", w.id).where("tool", "not in", OWN_CALLS);
-  if (after !== null) q = q.where((eb) => eb.or([eb("id", ">", after), ...(running.length ? [eb("id", "in", running)] : [])])).orderBy("id", "asc").limit(200);
-  else {
-    q = q.orderBy("id", "desc").limit(limit + 1);
-    if (before !== null) q = q.where("id", "<", before);
-  }
-  const rows = await db.all(q);
-  const page = after !== null ? rows : rows.slice(0, limit).reverse();
+  const got = await loadWorkspaceCalls(db, w.id, { before: before ?? undefined, after: after ?? undefined, running, limit, ownTools: OWN_CALLS });
+  const page = got.rows;
   return {
-    older: after === null && rows.length > limit ? String(page[0]!.id) : null,
+    older: after === null && got.more ? String(page[0]!.id) : null,
     calls: page.map((r): WorkspaceCall => ({
       id: r.id, n: r.n, tool: r.tool, summary: summaryOf(r.tool, argsOf(r.args)), state: r.state as WorkspaceCall["state"], isError: r.state === "failed" || Number(r.is_error) === 1,
       createdAt: r.created_at, startedAt: r.started_at, finishedAt: r.finished_at, hasOutput: Number(r.has_result) === 1, images: Number(r.images ?? 0),
+      notKept: r.image_data !== "text" && r.image_sha ? { bytes: Number(r.image_bytes ?? 0), sha256: r.image_sha, note: r.image_note } : null,
     })),
   };
 }
@@ -181,14 +189,9 @@ export async function calls(db: Db, req: Req): Promise<WorkspaceCalls> {
 /** One call's output text (the result's text, or its error), cut in the middle when long. */
 export async function output(db: Db, req: Req): Promise<WorkspaceCallOutput> {
   const w = await seenWorkspace(db, req);
-  const r = await db.get(db.k.selectFrom("workspace_calls")
-    .select((eb) => {
-      const res = eb.case().when(kx.jsonValid(db, "result")).then(eb.ref("result")).end();
-      return [kx.jsonText(db, res, "$.text").as("text"), kx.jsonText(db, res, "$.error").as("error")] as const;
-    })
-    .where("workspace_id", "=", w.id).where("id", "=", idOf(req.params.call, "call")).where("tool", "not in", OWN_CALLS));
+  const r = await loadCallOutput(db, w.id, idOf(req.params.call, "call"), OWN_CALLS);
   if (!r) throw new HttpError(404, "no such call");
-  const text = r.text ?? r.error;
+  const text = r.output;
   if (text === null) return { output: null, chars: 0 };
   const cut = cutOutput(text);
   return { output: cut.output, chars: cut.chars };
@@ -199,12 +202,9 @@ export async function image(db: Db, req: Req): Promise<Res> {
   try {
     const w = await visibleWorkspace(db, req, idOf(req.params.id, "workspace"));
     if (!(await mayRunRepo(req.user, w.repo))) throw new HttpError(403, "only operators and maintainers of the repo see a workspace's screenshots");
-    const row = await db.get(db.k.selectFrom("workspace_calls")
-      .select((eb) => {
-        const res = eb.case().when(kx.jsonValid(db, "result")).then(eb.ref("result")).end();
-        return [kx.jsonText(db, res, "$.images[0].data").as("data"), kx.jsonText(db, res, "$.images[0].mimeType").as("mime")] as const;
-      })
-      .where("workspace_id", "=", w.id).where("id", "=", idOf(req.params.call, "call")));
+    await auditOverride(db, req, w, "image");
+    const row = await loadCallImage(db, w.id, idOf(req.params.call, "call"));
+    if (!row?.data && row?.sha) throw new HttpError(404, "this screenshot was not kept");
     if (!row?.data || !row.mime || !IMAGE_TYPES.has(row.mime)) throw new HttpError(404, "no such screenshot");
     return { body: Buffer.from(row.data, "base64"), headers: { "content-type": row.mime, "content-disposition": "inline", "content-security-policy": "sandbox", "x-content-type-options": "nosniff", "cache-control": "private, no-cache" } };
   } catch (e) {

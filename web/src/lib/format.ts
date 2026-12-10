@@ -1,3 +1,5 @@
+import { t } from "../../../src/i18n/index.ts";
+
 let now = () => Date.now();
 /** The mock's fixtures are dated around a frozen moment, so screenshots stay stable; it sets the clock to match. */
 export function setClock(fn: () => number) {
@@ -35,8 +37,6 @@ export function eventTime(isoTime: string): string {
 
 export const num = (n: number) => n.toLocaleString("en");
 export const pct = (a: number, b: number) => (b ? `${Math.round((a / b) * 100)}%` : "–");
-
-export const ageDays = (isoTime: string) => (now() - Date.parse(isoTime)) / 86400_000;
 
 /** The current time in ms on the app's clock (frozen in the mock). */
 export const nowMs = () => now();
@@ -81,3 +81,15 @@ export const dayResetLocal = () => {
 
 /** Memory size for a step's peak: "812 MB", "5.8 GB". */
 export const memSize = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
+
+/** USD with cents. */
+export const money = (n: number) => `$${n.toFixed(2)}`;
+
+/**
+ * A cost in USD that may leave out turns whose cost was not reported (`unreported`, a count): those are never shown as $0. A
+ * sum says when some of its costs were not reported.
+ */
+export function costText(usd: number, unreported = 0): string {
+  if (!unreported) return money(usd);
+  return usd > 0 ? t("{sum}, some cost not reported", { sum: money(usd) }) : t("cost not reported");
+}

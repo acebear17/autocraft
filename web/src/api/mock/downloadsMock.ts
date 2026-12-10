@@ -32,7 +32,9 @@ export function downloadsReport(range: DownloadsRange, app: string): DownloadsRe
   const span = SPAN[range];
   const from = span === null ? null : new Date(NOW - span).toISOString();
   const apps = app === "all" ? APPS : APPS.filter((a) => a.repo === app);
-  const byApp = apps.map((a) => ({ repo: a.repo, name: a.name, downloads: Math.round(a.dl * share), stars: range === "all" ? a.stars : Math.round(a.stars * share * 2.2) }));
+  // Nightly builds started about two days ago: their whole count falls in any range that reaches back that far.
+  const nightlyShare = range === "all" ? 1 : Math.min(1, share * 120);
+  const byApp = apps.map((a, i) => ({ repo: a.repo, name: a.name, downloads: Math.round(a.dl * share), nightly: i % 4 === 3 ? 0 : Math.round((900 + 137 * i) * nightlyShare), stars: range === "all" ? a.stars : Math.round(a.stars * share * 2.2) }));
   const downloads = byApp.reduce((s, a) => s + a.downloads, 0);
   const scale = (rows: [string, string, number][]) => SPLIT(rows.map(([k, l, w]) => [k, l, Math.round(downloads * w)])).filter((b) => b.count > 0);
   const stars = byApp.reduce((s, a) => s + a.stars, 0);
@@ -53,7 +55,7 @@ export function downloadsReport(range: DownloadsRange, app: string): DownloadsRe
     range, from, to: new Date(NOW).toISOString(),
     historyFrom: new Date(NOW - 10 * D - 3 * H).toISOString(),
     apps: APPS.map((a) => ({ repo: a.repo, name: a.name })),
-    totals: { downloads, issuesOpened: issues, issuesClosed: Math.round(issues * 0.82), prsMerged: Math.round(issues * 0.3), stars, issuesPer1k: downloads ? (issues * 1000) / downloads : null },
+    totals: { downloads, nightlyDownloads: byApp.reduce((s, a) => s + a.nightly, 0), issuesOpened: issues, issuesClosed: Math.round(issues * 0.82), prsMerged: Math.round(issues * 0.3), stars, issuesPer1k: downloads ? (issues * 1000) / downloads : null },
     byApp, platforms: scale(PLATFORMS), processors: scale(PROCESSORS), formats: scale(FORMATS), versions, releases,
   };
 }

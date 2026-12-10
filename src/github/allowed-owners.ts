@@ -6,15 +6,16 @@
 // every owner of a tracked or filing-only repo and of the app; tracking a repo or adding a filing-only one lists its
 // owner; such an owner cannot be taken off the list; and before any removal the installation's repos are read, and one
 // that is tracked or filing-only keeps the installation.
-import { audit } from "../dash/audit.ts";
 import type { AppSecrets } from "../dash/server/config.ts";
-import { DEFAULT_OWNER, OWNER } from "../owners.ts";
-import { setting } from "../settings-read.ts";
+import * as access from "../data/access/index.ts";
+import * as control from "../data/control/index.ts";
+import * as discord from "../data/discord/index.ts";
+import * as mirror from "../data/mirror/index.ts";
+import { OWNER } from "../owners.ts";
 import { accountByLogin, AppError, installationRepos, installations, type AppDeps, type Installation } from "./app.ts";
 import { readAppSecrets } from "./install-token.ts";
 import { removeInstallation } from "./write.ts";
 import type { Db } from "../db/index.ts";
-import * as kx from "../db/kx.ts";
 
 export class AllowedOwnerError extends Error {}
 
@@ -31,8 +32,10 @@ export const FOREIGN_WARN_MS = 24 * 3600_000;
 const lower = (s: string): string => s.toLowerCase();
 
 export async function allowedOwners(db: Db): Promise<AllowedOwner[]> {
-  return await db.all(db.k.selectFrom("app_allowed_owners").select(["login", "account_id as accountId", "added_by as addedBy", "added_at as addedAt"]).orderBy("login"));
+  return (await access.listAllowedOwners(db)).map((r) => ({ login: r.login, accountId: r.account_id === null ? null : Number(r.account_id), addedBy: r.added_by, addedAt: r.added_at }));
 }
+
+const audit = async (db: Db, login: string, action: string, target: string | null, details?: unknown): Promise<void> => await control.addAudit(db, [{ login, action, target, details }]);
 
 /** The list's row an installation's account matches: by account id, or by login for a row whose id is not known yet. */
 export function rowFor(rows: AllowedOwner[], inst: Pick<Installation, "owner" | "accountId">): AllowedOwner | null {
@@ -48,18 +51,33 @@ export function rowFor(rows: AllowedOwner[], inst: Pick<Installation, "owner" | 
  * filing-only repos, and the account the app belongs to.
  */
 export async function keptOwners(db: Db, appOwner: string | null): Promise<Map<string, { login: string; why: string }>> {
+  return keptOwnersOf(await keptRepos(db), appOwner);
+}
+
+type KeptRepo = { owner: string; name: string; kind: "tracked" | "filing-only" };
+
+function keptOwnersOf(repos: readonly KeptRepo[], appOwner: string | null): Map<string, { login: string; why: string }> {
   const out = new Map<string, { login: string; why: string }>();
   const put = (login: string, why: string): void => { if (!out.has(lower(login))) out.set(lower(login), { login, why }); };
   if (appOwner) put(appOwner, `${appOwner} owns the GitHub App`);
-  for (const r of await keptRepos(db)) put(r.owner, `${r.owner} owns the ${r.kind} repo ${r.name}`);
+  for (const r of repos) put(r.owner, `${r.owner} owns the ${r.kind} repo ${r.name}`);
   return out;
 }
 
-async function keptRepos(db: Db): Promise<{ owner: string; name: string; kind: "tracked" | "filing-only" }[]> {
-  const tracked = await db.all(db.k.selectFrom("main.tracked_repos as t").leftJoin("main.repos as r", "r.name", "t.name")
-    .select((eb) => ["t.name as name", eb.fn.coalesce("r.owner", eb.val(DEFAULT_OWNER)).as("owner")]).orderBy("t.name"));
-  const filing = await db.all(db.k.selectFrom("discord_filing_repos").select(["owner", "name"]).orderBy("name"));
-  return [...tracked.map((t) => ({ ...t, kind: "tracked" as const })), ...filing.map((f) => ({ ...f, kind: "filing-only" as const }))];
+async function keptRepos(db: Db): Promise<KeptRepo[]> {
+  return (await enforceView(db, null)).keptRepos;
+}
+
+/** What enforcement decides by, read in one wave: the list, and the tracked and filing-only repos whose owners stay allowed. */
+type EnforceView = { owners: AllowedOwner[]; keptRepos: KeptRepo[]; kept: Map<string, { login: string; why: string }> };
+
+async function enforceView(db: Db, appOwner: string | null): Promise<EnforceView> {
+  const [listed, tracked, repos, filing] = await db.together(() => Promise.all([access.listAllowedOwners(db), control.loadTrackedRepos(db), mirror.loadRepos(db, { all: true }), discord.listFilingRepos(db)]));
+  const owners = listed.map((r) => ({ login: r.login, accountId: r.account_id === null ? null : Number(r.account_id), addedBy: r.added_by, addedAt: r.added_at }));
+  // A tracked repo without a `repos` row has no owner to keep.
+  const keptRepos = [...[...tracked.keys()].flatMap((name) => { const owner = repos.get(name)?.owner; return owner ? [{ name, owner, kind: "tracked" as const }] : []; }),
+    ...filing.map((f) => ({ owner: f.owner, name: f.name, kind: "filing-only" as const }))];
+  return { owners, keptRepos, kept: keptOwnersOf(keptRepos, appOwner) };
 }
 
 /** Whether `login` is on the list; true for every login while the list is empty (nothing is enforced). */
@@ -79,8 +97,8 @@ async function readGithub<T>(f: () => Promise<T>): Promise<T> {
 }
 
 async function insertOwner(db: Db, by: string, row: { login: string; accountId: number | null }, details: Record<string, unknown>): Promise<void> {
-  const r = await db.run(db.k.insertInto("app_allowed_owners").values({ login: row.login, account_id: row.accountId, added_by: by, added_at: new Date().toISOString() }).onConflict((oc) => oc.doNothing()));
-  if (r.changes) await audit(db, by, "app-owner-allow", row.login, { accountId: row.accountId, ...details });
+  const { inserted } = await access.addAllowedOwners(db, [row], by);
+  if (inserted.length) await audit(db, by, "app-owner-allow", row.login, { accountId: row.accountId, ...details });
 }
 
 /**
@@ -111,7 +129,11 @@ export async function allowOwner(db: Db, by: string, login: string, app: AppSecr
     }
   }
   // Every row of the change or none: a half-written first list could leave out an account it was meant to keep.
-  await db.write(async () => { for (const r of rows) await insertOwner(db, by, r, r.details); });
+  await db.write(async () => {
+    const { inserted } = await access.addAllowedOwners(db, rows, by);
+    const added = new Set(inserted.map((r) => r.login));
+    await control.addAudit(db, rows.filter((r) => added.has(r.login)).map((r) => ({ login: by, action: "app-owner-allow", target: r.login, details: { accountId: r.accountId, ...r.details } })));
+  });
   return await allowedOwners(db);
 }
 
@@ -147,11 +169,13 @@ export async function removeOwner(db: Db, by: string, login: string, app: AppSec
       if (acct?.id === row.accountId) throw new AllowedOwnerError(`${k.why}, so it stays an allowed owner.`);
     }
     const inst = list.find((i) => i.accountId === row.accountId);
-    const covered = inst ? await readGithub(() => coveredKeptRepo(db, app, inst.id, deps)) : null;
+    const covered = inst ? await readGithub(async () => coveredKeptRepo(await enforceView(db, null), app, inst.id, deps)) : null;
     if (covered) throw new AllowedOwnerError(`${row.login}'s installation covers ${covered}, so it stays an allowed owner.`);
   }
-  await db.run(db.k.deleteFrom("app_allowed_owners").where("login", "=", row.login));
-  await audit(db, by, "app-owner-remove", row.login, { accountId: row.accountId });
+  await db.write(async () => {
+    await access.removeAllowedOwner(db, row.login);
+    await audit(db, by, "app-owner-remove", row.login, { accountId: row.accountId });
+  });
   return true;
 }
 
@@ -159,18 +183,24 @@ export type Verdict = "off" | "allowed" | { kept: string } | "foreign";
 
 /** What enforcement does with an installation. A matching row takes GitHub's current login and, when it had none, the account id. */
 export async function verdictFor(db: Db, inst: Pick<Installation, "owner" | "accountId">, appOwner: string | null): Promise<Verdict> {
-  const owners = await allowedOwners(db);
-  if (!owners.length) return "off";
-  const row = rowFor(owners, inst);
+  return await verdictIn(db, await enforceView(db, appOwner), inst);
+}
+
+/** verdictFor on a view read before (enforceView); a matching row's rename is written, and kept in the view. */
+async function verdictIn(db: Db, view: EnforceView, inst: Pick<Installation, "owner" | "accountId">): Promise<Verdict> {
+  if (!view.owners.length) return "off";
+  const row = rowFor(view.owners, inst);
   if (row) {
     if (row.login !== inst.owner || (row.accountId === null && inst.accountId !== null)) {
       try {
-        await db.run(db.k.updateTable("app_allowed_owners").set({ login: inst.owner, account_id: inst.accountId ?? row.accountId }).where("login", "=", row.login));
+        await access.renameAllowedOwner(db, row.login, inst.owner, { accountId: inst.accountId ?? row.accountId });
+        row.login = inst.owner;
+        row.accountId = inst.accountId ?? row.accountId;
       } catch { /* another row holds the login: left for an operator */ }
     }
     return "allowed";
   }
-  const kept = (await keptOwners(db, appOwner)).get(lower(inst.owner));
+  const kept = view.kept.get(lower(inst.owner));
   return kept ? { kept: kept.why } : "foreign";
 }
 
@@ -179,8 +209,8 @@ export async function verdictFor(db: Db, inst: Pick<Installation, "owner" | "acc
  * name alone: names are unique across owners, and `repos` keeps an owner's old login after a rename. A list cut at
  * installationRepos's cap throws, so an installation too large to read is kept.
  */
-async function coveredKeptRepo(db: Db, app: AppSecrets, id: number, deps: AppDeps): Promise<string | null> {
-  const kept = new Set((await keptRepos(db)).map((r) => lower(r.name)));
+async function coveredKeptRepo(view: EnforceView, app: AppSecrets, id: number, deps: AppDeps): Promise<string | null> {
+  const kept = new Set(view.keptRepos.map((r) => lower(r.name)));
   return (await installationRepos(app, id, deps, true)).find((n) => kept.has(lower(n.slice(n.indexOf("/") + 1)))) ?? null;
 }
 
@@ -190,9 +220,10 @@ export type EnforceDeps = AppDeps & { log?: (line: string) => void };
  * Uninstalls the app from `inst`'s account when the account is not allowed and the installation covers no tracked or
  * filing-only repo. Returns whether it is gone. A failed removal is audited and logged, not thrown.
  */
-export async function enforceOne(db: Db, app: AppSecrets, inst: Inst, found: "webhook" | "sweep", deps: EnforceDeps = {}): Promise<boolean> {
+export async function enforceOne(db: Db, app: AppSecrets, inst: Inst, found: "webhook" | "sweep", deps: EnforceDeps = {}, view?: EnforceView): Promise<boolean> {
   const log = deps.log ?? ((l: string) => console.log(l));
-  const v = await verdictFor(db, inst, app.owner?.login ?? null);
+  const seen = view ?? await enforceView(db, app.owner?.login ?? null);
+  const v = await verdictIn(db, seen, inst);
   if (v === "off" || v === "allowed") return false;
   if (typeof v === "object") {
     log(`github app: installation ${inst.id} on ${inst.owner} is not on the allowed owners list but kept: ${v.kept}`);
@@ -200,7 +231,7 @@ export async function enforceOne(db: Db, app: AppSecrets, inst: Inst, found: "we
   }
   let covered: string | null;
   try {
-    covered = await coveredKeptRepo(db, app, inst.id, deps);
+    covered = await coveredKeptRepo(seen, app, inst.id, deps);
   } catch (e) {
     log(`github app: installation ${inst.id} on ${inst.owner} not removed: its repos could not be read: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
     return false;
@@ -223,27 +254,33 @@ export async function enforceOne(db: Db, app: AppSecrets, inst: Inst, found: "we
 /** A failed `app-install-removed` row for an installation kept because it covers a repo AutoCraft uses: once per installation per FOREIGN_WARN_MS. */
 async function recordRefusal(db: Db, inst: Inst, found: string, covered: string): Promise<void> {
   const from = new Date(Date.now() - FOREIGN_WARN_MS).toISOString();
-  const recent = await db.all(db.k.selectFrom("audit").select("details").where("action", "=", "app-install-removed").where("target", "=", inst.owner).where("at", ">=", from));
-  if (recent.some((r) => { try { const d = JSON.parse(r.details ?? "{}") as { refused?: unknown; installation?: unknown }; return d.refused !== undefined && d.installation === inst.id; } catch { return false; } })) return;
+  const recent = await control.listAudit(db, { actions: ["app-install-removed"], targets: [inst.owner], since: from });
+  if (recent.some((r) => r.details?.refused !== undefined && r.details.installation === inst.id)) return;
   await audit(db, REMOVER, "app-install-removed", inst.owner, { installation: inst.id, account: inst.owner, accountId: inst.accountId, found, state: "failed", refused: covered, error: `not removed: it covers ${covered}` });
 }
 
 /** Lists the app's installations and removes those on accounts not allowed. Returns how many were removed; nothing is read while the list is empty. */
 export async function sweepInstallations(db: Db, app: AppSecrets, deps: EnforceDeps = {}): Promise<number> {
-  const owners = await allowedOwners(db);
+  // The list and the kept repos are read once for every installation; only a rename, a kept installation's refusal or a
+  // removal writes on its own.
+  const view = await enforceView(db, app.owner?.login ?? null);
+  const owners = view.owners;
   if (!owners.length) return 0;
   const list = await installations(app, deps);
   // Rows listed while GitHub could not tell their account id get it now, so they stop matching by login.
+  const found: { login: string; accountId: number }[] = [];
   for (const o of owners.filter((r) => r.accountId === null)) {
     try {
       const acct = await accountByLogin(app, o.login, deps, list);
-      if (acct) await db.run(db.k.updateTable("app_allowed_owners").set({ account_id: acct.id }).where("login", "=", o.login).where("account_id", "is", null));
+      if (acct) found.push({ login: o.login, accountId: acct.id });
     } catch (e) {
       (deps.log ?? console.log)(`github app: account id of ${o.login}: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
     }
   }
+  await access.setAllowedOwnerAccounts(db, found);
+  for (const f of found) for (const o of owners) if (o.login === f.login) o.accountId = f.accountId;
   let n = 0;
-  for (const i of list) if (await enforceOne(db, app, i, "sweep", deps)) n++;
+  for (const i of list) if (await enforceOne(db, app, i, "sweep", deps, view)) n++;
   return n;
 }
 
@@ -251,10 +288,10 @@ export async function sweepInstallations(db: Db, app: AppSecrets, deps: EnforceD
 export async function sweepInstallationsIfDue(db: Db, now = Date.now(), deps: EnforceDeps & { app?: AppSecrets | null } = {}): Promise<boolean> {
   const app = deps.app === undefined ? readAppSecrets() : deps.app;
   if (!app) return false;
-  const at = await setting(db, SWEPT_AT);
+  const at = await control.setting(db, SWEPT_AT);
   if (at && now - Date.parse(at) < SWEEP_EVERY_MS - 5_000) return false;
   // Stamped first: a sweep GitHub refuses waits for the next turn instead of retrying every minute.
-  await db.run(db.k.insertInto("settings").values({ key: SWEPT_AT, value: new Date(now).toISOString() }).onConflict((oc) => oc.column("key").doUpdateSet(kx.excluded(["value"]))));
+  await control.writeSetting(db, SWEPT_AT, new Date(now).toISOString());
   await sweepInstallations(db, app, deps);
   return true;
 }
@@ -281,16 +318,13 @@ export type Removal = { account: string; at: string; /** Set when the installati
 /** Removals and refusals of the last FOREIGN_WARN_MS that no operator has acknowledged, newest first. Installations already gone do not count. */
 export async function unackedRemovals(db: Db, nowMs: number): Promise<Removal[]> {
   const from = new Date(nowMs - FOREIGN_WARN_MS).toISOString();
-  const ack = (await db.get(db.k.selectFrom("audit").select((eb) => eb.fn.max<string | null>("at").as("at")).where("action", "=", "app-foreign-install-ack")))?.at ?? null;
-  const rows = await db.all(db.k.selectFrom("audit").select(["at", "target", "details"]).where("action", "=", "app-install-removed")
-    .where("at", ">=", ack && ack > from ? ack : from).orderBy("at", "desc"));
+  const ack = (await control.loadAuditMax(db, "app-foreign-install-ack")).get("app-foreign-install-ack") ?? null;
+  const rows = await control.listAudit(db, { actions: ["app-install-removed"], since: ack && ack > from ? ack : from, order: "desc" });
   return rows.flatMap((r): Removal[] => {
     if (!r.target || (ack && r.at <= ack)) return [];
-    try {
-      const d = JSON.parse(r.details ?? "{}") as { state?: unknown; already?: unknown; refused?: unknown };
-      if (typeof d.refused === "string") return [{ account: r.target, at: r.at, refused: d.refused }];
-      return d.state === "done" && !d.already ? [{ account: r.target, at: r.at }] : [];
-    } catch { return []; }
+    const d = r.details ?? {};
+    if (typeof d.refused === "string") return [{ account: r.target, at: r.at, refused: d.refused }];
+    return d.state === "done" && !d.already ? [{ account: r.target, at: r.at }] : [];
   });
 }
 

@@ -134,6 +134,15 @@ export class WsConn {
     return this.#write(2, data);
   }
 
+  /** Stops reading from the socket until `resume`: messages already read are still delivered. */
+  pause() {
+    this.#socket.pause();
+  }
+
+  resume() {
+    this.#socket.resume();
+  }
+
   /** Resolves when the socket can take more data, or the connection is gone. */
   drained(): Promise<void> {
     if (this.#closed) return Promise.resolve();

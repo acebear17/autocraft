@@ -2,12 +2,10 @@
 // owner statements and reference pages a posted review may not carry.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reviewBody } from "../src/review/post-template.ts";
-import { issueBody } from "../src/postmerge/template.ts";
-import { cleanReason } from "../src/act/templates.ts";
-import { implCommitMessage, implTitle } from "../src/implement/template.ts";
+import { reviewBody } from "../src/task/review/post-format.ts";
+import { issueBody } from "../src/effects/followup-template.ts";
 import { relatedStatements } from "../src/memory/retrieve.ts";
-import { publicTexts, statementsList } from "../src/review/opus-parse.ts";
+import { statementsList } from "../src/memory/prompt.ts";
 import { quotedTexts, shingleSet, statementProblems } from "../src/reference-lint.ts";
 import { toBlob } from "../src/embed/store.ts";
 import { carryTexts, parsePrComparison } from "../src/dupes/group.ts";
@@ -24,7 +22,7 @@ test("posted model text keeps no mention, tag, link or issue reference, however 
     "x `[x](//evil.example)`` y",
   ];
   for (const t of nasty) {
-    const outs = { review: review(t), issue: issueBody({ number: 1, body: t, file: null, line: null }).replace("Follow-up to #1.", ""), reason: cleanReason(t) ?? "" };
+    const outs = { review: review(t), issue: issueBody({ number: 1, body: t, file: null, line: null }).replace("Follow-up to #1.", "") };
     for (const [where, out] of Object.entries(outs)) {
       assert.doesNotMatch(out, /(^|[^A-Za-z0-9])@[A-Za-z0-9_]/, `${where}: mention in ${JSON.stringify(out)}`);
       assert.doesNotMatch(out, /<\/?[A-Za-z]/, `${where}: tag in ${JSON.stringify(out)}`);
@@ -32,16 +30,10 @@ test("posted model text keeps no mention, tag, link or issue reference, however 
       assert.doesNotMatch(out, /&(#\d+|colon);/, `${where}: character reference in ${JSON.stringify(out)}`);
       assert.doesNotMatch(out, /#\d/, `${where}: issue reference in ${JSON.stringify(out)}`);
     }
-    if (outs.reason) assert.equal(cleanReason(outs.reason), outs.reason, "cleaning is idempotent");
   }
   // Legitimate text stays readable: code keeps its brackets, a link under the repo's owner and an e-mail-like word stay.
   assert.match(review("`Vec<u8>` is copied; see [the PR](https://github.com/acme/app/pull/3), ask a@b.example"), /- `Vec<u8>` is copied; see \[the PR\]\(https:\/\/github\.com\/acme\/app\/pull\/3\), ask a@b\.example/);
 
-  // The implementation PR's title and commit subject carry no reference, closing keyword target or mention of the issue's author.
-  for (const t of ["#42 panic in decode_rows", "Panic, closes #7 and other/repo#8", "Crash @alice @@org/team", "closes https://github.com/o/r/issues/7 now"]) {
-    for (const line of [implTitle("bugfix", t), implCommitMessage(implTitle("bugfix", t), 9, ["a.rs"]).split("\n")[0]!]) assert.doesNotMatch(line, /#\d|@\w|https?:/, line);
-  }
-  assert.equal(implCommitMessage(implTitle("bugfix", "#42 panic"), 9, ["a.rs"]).match(/#\d+/g)?.join(), "#9");
 });
 
 test("a review gets owner statements of its own repo only, never of a quiet PR, framed as data, and its public text may not repeat them or the reference pages", async () => {
@@ -62,9 +54,6 @@ test("a review gets owner statements of its own repo only, never of a quiet PR, 
   const shown = [{ text: "Exports stay in the shared crate, and the canvas module never writes files of its own." }];
   const posted = [{ field: "public.summary", text: "Looks fine." }, { field: "public.points[0]", text: "Exports stay in the shared crate, and the canvas module" }, { field: "public.points[1]", text: "never writes files of its own." }];
   assert.deepEqual(statementProblems(posted, shown).map((p) => p.field), ["public.points[0]", "public.points[1]"]);
-  // A fix's change is posted when the fix cannot be pushed, so it is checked too.
-  const reply = JSON.stringify({ public: { summary: "Fine.", points: [] }, fixes: [{ file: "src/a.rs", change: "Exports stay in the shared crate, and the canvas module never writes files of its own." }] });
-  assert.deepEqual(statementProblems(publicTexts(reply), shown).map((p) => p.field), ["fixes[0].change"]);
 
   // A page split into short fields, or with a zero-width space and a look-alike letter, still reads as a quote.
   const page = "When the layer is locked the move tool ignores it and the selection handles are hidden until the layer is unlocked again from the panel menu";

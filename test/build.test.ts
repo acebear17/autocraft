@@ -7,8 +7,12 @@ import { after, before, describe, test } from "node:test";
 import type { BuildTaskDetail, TaskPage } from "../web/src/api/types.ts";
 import { addLogin } from "../src/access.ts";
 import { sniff } from "../src/build/artifacts.ts";
-import { authenticate, createEnv, hello, listEnvs, rotateKey, updateEnv } from "../src/build/envs.ts";
-import { appendLog, MAX_LOG_BYTES, cancelTask, claim, createTask, finishTask, getTask } from "../src/build/tasks.ts";
+import { authenticate, BuildError, createEnv, hello, listEnvs, rotateKey, updateEnv } from "../src/build/envs.ts";
+import { setCallContext } from "../src/agents/call.ts";
+import { loadClaimInputs } from "../src/data/build/index.ts";
+import { addCarRepin } from "../src/data/merge/index.ts";
+import { liveOutput, stepLines } from "../src/autoci/report.ts";
+import { appendLog, MAX_LOG_BYTES, cancelTask, claim, cloneTask, createTask, finishTask, getTask, pickTasks } from "../src/build/tasks.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
 import { useRunnerClient } from "../src/remote/runner-client.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
@@ -17,7 +21,8 @@ import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { scopeToTracked } from "../src/repos.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "build-test-"));
@@ -46,7 +51,7 @@ const clear = async () => {
 
 before(async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "open-app", pipeline: 1 }, { name: "vault", pipeline: 0 }]));
-  await db.run(db.k.insertInto("repos").values([{ name: "open-app", visibility: "public" }, { name: "vault", visibility: "internal" }]));
+  await putRepos(db, [{ name: "open-app", visibility: "public" }, { name: "vault", visibility: "internal" }]);
 });
 after(async () => {
   await db.close();
@@ -57,6 +62,31 @@ describe("task source", () => {
 });
 
 describe("claim", () => {
+  test("a worker claims a parallel plan without `parallel`: the check lists its steps one after another and runs one at a time", async () => {
+    await clear();
+    const e = await env();
+    const plan = [
+      { name: "fetch deps", cmd: ["cargo", "fetch"], network: "fetch" as const, timeoutSec: 600 },
+      { name: "a", cmd: ["true"], network: "none" as const, timeoutSec: 600, parallel: "ci" },
+      { name: "b", cmd: ["true"], network: "none" as const, timeoutSec: 600, parallel: "ci" },
+    ];
+    const id = await task({ plan });
+    const claimed = (await claim(db, e.id, 1)).tasks.find((t) => t.id === id)!;
+    const stored = (await getTask(db, id))!;
+    for (const p of [claimed.plan, stored.plan]) {
+      assert.ok(p.every((s) => s.parallel === undefined), "the worker runs the steps in order");
+      assert.deepEqual(p.map((s) => s.name), plan.map((s) => s.name), "the steps and their order stay");
+    }
+    const results = plan.map((s) => ({ step: s.name, exitCode: 0, durationMs: 1000, timedOut: false }));
+    const lines = stepLines(stored.plan, results);
+    assert.ok(!lines.some((l) => l.includes("at the same time")));
+    assert.deepEqual(lines.map((l) => l.split(":")[0]), plan.map((s) => `- ${s.name}`), "one line per step");
+    const live = liveOutput({ state: "running", plan: stored.plan, results: results.slice(0, 1) }, "compiling", "a");
+    const running = live.summary.split("\n").filter((l) => l.includes("running:"));
+    assert.deepEqual(running, ["- running: a"], "only the step the log is on runs");
+    assert.ok(live.summary.includes("- waiting: b"));
+    assert.ok(!live.title.includes("b"));
+  });
 
 
 
@@ -98,6 +128,60 @@ describe("worker API", () => {
       method, headers: { ...(key ? { authorization: `Bearer ${key}` } : {}), ...(body !== undefined ? { "content-type": type } : {}) },
       body: body === undefined ? undefined : Buffer.isBuffer(body) ? new Uint8Array(body) : typeof body === "string" ? body : JSON.stringify(body),
     });
+
+  test("a batch build in a repo that is off is claimed only when a person started every member", async () => {
+    await clear();
+    const e = await env();
+    await task({ repo: "vault" });
+    const read = await loadClaimInputs(db, e.id, Date.now());
+    const pick = async (members: number[]) => {
+      const inputs = { ...read, startedRefs: new Set(["vault#1"]) as typeof read.startedRefs, batches: new Map(read.candidates.map((t) => [t.id, { repo: "vault", members }])) as unknown as typeof read.batches };
+      return (await pickTasks(db, e.id, 1, Date.now(), { inputs })).picks.length;
+    };
+    assert.equal(await pick([1, 2]), 0);
+    assert.equal(await pick([1]), 1);
+    assert.equal(await pick([]), 0);
+  });
+
+  test("in a repo that is off, the build of a task a person asked for on an item with no goal is claimed, an automatic one is not", async () => {
+    await clear();
+    const e = await env();
+    const at = "2026-01-01T00:00:00Z";
+    await db.run(db.k.insertInto("tasks").values([
+      { repo: "vault", number: 5, kind: "do", scope: "push", pushes: 1, trigger: "{}", requested_by: "maintainer", requested_via: "agent", state: "running", created_at: at },
+      { repo: "vault", number: 6, kind: "ci-fix", pushes: 1, trigger: "{}", requested_by: null, state: "running", created_at: at },
+    ]));
+    try {
+      const asked = await task({ repo: "vault", number: 5, step: "gate-lint" });
+      await task({ repo: "vault", number: 6, step: "gate-lint" });
+      const { picks } = await pickTasks(db, e.id, 2, Date.now());
+      assert.deepEqual(picks.map((p) => p.id), [asked]);
+    } finally { await db.run(db.k.deleteFrom("tasks")); }
+  });
+
+  test("a car repin's lockfile task in a repo that is off is claimed only when a person started the members that moved the pins", async () => {
+    await clear();
+    const e = await env();
+    const id = await task({ repo: "vault", step: "merge-repin" });
+    const target = { ecosystem: "cargo", upstream: "lib", slug: "o/lib", commit: "b".repeat(40), crates: ["lib"] };
+    await addCarRepin(db, { repo: "vault", from: SHA, plan: { targets: [target], movers: [1, 2] }, taskId: id, state: "pending", at: "2026-01-01T00:00:00Z" });
+    const read = await loadClaimInputs(db, e.id, Date.now());
+    const pick = async (started: string[]) => (await pickTasks(db, e.id, 1, Date.now(), { inputs: { ...read, startedRefs: new Set(started) as typeof read.startedRefs } })).picks.length;
+    assert.equal(await pick(["vault#1"]), 0);
+    assert.equal(await pick(["vault#1", "vault#2"]), 1);
+  });
+
+  test("a task queued again belongs to the job that queues it, and a full queue refuses it as a status error", async () => {
+    await clear();
+    const id = await task();
+    setCallContext({ jobId: 77, step: "verify", stage: 5, class: 0, cancelled: async () => false });
+    try {
+      assert.equal((await getTask(db, await cloneTask(db, id)))!.jobId, 77);
+    } finally { setCallContext(null); }
+    await db.run(db.k.insertInto("build_tasks").values(Array.from({ length: 500 }, () => ({ step: "verify", repo: "open-app", head_sha: SHA, requires: "{}", plan: "[]", state: "queued", queued_at: "2026-01-01T00:00:00Z" }))));
+    await assert.rejects(cloneTask(db, id), (e: BuildError) => e instanceof BuildError && e.status === 429);
+    await clear();
+  });
 
   test("keys: missing, wrong, other environment's and rotated keys are refused", async () => {
     const a = await env(), b = await env();
@@ -225,7 +309,6 @@ describe("dashboard API", () => {
     assert.equal((await v.send(`/api/tasks/${hiddenTask}`)).status, 404);
     assert.equal((await v.send(`/api/tasks/${openTask}`)).status, 200);
     assert.equal((await v.send("/api/tasks?repo=vault")).status, 404);
-    assert.deepEqual(await v.get("/api/build/summary"), { queued: 1, running: 0, slots: 0, free: 0, online: 0 });
     const o = await signedIn("boss");
     assert.deepEqual((await o.get<TaskPage>("/api/tasks")).tasks.map((t) => t.id), [hiddenTask, openTask]);
     assert.equal((await o.get<BuildTaskDetail>(`/api/tasks/${hiddenTask}`)).repo, "vault");

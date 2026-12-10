@@ -10,7 +10,8 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { ackRemovals, AllowedOwnerError, allowedOwners, allowOwner, installationEvent, removeOwner, sweepInstallations, unackedRemovals } from "../src/github/allowed-owners.ts";
 import type { AppSecrets } from "../src/dash/server/config.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -58,7 +59,7 @@ before(async () => {
   });
   await new Promise<void>((r) => github.listen(0, "127.0.0.1", r));
   apiBase = `http://127.0.0.1:${(github.address() as AddressInfo).port}`;
-  // A tracked repo without a `repos` row belongs to storytold.
+  await putRepos(db, { name: "photocraft", owner: "storytold" });
   await db.run(db.k.insertInto("main.tracked_repos").values({ name: "photocraft" }).onConflict((oc) => oc.column("name").doNothing()));
 });
 after(async () => {

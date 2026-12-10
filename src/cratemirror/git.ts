@@ -15,6 +15,14 @@ const GIT_TIMEOUT_MS = 10 * 60_000;
 const STALL_MS = 60_000;
 // How long an info/refs request waits for a fetch when a mirror already exists; after that it serves the mirror as it is.
 const FETCH_WAIT_MS = 15_000;
+/**
+ * upload-pack's settings for clients: a pinned commit may be fetched by id, and a fetch may leave out every blob (blob:none),
+ * so an upstream clone (src/task/upstreams.ts) gets a long history as commits and trees; other filters are refused.
+ */
+const UPLOAD_PACK_CONFIG = [
+  "-c", "uploadpack.allowReachableSHA1InWant=true", "-c", "uploadpack.allowFilter=true",
+  "-c", "uploadpackfilter.allow=false", "-c", "uploadpackfilter.blob:none.allow=true",
+];
 
 /** "owner/repo" in lower case, from a list entry ("storytold/craft-libs", "https://github.com/storytold/craft-libs.git"), or undefined. */
 export function normalizeRepo(entry: string): string | undefined {
@@ -24,28 +32,44 @@ export function normalizeRepo(entry: string): string | undefined {
   return `${owner}/${repo}`.toLowerCase();
 }
 
-/** Repos from a list file (one per line, `#` comments) and an inline list (comma or whitespace separated); undefined when the file cannot be read. */
-export function readAllowlist(file: string | undefined, inline: string | undefined, log: Log): Set<string> | undefined {
+/**
+ * Repos from a list file (one per line, `#` comments), the derived list file AutoCraft writes in the same form
+ * (src/build/mirror-sources.ts) and an inline list (comma or whitespace separated); undefined when a file cannot be read.
+ * A derived file that does not exist counts as empty: its ConfigMap is optional. The derived file may also name pull requests
+ * as `owner/repo/pull/N`: their heads are fetched into a listed repo's mirror (`pulls`), and they add no repo.
+ */
+export function readAllowlist(file: string | undefined, inline: string | undefined, log: Log, derived?: string, pulls?: Map<string, Set<number>>): Set<string> | undefined {
   const out = new Set<string>();
   const add = (text: string, from: string): void => {
     for (const raw of text.split(/[\s,]+/)) {
       if (!raw) continue;
+      const pull = PULL.exec(raw);
+      if (pull) {
+        const repo = normalizeRepo(pull[1]!);
+        if (repo && from === "derived" && pulls) (pulls.get(repo) ?? pulls.set(repo, new Set()).get(repo)!).add(Number(pull[2]));
+        continue;
+      }
       const r = normalizeRepo(raw);
       if (r) out.add(r);
       else log("git-allowlist-skip", { from, entry: raw.slice(0, 120) });
     }
   };
   if (inline) add(inline, "env");
-  if (file) {
+  for (const [path, from] of [[file, "file"], [derived, "derived"]] as const) {
+    if (!path) continue;
     try {
-      add(readFileSync(file, "utf8").split("\n").map((l) => l.replace(/#.*/, "")).join("\n"), "file");
+      add(readFileSync(path, "utf8").split("\n").map((l) => l.replace(/#.*/, "")).join("\n"), from);
     } catch (e) {
-      log("git-allowlist-error", { error: (e as Error).message });
+      if (from === "derived" && (e as NodeJS.ErrnoException).code === "ENOENT") continue;
+      log("git-allowlist-error", { from, error: (e as Error).message });
       return undefined;
     }
   }
   return out;
 }
+
+/** A pull request entry of the derived list: `owner/repo/pull/N`. */
+const PULL = /^([^/\s]+\/[^/\s]+)\/pull\/([1-9]\d{0,8})$/;
 
 /** A git smart-HTTP route: repo ("owner/repo", lower case) and which endpoint. */
 export function gitRoute(path: string): { repo: string; endpoint: "info/refs" | "git-upload-pack" } | undefined {
@@ -61,6 +85,8 @@ export type GitOpts = {
   dir: string;
   /** Undefined when the list cannot be read: the previous one stays in force. */
   allowlist: () => Set<string> | undefined;
+  /** The pull requests whose heads a repo's mirror holds as `refs/pull/N/head`, by repo; read at each fetch. */
+  pulls?: () => ReadonlyMap<string, ReadonlySet<number>>;
   /** Bounds git processes serving clients at once. */
   slots: Slots;
   log: Log;
@@ -79,6 +105,7 @@ export type GitAnswer =
 export class GitMirrors {
   #dir: string;
   #allowlist: () => Set<string> | undefined;
+  #pulls: () => ReadonlyMap<string, ReadonlySet<number>>;
   #slots: Slots;
   #allowed = new Set<string>();
   #log: Log;
@@ -95,6 +122,7 @@ export class GitMirrors {
   constructor(o: GitOpts) {
     this.#dir = o.dir;
     this.#allowlist = o.allowlist;
+    this.#pulls = o.pulls ?? (() => new Map());
     this.#slots = o.slots;
     this.#log = o.log;
     this.#upstream = o.upstream ?? GITHUB;
@@ -209,6 +237,7 @@ export class GitMirrors {
       await this.#git(["-C", dir, "fetch", "--quiet", "--prune", "origin"]);
       const head = /^ref: (refs\/heads\/[A-Za-z0-9._/-]+)\tHEAD$/m.exec((await this.#git(["-C", dir, "ls-remote", "--symref", "origin", "HEAD"])).toString());
       if (head) await this.#git(["-C", dir, "symbolic-ref", "HEAD", head[1]!]);
+      await this.#fetchPulls(repo, dir);
       if (fresh) renameSync(dir, dest);
       this.#lastFetch.set(repo, Date.now());
       this.#log("git-fetch", { repo, ms: Date.now() - started, created: fresh || undefined });
@@ -220,6 +249,31 @@ export class GitMirrors {
         rmSync(dir, { recursive: true, force: true });
         throw e;
       }
+    }
+  }
+
+  /**
+   * The heads of the listed pull requests of `repo` (a build pins a commit of one), as `refs/pull/N/head`, each fetched on its
+   * own so one that fails leaves the others; refs of pull requests no longer listed are deleted. A failure is logged and keeps
+   * the ref fetched before.
+   */
+  async #fetchPulls(repo: string, dir: string): Promise<void> {
+    const want = [...(this.#pulls().get(repo) ?? [])].sort((a, b) => a - b);
+    for (const n of want) {
+      try {
+        await this.#git(["-C", dir, "fetch", "--quiet", "origin", `+refs/pull/${n}/head:refs/pull/${n}/head`]);
+      } catch (e) {
+        this.#log("upstream-error", { host: "github.com", repo, error: `pull request ${n} head: ${(e as Error).message}` });
+      }
+    }
+    try {
+      const have = (await this.#git(["-C", dir, "for-each-ref", "--format=%(refname)", "refs/pull/"])).toString().split("\n").filter(Boolean);
+      for (const ref of have) {
+        const n = Number(/^refs\/pull\/(\d+)\/head$/.exec(ref)?.[1]);
+        if (!want.includes(n)) await this.#git(["-C", dir, "update-ref", "-d", ref]);
+      }
+    } catch (e) {
+      this.#log("upstream-error", { host: "github.com", repo, error: `pull request heads: ${(e as Error).message}` });
     }
   }
 
@@ -265,7 +319,7 @@ export class GitMirrors {
     if (!release) return { status: 503 };
     let r: RunResult;
     try {
-      r = await this.#run(["-c", "uploadpack.allowReachableSHA1InWant=true", "upload-pack", "--strict", "--stateless-rpc", "--advertise-refs", this.#path(repo)], { protocol: gitProtocol });
+      r = await this.#run([...UPLOAD_PACK_CONFIG, "upload-pack", "--strict", "--stateless-rpc", "--advertise-refs", this.#path(repo)], { protocol: gitProtocol });
     } finally {
       release();
     }
@@ -300,7 +354,7 @@ export class GitMirrors {
     if (!release) return { status: 503 };
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: this.#dir, LANG: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
     if (gitProtocol) env.GIT_PROTOCOL = gitProtocol;
-    const child = spawn("git", ["-c", "uploadpack.allowReachableSHA1InWant=true", "upload-pack", "--strict", "--stateless-rpc", this.#path(repo)], { env, stdio: ["pipe", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS });
+    const child = spawn("git", [...UPLOAD_PACK_CONFIG, "upload-pack", "--strict", "--stateless-rpc", this.#path(repo)], { env, stdio: ["pipe", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS });
     let err = "";
     let bytes = 0;
     // No output for STALL_MS: the client stopped reading (the pipe is paused) or git hangs. Either way the process goes.

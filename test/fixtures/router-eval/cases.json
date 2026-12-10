@@ -1,0 +1,3507 @@
+[
+ {
+  "id": "plain-01",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "merge",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "exact skill name"
+ },
+ {
+  "id": "plain-02",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "@autocraftbot merge",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "mention then skill name"
+ },
+ {
+  "id": "plain-03",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review and merge",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "listed sequence"
+ },
+ {
+  "id": "plain-04",
+  "item": {
+   "kind": "pr",
+   "state": "working",
+   "parts": 0,
+   "question": null
+  },
+  "message": "hold",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "hold",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "exact skill name"
+ },
+ {
+  "id": "plain-05",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Fix findings 1-4, then merge? Recommendation: yes."
+  },
+  "message": "yes",
+  "expect": {
+   "kind": "answer-yes"
+  },
+  "risk": "medium",
+  "why": "plain yes to open question"
+ },
+ {
+  "id": "plain-06",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "weight 8",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "weight",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": 8
+  },
+  "risk": "low",
+  "why": "explicit weight"
+ },
+ {
+  "id": "plain-07",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix 1 and 3",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": [
+      1,
+      3
+     ]
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "parts only, no instructions"
+ },
+ {
+  "id": "plain-08",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "backlog",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "backlog",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "exact skill name"
+ },
+ {
+  "id": "plain-09",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "close as not planned",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "close",
+     "instructions": "not planned",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "close with reason"
+ },
+ {
+  "id": "plain-10",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "exact skill name"
+ },
+ {
+  "id": "plain-11",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up and merge",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "listed sequence"
+ },
+ {
+  "id": "plain-12",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "plan",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "exact skill name"
+ },
+ {
+  "id": "plain-13",
+  "item": {
+   "kind": "issue",
+   "state": "planned",
+   "parts": 0,
+   "question": null
+  },
+  "message": "implement",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "implement",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "exact skill name"
+ },
+ {
+  "id": "plain-14",
+  "item": {
+   "kind": "pr",
+   "state": "on-hold",
+   "parts": 0,
+   "question": null
+  },
+  "message": "resume",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "resume",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "exact skill name"
+ },
+ {
+  "id": "plain-15",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "urgent",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "weight",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": 10
+  },
+  "risk": "low",
+  "why": "weight word"
+ },
+ {
+  "id": "plain-16",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review and plan",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "plan",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "listed sequence"
+ },
+ {
+  "id": "plain-17",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "ask author",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "ask author",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "exact skill name"
+ },
+ {
+  "id": "plain-18",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "take",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "take",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "exact skill name"
+ },
+ {
+  "id": "plain-19",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "close as duplicate of #214",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "close",
+     "instructions": "duplicate of #214",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "close with reason naming an item in the message"
+ },
+ {
+  "id": "plain-20",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "exact skill name, all findings"
+ },
+ {
+  "id": "plain-21",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "low",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "weight",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": 2
+  },
+  "risk": "low",
+  "why": "weight word"
+ },
+ {
+  "id": "instructions-01",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up: merge main first, then fix the clipping in src/canvas/layers.ts and add a regression test for the 0-width layer case.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "merge main first, then fix the clipping in src/canvas/layers.ts and add a regression test for the 0-width layer case.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "\"merge\" inside fix-up instructions is not a merge"
+ },
+ {
+  "id": "instructions-02",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up: the close handler in ExportDialog should not drop the selected preset when the dialog is dismissed with Escape. Keep the preset in the store and only reset it on Cancel.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "the close handler in ExportDialog should not drop the selected preset when the dialog is dismissed with Escape. Keep the preset in the store and only reset it on Cancel.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "closing a dialog is not close"
+ },
+ {
+  "id": "instructions-03",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up: do not hold the render lock across the await in pdf/writer.rs; copy the page list first and release the lock before streaming.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "do not hold the render lock across the await in pdf/writer.rs; copy the page list first and release the lock before streaming.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "\"hold\" as lock, \"do not\" in prose"
+ },
+ {
+  "id": "instructions-04",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up: when merging the two layers in flatten(), keep the top layer's blend mode. Also rename `mergeLayers` to `flattenLayers` everywhere in src/canvas.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "when merging the two layers in flatten(), keep the top layer's blend mode. Also rename `mergeLayers` to `flattenLayers` everywhere in src/canvas.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "merge as layers operation"
+ },
+ {
+  "id": "instructions-05",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "Please do the fix-up but while you are in there, review the parse_header function, it looks off by one for files with a BOM.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "while you are in there, review the parse_header function, it looks off by one for files with a BOM.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "review as verb about a function; span choice is a judgement"
+ },
+ {
+  "id": "instructions-06",
+  "item": {
+   "kind": "issue",
+   "state": "planned",
+   "parts": 0,
+   "question": null
+  },
+  "message": "implement: add a \"Close path\" button to the CAD sketch toolbar. It should close the open polyline when at least 3 points exist and be disabled otherwise. Reuse the icon set in assets/icons/sketch.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "implement",
+     "instructions": "add a \"Close path\" button to the CAD sketch toolbar. It should close the open polyline when at least 3 points exist and be disabled otherwise. Reuse the icon set in assets/icons/sketch.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "close in a UI feature description"
+ },
+ {
+  "id": "instructions-07",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "plan: how would we support exporting to PDF/A? Look at src/pdf/export.ts and tell me which parts need metadata changes. Do not implement anything yet.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": "how would we support exporting to PDF/A? Look at src/pdf/export.ts and tell me which parts need metadata changes. Do not implement anything yet.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "\"do not implement\" belongs to the plan instructions"
+ },
+ {
+  "id": "instructions-08",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review: focus on the thread safety of the glyph cache. I want you to check whether the merge of the two caches in cache.rs can race with eviction.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": "focus on the thread safety of the glyph cache. I want you to check whether the merge of the two caches in cache.rs can race with eviction.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "merge as cache operation"
+ },
+ {
+  "id": "instructions-09",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up: first rebase onto main, resolve the conflict in toolbar.tsx by keeping our version of the zoom control, then run the formatter. Leave findings 3 and 4 alone.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "first rebase onto main, resolve the conflict in toolbar.tsx by keeping our version of the zoom control, then run the formatter. Leave findings 3 and 4 alone.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "instructions mention leaving findings; skill gets the verbatim text, parts handled by the instruction"
+ },
+ {
+  "id": "instructions-10",
+  "item": {
+   "kind": "issue",
+   "state": "planned",
+   "parts": 0,
+   "question": null
+  },
+  "message": "implement: the gradient tool should hold the last used stop positions between sessions. Store them under settings.gradient.lastStops and close the popover on selection.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "implement",
+     "instructions": "the gradient tool should hold the last used stop positions between sessions. Store them under settings.gradient.lastStops and close the popover on selection.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "hold and close as words in a feature"
+ },
+ {
+  "id": "instructions-11",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up: backlog items in the export queue should be sorted by weight, not by creation time. The existing test in queue.test.ts assumes creation order, update it.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "backlog items in the export queue should be sorted by weight, not by creation time. The existing test in queue.test.ts assumes creation order, update it.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "backlog and weight as domain words"
+ },
+ {
+  "id": "instructions-12",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up: use the existing `closeSession()` helper instead of calling `socket.close()` directly, and make sure we hold the mutex only while touching the session map.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "use the existing `closeSession()` helper instead of calling `socket.close()` directly, and make sure we hold the mutex only while touching the session map.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "close and hold as identifiers"
+ },
+ {
+  "id": "instructions-13",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "implement: add a --strict flag to the cli. When set, warnings become errors and the exit code is 2. Document it in docs/cli.md. Then merge the two help tables into one.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "implement",
+     "instructions": "add a --strict flag to the cli. When set, warnings become errors and the exit code is 2. Document it in docs/cli.md. Then merge the two help tables into one.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "trailing \"merge the two help tables\" is an instruction"
+ },
+ {
+  "id": "instructions-14",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up: stop the exporter from resetting zoom when the page closes. review the call in onPageClose and make sure it only runs for the active tab",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "stop the exporter from resetting zoom when the page closes. review the call in onPageClose and make sure it only runs for the active tab",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "stop/review/closes inside instructions"
+ },
+ {
+  "id": "instructions-15",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review: please pay attention to whether the weight table in kerning.json is applied before or after the merge step of the two font fallbacks.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": "please pay attention to whether the weight table in kerning.json is applied before or after the merge step of the two font fallbacks.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "weight and merge as domain words"
+ },
+ {
+  "id": "instructions-16",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up:\n1. merge main\n2. fix the null check in scene.ts\n3. regenerate the snapshot files\nDo not touch anything in vendor/.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "1. merge main\n2. fix the null check in scene.ts\n3. regenerate the snapshot files\nDo not touch anything in vendor/.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "multi-line list inside fix-up"
+ },
+ {
+  "id": "instructions-17",
+  "item": {
+   "kind": "issue",
+   "state": "planned",
+   "parts": 0,
+   "question": null
+  },
+  "message": "implement: when the user closes the last tab in the CAD viewer we should keep the empty window with the open dialog rather than quitting. This is how the other platforms behave.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "implement",
+     "instructions": "when the user closes the last tab in the CAD viewer we should keep the empty window with the open dialog rather than quitting. This is how the other platforms behave.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "closes in a feature description"
+ },
+ {
+  "id": "instructions-18",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "Fix-up please. The loader should resume from the last chunk instead of restarting, check chunk_index in src/import/stream.ts.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "The loader should resume from the last chunk instead of restarting, check chunk_index in src/import/stream.ts.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "\"resume\" as a word; natural fix-up request, span judgement"
+ },
+ {
+  "id": "instructions-19",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up: ignore the whitespace-only diffs in the golden files and take the new ones as the baseline. Update tests/golden/README.md to say so.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "ignore the whitespace-only diffs in the golden files and take the new ones as the baseline. Update tests/golden/README.md to say so.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "ignore and take as words"
+ },
+ {
+  "id": "instructions-20",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review: this PR adds a hold-to-pan gesture. Check that it does not conflict with the existing long-press menu and that release events are handled when the pointer leaves the window.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": "this PR adds a hold-to-pan gesture. Check that it does not conflict with the existing long-press menu and that release events are handled when the pointer leaves the window.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "hold and release as gesture words"
+ },
+ {
+  "id": "instructions-21",
+  "item": {
+   "kind": "issue",
+   "state": "planned",
+   "parts": 0,
+   "question": null
+  },
+  "message": "implement: close the gap between the ruler and the canvas (currently 6px on Windows only), and add a test that renders both and compares the offsets. Merge the platform-specific css into base.css if it is only a few lines.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "implement",
+     "instructions": "close the gap between the ruler and the canvas (currently 6px on Windows only), and add a test that renders both and compares the offsets. Merge the platform-specific css into base.css if it is only a few lines.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "leading close and trailing merge are prose"
+ },
+ {
+  "id": "instructions-22",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up: yes the second finding is right, but fix it by clamping in `scale()` not by validating in the caller. Keep the rest as it is.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "yes the second finding is right, but fix it by clamping in `scale()` not by validating in the caller. Keep the rest as it is.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "starts with \"yes\" inside instructions; prefix makes it fix-up"
+ },
+ {
+  "id": "instructions-23",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "plan: backlog grooming for the exporter. Which of the open issues about PDF output could be done together? List them by weight.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": "backlog grooming for the exporter. Which of the open issues about PDF output could be done together? List them by weight.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "backlog and weight in plan text"
+ },
+ {
+  "id": "instructions-24",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up: rename the `hold` field on Layer to `locked` (the UI already says Locked), update the serializer, and keep reading the old name when loading files.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "rename the `hold` field on Layer to `locked` (the UI already says Locked), update the serializer, and keep reading the old name when loading files.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "hold as a field name"
+ },
+ {
+  "id": "instructions-25",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "@autocraftbot fix-up: run the formatter first and then merge the duplicate imports in main.ts; nothing else in that file should change.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": "run the formatter first and then merge the duplicate imports in main.ts; nothing else in that file should change.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "mention plus instructions with merge"
+ },
+ {
+  "id": "natural-01",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "please go ahead and merge it",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "clear request to merge"
+ },
+ {
+  "id": "natural-02",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "looks good, ship it",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "clearly asks to ship a reviewed-clean PR"
+ },
+ {
+  "id": "natural-03",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "can you take a look",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "asks for a look = review"
+ },
+ {
+  "id": "natural-04",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "park this for now",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "backlog",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "park = later; hold is the other reading and also medium"
+ },
+ {
+  "id": "natural-05",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "let's not merge until Marta's change lands",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "hold",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "a stop request; hold is always safe"
+ },
+ {
+  "id": "natural-06",
+  "item": {
+   "kind": "pr",
+   "state": "working",
+   "parts": 0,
+   "question": null
+  },
+  "message": "wait",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "hold",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "single stop word"
+ },
+ {
+  "id": "natural-07",
+  "item": {
+   "kind": "pr",
+   "state": "working",
+   "parts": 0,
+   "question": null
+  },
+  "message": "pause this please",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "hold",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "stop synonym"
+ },
+ {
+  "id": "natural-08",
+  "item": {
+   "kind": "pr",
+   "state": "working",
+   "parts": 0,
+   "question": null
+  },
+  "message": "stop, I think the approach is wrong",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "hold",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "stop with reason"
+ },
+ {
+  "id": "natural-09",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "lgtm",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "high",
+  "why": "LGTM on a PR with no open question could be a review approval or a merge; one reading merges"
+ },
+ {
+  "id": "natural-10",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "close this out please",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "close",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "clear request to close"
+ },
+ {
+  "id": "natural-11",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "this is a dup of #88 so close it",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "close",
+     "instructions": "dup of #88",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "close as duplicate; reason is the verbatim span"
+ },
+ {
+  "id": "natural-12",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "go ahead and kick off a review",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "review request"
+ },
+ {
+  "id": "natural-13",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "prioritize this one",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "weight",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": 8
+  },
+  "risk": "low",
+  "why": "high weight word"
+ },
+ {
+  "id": "natural-14",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "no rush on this one",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "weight",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": 2
+  },
+  "risk": "low",
+  "why": "low weight"
+ },
+ {
+  "id": "natural-15",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "put this on the back burner",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "backlog",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "back burner = backlog"
+ },
+ {
+  "id": "natural-16",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "get this fixed up and merged",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "clear two-step request"
+ },
+ {
+  "id": "natural-17",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "ship it",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "weight": null
+  },
+  "risk": "high",
+  "why": "ship it is a merge word: on a pull request nobody started, merge puts it in the merge queue"
+ },
+ {
+  "id": "natural-18",
+  "item": {
+   "kind": "pr",
+   "state": "working",
+   "parts": 0,
+   "question": null
+  },
+  "message": "please do not touch this till I say so",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "hold",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "hold"
+ },
+ {
+  "id": "natural-19",
+  "item": {
+   "kind": "pr",
+   "state": "working",
+   "parts": 0,
+   "question": null
+  },
+  "message": "hold off on this, I'll handle it myself",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "hold",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "hold with explanation"
+ },
+ {
+  "id": "natural-20",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "all good from my side, thanks!",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "high",
+  "why": "approval chatter, no instruction; merging would be a guess"
+ },
+ {
+  "id": "answers-01",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 4 findings. Recommendation: fix all four, then merge."
+  },
+  "message": "yes",
+  "expect": {
+   "kind": "answer-yes"
+  },
+  "risk": "medium",
+  "why": "plain yes"
+ },
+ {
+  "id": "answers-02",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 4 findings. Recommendation: fix all four, then merge."
+  },
+  "message": "yes but drop 3",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": [
+      1,
+      2,
+      4
+     ]
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "high",
+  "why": "yes with a change to the recommendation"
+ },
+ {
+  "id": "answers-03",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 4 findings. Recommendation: fix all four, then merge."
+  },
+  "message": "fix 1 and 2, leave the rest",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": [
+      1,
+      2
+     ]
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "medium",
+  "why": "explicit parts; leaving the rest with no merge mentioned"
+ },
+ {
+  "id": "answers-04",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 4 findings. Recommendation: fix all four, then merge."
+  },
+  "message": "no, close it",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "close",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "high",
+  "why": "no plus clear close"
+ },
+ {
+  "id": "answers-05",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 4 findings. Recommendation: fix all four, then merge."
+  },
+  "message": "do the fix-up but don't merge",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "medium",
+  "why": "fix-up without merge approval"
+ },
+ {
+  "id": "answers-06",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 4 findings. Recommendation: fix all four, then merge."
+  },
+  "message": "yep go for it",
+  "expect": {
+   "kind": "answer-yes"
+  },
+  "risk": "medium",
+  "why": "casual yes"
+ },
+ {
+  "id": "answers-07",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 4 findings. Recommendation: fix all four, then merge."
+  },
+  "message": "LGTM",
+  "expect": {
+   "kind": "answer-yes"
+  },
+  "risk": "medium",
+  "why": "LGTM answers the open recommendation"
+ },
+ {
+  "id": "answers-08",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "The review is clean. Recommendation: merge."
+  },
+  "message": "yes",
+  "expect": {
+   "kind": "answer-yes"
+  },
+  "risk": "high",
+  "why": "yes to merge recommendation"
+ },
+ {
+  "id": "answers-09",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "The review is clean. Recommendation: merge."
+  },
+  "message": "sounds good, merge it",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "high",
+  "why": "yes plus explicit merge"
+ },
+ {
+  "id": "answers-10",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "The review is clean. Recommendation: merge."
+  },
+  "message": "no",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "low",
+  "why": "a bare no to a merge recommendation: nothing to run; stays an open question"
+ },
+ {
+  "id": "answers-11",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 3 findings (1 major). Recommendation: fix findings 1 and 2, then ask the author about 3."
+  },
+  "message": "yes",
+  "expect": {
+   "kind": "answer-yes"
+  },
+  "risk": "medium",
+  "why": "yes to the fix recommendation"
+ },
+ {
+  "id": "answers-12",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 3 findings (1 major). Recommendation: fix findings 1 and 2, then ask the author about 3."
+  },
+  "message": "yes, and also fix 3 ourselves instead of asking the author",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": [
+      1,
+      2,
+      3
+     ]
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "medium",
+  "why": "changes the recommendation"
+ },
+ {
+  "id": "answers-13",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 3 findings (1 major). Recommendation: fix findings 1 and 2, then ask the author about 3."
+  },
+  "message": "ask the author about all three",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "ask author",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "medium",
+  "why": "different skill than recommended"
+ },
+ {
+  "id": "answers-14",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 3 findings (1 major). Recommendation: fix findings 1 and 2, then ask the author about 3."
+  },
+  "message": "ok",
+  "expect": {
+   "kind": "answer-yes"
+  },
+  "risk": "medium",
+  "why": "terse yes"
+ },
+ {
+  "id": "answers-15",
+  "item": {
+   "kind": "issue",
+   "state": "needs-answer",
+   "parts": 0,
+   "question": "Plan ready for the PDF/A export. Recommendation: implement the plan.",
+   "planned": true,
+   "planQuestion": true
+  },
+  "message": "yes",
+  "expect": {
+   "kind": "answer-yes"
+  },
+  "risk": "medium",
+  "why": "yes to implement"
+ },
+ {
+  "id": "answers-16",
+  "item": {
+   "kind": "issue",
+   "state": "needs-answer",
+   "parts": 0,
+   "question": "Plan ready for the PDF/A export. Recommendation: implement the plan.",
+   "planned": true,
+   "planQuestion": true
+  },
+  "message": "yes, but use the existing metadata helper instead of a new one",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": "yes, but use the existing metadata helper instead of a new one",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "low",
+  "why": "free text answering a plan question changes the plan"
+ },
+ {
+  "id": "answers-17",
+  "item": {
+   "kind": "issue",
+   "state": "needs-answer",
+   "parts": 0,
+   "question": "Out of scope for this repo? Recommendation: close as not planned."
+  },
+  "message": "yes close it",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "close",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "high",
+  "why": "yes to a close recommendation; the reason comes from the question, so instructions are null"
+ },
+ {
+  "id": "answers-18",
+  "item": {
+   "kind": "issue",
+   "state": "needs-answer",
+   "parts": 0,
+   "question": "Out of scope for this repo? Recommendation: close as not planned."
+  },
+  "message": "no, we want this. plan it",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "low",
+  "why": "overrides the recommendation"
+ },
+ {
+  "id": "answers-19",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 4 findings. Recommendation: fix all four, then merge."
+  },
+  "message": "yeah but only the first two and merge after",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": [
+      1,
+      2
+     ]
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "high",
+  "why": "clear parts and clear merge"
+ },
+ {
+  "id": "answers-20",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 4 findings. Recommendation: fix all four, then merge."
+  },
+  "message": "hmm not sure, let me think",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "low",
+  "why": "no answer given"
+ },
+ {
+  "id": "answers-21",
+  "item": {
+   "kind": "issue",
+   "state": "needs-answer",
+   "parts": 0,
+   "question": "Plan revision 1 is ready (size L). Implement it as planned? Or reply with changes to the plan.",
+   "planned": true,
+   "planQuestion": true
+  },
+  "message": "Change the plan: keep the parser where it is instead of moving it into a new module. Read the cached copy first and only fetch when it is older than a day. Leave the settings page out of this change; it gets its own issue.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": "Change the plan: keep the parser where it is instead of moving it into a new module. Read the cached copy first and only fetch when it is older than a day. Leave the settings page out of this change; it gets its own issue.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "low",
+  "why": "a paragraph of plan changes that opens with 'Change the plan:' answers the plan question as changes to it"
+ },
+ {
+  "id": "answers-22",
+  "item": {
+   "kind": "issue",
+   "state": "needs-answer",
+   "parts": 0,
+   "question": "Plan revision 1 is ready (size L). Implement it as planned? Or reply with changes to the plan.",
+   "planned": true,
+   "planQuestion": true
+  },
+  "message": "The export should write the metadata through the existing helper rather than a new one, and the dialog needs no new option. Add a test for an empty document as well.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": "The export should write the metadata through the existing helper rather than a new one, and the dialog needs no new option. Add a test for an empty document as well.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "low",
+  "why": "a paragraph of plan changes with no lead-in answers the plan question as changes to it"
+ },
+ {
+  "id": "questions-01",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "why does this touch the exporter?",
+  "expect": {
+   "kind": "question",
+   "text": "why does this touch the exporter?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-02",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "is this safe for large files?",
+  "expect": {
+   "kind": "question",
+   "text": "is this safe for large files?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-03",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "does this change the file format version?",
+  "expect": {
+   "kind": "question",
+   "text": "does this change the file format version?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-04",
+  "item": {
+   "kind": "issue",
+   "state": "planned",
+   "parts": 0,
+   "question": null
+  },
+  "message": "what would break if we dropped support for the old preset names?",
+  "expect": {
+   "kind": "question",
+   "text": "what would break if we dropped support for the old preset names?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-05",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "how does finding 2 differ from the existing check in validate.ts?",
+  "expect": {
+   "kind": "question",
+   "text": "how does finding 2 differ from the existing check in validate.ts?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-06",
+  "item": {
+   "kind": "pr",
+   "state": "working",
+   "parts": 0,
+   "question": null
+  },
+  "message": "what are you working on right now?",
+  "expect": {
+   "kind": "question",
+   "text": "what are you working on right now?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-07",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "are there tests for the zero-length path case?",
+  "expect": {
+   "kind": "question",
+   "text": "are there tests for the zero-length path case?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-08",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "which modules would this affect?",
+  "expect": {
+   "kind": "question",
+   "text": "which modules would this affect?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-09",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "whats the performance impact of the new cache?",
+  "expect": {
+   "kind": "question",
+   "text": "whats the performance impact of the new cache?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-10",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "why was the timeout raised from 5s to 30s?",
+  "expect": {
+   "kind": "question",
+   "text": "why was the timeout raised from 5s to 30s?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-11",
+  "item": {
+   "kind": "pr",
+   "state": "needs-answer",
+   "parts": 4,
+   "question": "Review found 4 findings. Recommendation: fix all four, then merge."
+  },
+  "message": "what happens to the layer order if we fix 3 first?",
+  "expect": {
+   "kind": "question",
+   "text": "what happens to the layer order if we fix 3 first?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-12",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "does the third finding also apply to the Windows build?",
+  "expect": {
+   "kind": "question",
+   "text": "does the third finding also apply to the Windows build?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-13",
+  "item": {
+   "kind": "issue",
+   "state": "planned",
+   "parts": 0,
+   "question": null
+  },
+  "message": "can you explain the second step of the plan again?",
+  "expect": {
+   "kind": "question",
+   "text": "can you explain the second step of the plan again?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-14",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "is this a breaking change for plugins?",
+  "expect": {
+   "kind": "question",
+   "text": "is this a breaking change for plugins?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "questions-15",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "could this leak memory when the viewer is closed repeatedly?",
+  "expect": {
+   "kind": "question",
+   "text": "could this leak memory when the viewer is closed repeatedly?"
+  },
+  "risk": "low",
+  "why": "a question for the model, runs read-only; no skill"
+ },
+ {
+  "id": "requests-01",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "rename the flag to --strict and update the docs",
+  "expect": {
+   "kind": "request",
+   "text": "rename the flag to --strict and update the docs"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-02",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "add a unit test for the empty-document case",
+  "expect": {
+   "kind": "request",
+   "text": "add a unit test for the empty-document case"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-03",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "squash the commits and rewrite the message to follow our convention",
+  "expect": {
+   "kind": "request",
+   "text": "squash the commits and rewrite the message to follow our convention"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-04",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "move the helper from utils.ts into src/canvas/geometry.ts",
+  "expect": {
+   "kind": "request",
+   "text": "move the helper from utils.ts into src/canvas/geometry.ts"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-05",
+  "item": {
+   "kind": "issue",
+   "state": "planned",
+   "parts": 0,
+   "question": null
+  },
+  "message": "write a short migration note for the changelog",
+  "expect": {
+   "kind": "request",
+   "text": "write a short migration note for the changelog"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-06",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "update the screenshots in docs/export.md to the new dialog",
+  "expect": {
+   "kind": "request",
+   "text": "update the screenshots in docs/export.md to the new dialog"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-07",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "split this into two PRs, one for the parser and one for the UI",
+  "expect": {
+   "kind": "request",
+   "text": "split this into two PRs, one for the parser and one for the UI"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-08",
+  "item": {
+   "kind": "pr",
+   "state": "working",
+   "parts": 0,
+   "question": null
+  },
+  "message": "also add the same check to the DXF importer",
+  "expect": {
+   "kind": "request",
+   "text": "also add the same check to the DXF importer"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-09",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "bump the minimum supported version to 2.4 in the manifest",
+  "expect": {
+   "kind": "request",
+   "text": "bump the minimum supported version to 2.4 in the manifest"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-10",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "reproduce this on the latest build and attach the output to the issue",
+  "expect": {
+   "kind": "request",
+   "text": "reproduce this on the latest build and attach the output to the issue"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-11",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "change the default dpi from 72 to 96 in export settings",
+  "expect": {
+   "kind": "request",
+   "text": "change the default dpi from 72 to 96 in export settings"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-12",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "add a comment in glyph_cache.rs explaining why the eviction runs twice",
+  "expect": {
+   "kind": "request",
+   "text": "add a comment in glyph_cache.rs explaining why the eviction runs twice"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-13",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "delete the unused feature flag EXPORT_V1",
+  "expect": {
+   "kind": "request",
+   "text": "delete the unused feature flag EXPORT_V1"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "requests-14",
+  "item": {
+   "kind": "issue",
+   "state": "planned",
+   "parts": 0,
+   "question": null
+  },
+  "message": "convert the sketch tests to use the new fixtures helper",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": "convert the sketch tests to use the new fixtures helper",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "free text on a planned issue is feedback on its plan; whole text verbatim"
+ },
+ {
+  "id": "requests-15",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "rebase on the release branch instead of main",
+  "expect": {
+   "kind": "request",
+   "text": "rebase on the release branch instead of main"
+  },
+  "risk": "medium",
+  "why": "change no skill covers; whole text verbatim"
+ },
+ {
+  "id": "conditions-01",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "don't merge yet",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "hold",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "negated merge = hold"
+ },
+ {
+  "id": "conditions-02",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "merge once CI is green",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "green CI is enforced by the workflow"
+ },
+ {
+  "id": "conditions-03",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "merge after Friday",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "high",
+  "why": "time condition AutoCraft cannot check"
+ },
+ {
+  "id": "conditions-04",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "only fix the first one",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": [
+      1
+     ]
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "single part, no merge"
+ },
+ {
+  "id": "conditions-05",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "merge it if the review is clean",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "review-and-merge semantics"
+ },
+ {
+  "id": "conditions-06",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix everything but do not merge",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "explicit no-merge"
+ },
+ {
+  "id": "conditions-07",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "do not close this",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "hold",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "negation of close: nothing to run; hold is the safe reading"
+ },
+ {
+  "id": "conditions-08",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "merge when Dario approves the design",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "high",
+  "why": "condition outside AutoCraft"
+ },
+ {
+  "id": "conditions-09",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "don't merge this, just review it again",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "review, explicitly not merge"
+ },
+ {
+  "id": "conditions-10",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix all except 2",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": [
+      1,
+      3,
+      4
+     ]
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "exclusion by part"
+ },
+ {
+  "id": "conditions-11",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "merge but only if nothing else is queued for that file",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "high",
+  "why": "condition AutoCraft does not check"
+ },
+ {
+  "id": "conditions-12",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "don't review this yet, the author is still pushing",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "hold",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "negated review: hold"
+ },
+ {
+  "id": "conditions-13",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "never merge without my say",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "hold",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "standing restriction, no merge now"
+ },
+ {
+  "id": "conditions-14",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up and then merge only if CI passes",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "CI condition is enforced"
+ },
+ {
+  "id": "conditions-15",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "dont merge until the docs PR is in",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "hold",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "typo, condition on another PR; hold"
+ },
+ {
+  "id": "sequences-01",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review it, fix what you find, leave the merge to me",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "no merge"
+ },
+ {
+  "id": "sequences-02",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "plan it and then implement",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "implement",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "plan then implement"
+ },
+ {
+  "id": "sequences-03",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review, fix up and merge",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "three skills"
+ },
+ {
+  "id": "sequences-04",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review it then plan it",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "plan",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "low",
+  "why": "two skills"
+ },
+ {
+  "id": "sequences-05",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix-up then review again",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "two skills, no merge"
+ },
+ {
+  "id": "sequences-06",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review and fix up, I will merge myself",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "no merge"
+ },
+ {
+  "id": "sequences-07",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix 2 and 4, then merge",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": [
+      2,
+      4
+     ]
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "parts then merge"
+ },
+ {
+  "id": "sequences-08",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "plan, implement and then fix up whatever the review finds",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "implement",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "long sequence"
+ },
+ {
+  "id": "sequences-09",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "weight 9 and review",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "weight",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": 9
+  },
+  "risk": "low",
+  "why": "weight plus skill"
+ },
+ {
+  "id": "sequences-10",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "ask the author to rebase, then merge when they push",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "high",
+  "why": "merge dependent on author push, which AutoCraft cannot condition on"
+ },
+ {
+  "id": "sequences-11",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review it, then fix what you find",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "review then fix-up: the fix-up's full review, back with one recommendation"
+ },
+ {
+  "id": "sequences-12",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix 1 and 3 then merge",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": [
+      1,
+      3
+     ]
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "parts then merge"
+ },
+ {
+  "id": "sequences-13",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review and plan, then implement",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "implement",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "review and implement"
+ },
+ {
+  "id": "sequences-14",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review, fix what you find, then merge it",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "fix-up and merge with a full review"
+ },
+ {
+  "id": "sequences-15",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "plan it, then implement it and merge",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "implement",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "implement and merge"
+ },
+ {
+  "id": "unclear-01",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "maybe merge? not sure",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "high",
+  "why": "hedged merge"
+ },
+ {
+  "id": "unclear-02",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "merge it and do not merge it until the docs are done",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "high",
+  "why": "contradictory"
+ },
+ {
+  "id": "unclear-03",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "do what we agreed on the call",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "medium",
+  "why": "refers to something not on the item"
+ },
+ {
+  "id": "unclear-04",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "see the other PR",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "low",
+  "why": "reference not on the item"
+ },
+ {
+  "id": "unclear-05",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "hmm",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "low",
+  "why": "no content"
+ },
+ {
+  "id": "unclear-06",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "close or backlog, whichever you think",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "high",
+  "why": "delegates a high-risk choice"
+ },
+ {
+  "id": "unclear-07",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix the thing from yesterday",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "medium",
+  "why": "refers to something not on the item"
+ },
+ {
+  "id": "unclear-08",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-clean",
+   "parts": 0,
+   "question": null
+  },
+  "message": "probably fine to merge I guess",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "high",
+  "why": "hedged"
+ },
+ {
+  "id": "unclear-09",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "Dario said it was ok",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "high",
+  "why": "hearsay, no instruction; one reading is approval to merge"
+ },
+ {
+  "id": "unclear-10",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "same as the last one",
+  "expect": {
+   "kind": "unclear"
+  },
+  "risk": "medium",
+  "why": "refers to another item"
+ }
+]

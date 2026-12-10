@@ -1,7 +1,7 @@
 // What in a lockfile change needs a person: a source outside the default registry, a new checksum for a version already
 // locked, a lockfile that changes with no manifest change beside it, or one that is renamed, copied or deleted. A
 // routine version update from the default registry needs nobody. Pure: it reads the sections of a unified diff.
-import { isDeletedFile, isLockfile, textBefore, type FileDiff } from "../review/diff.ts";
+import { isDeletedFile, isLockfile, textBefore, type FileDiff } from "../task/review/diff.ts";
 
 export const LOCK_SOURCE_REASON = "lockfile adds a source outside the default registry";
 export const LOCK_CHECKSUM_REASON = "lockfile changes the checksum of a locked version";

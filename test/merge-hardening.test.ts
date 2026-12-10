@@ -1,6 +1,6 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { parseChecks } from "../src/review/checks.ts";
+import { parseChecks } from "../src/github/pr-checks.ts";
 import { sensitiveReasons, CI_FILES_REASON } from "../src/core/sensitive.ts";
 
 describe("merge hardening", () => {

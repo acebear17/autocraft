@@ -1,19 +1,21 @@
-// Step memory data: the finish API keeps peakMemBytes and oomKilled, drops junk, and the summary groups per repo and step.
+// Step memory and CPU data: the finish API keeps peakMemBytes, cpuMs and oomKilled, drops junk, and the summary groups per repo and step.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { memorySummary, parseResults } from "../src/build/tasks.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 
 const R = { exitCode: 0, durationMs: 5, timedOut: false };
 
-test("results keep valid memory fields and ignore invalid ones", () => {
+test("results keep valid memory and CPU time fields and ignore invalid ones", () => {
   const [a, b, c] = parseResults([{ step: "build", ...R, peakMemBytes: 5.8e9, oomKilled: true }, { step: "test", ...R }, { step: "x", ...R, peakMemBytes: -1, oomKilled: "yes" }]);
   assert.deepEqual(a, { step: "build", ...R, peakMemBytes: 5.8e9, oomKilled: true });
   assert.deepEqual(b, { step: "test", ...R });
   assert.deepEqual(c, { step: "x", ...R });
+  assert.deepEqual(parseResults([{ step: "build", ...R, cpuMs: 9000 }]), [{ step: "build", ...R, cpuMs: 9000 }]);
+  for (const cpuMs of [-1, 0, NaN, Infinity, "9000", null]) assert.deepEqual(parseResults([{ step: "x", ...R, cpuMs }]), [{ step: "x", ...R }]);
 });
 
 test("memory summary: median, max and OOM count per repo and step; old results are skipped", async () => {

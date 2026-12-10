@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import type { AccessOverview, AuditPage, Contributor, ContributorList, RulePreview, TrackedRepo } from "../web/src/api/types.ts";
+import type { AccessOverview, AuditPage, Contributor, ContributorList, RepoSwitch, RulePreview, TrackedRepo } from "../web/src/api/types.ts";
 import { addLogin } from "../src/access.ts";
 import { scopeToTracked } from "../src/repos.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
@@ -13,7 +13,8 @@ import { loadConfig } from "../src/dash/server/config.ts";
 import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const NOTE = "OVERRIDE-NOTE-m4x";
 mkdirSync(SCRATCH, { recursive: true });
@@ -40,7 +41,8 @@ before(async () => {
   await prs("newbie", 1, 3);
   // Each login's history is bound to the account the lookup below gives it.
   for (const l of ["veteran", "steady", "newbie"]) await db.prepare("INSERT INTO author_ids (login, id) VALUES (?, ?)").run(l, 5000 + l.length);
-  await db.run(db.k.insertInto("repos").values([{ name: "photocraft", visibility: "public", open_prs: 2, open_issues: 0 }, { name: "not-yet", visibility: "public", open_prs: 5, open_issues: 7 }]));
+  await putRepos(db, [{ name: "photocraft", visibility: "public", open_prs: 2, open_issues: 0 }, { name: "not-yet", visibility: "public", open_prs: 5, open_issues: 7 }]);
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }));
   await addLogin(db, "cli", "boss", "operator", null);
   await addLogin(db, "cli", "viewer1", "viewer", null);
   await addLogin(db, "cli", "maint", "maintainer", null);
@@ -112,6 +114,8 @@ const WRITES: [string, unknown][] = [
   ["/api/access/add", { login: "someone", role: "operator" }],
   ["/api/access/remove", { login: "boss" }],
   ["/api/access/role", { login: "viewer1", role: "operator" }],
+  // A maintainer writing their own agent limit, and a viewer anyone's.
+  ["/api/access/limits", { login: "maint", workspaces: 50 }],
   ["/api/access/sessions/revoke", { id: 1 }],
 ];
 
@@ -133,21 +137,22 @@ describe("admin api", () => {
     await boss.post("/api/contributors/steady/override", { status: null });
   });
 
-  test("a maintainer with write access switches that repo's pipeline; one without, and a viewer, cannot; the global switch stays with operators", async () => {
+  test("a maintainer with write access switches that repo on and off; one without, and a viewer, cannot; the global switch stays with operators", async () => {
     await addLogin(db, "cli", "maint-w", "maintainer", null);
     writeFileSync(permsFile, JSON.stringify({ "maint-w": { photocraft: "write" }, maint: { photocraft: "read" } }));
     const writer = await signedIn("maint-w");
     const listed = await writer.get<TrackedRepo[]>("/api/repos/all");
     assert.equal(listed.find((r) => r.name === "photocraft")?.canSwitch, true);
-    const on = await writer.post<TrackedRepo>("/api/repos/pipeline-on", { name: "photocraft" });
-    assert.equal(on.pipeline, true);
+    const on = await writer.post<RepoSwitch>("/api/repos/photocraft/switch", { on: true });
+    assert.deepEqual([on.on, on.by, on.mayFlip], [true, "maint-w", true]);
     for (const login of ["maint", "viewer1"]) {
       const c = await signedIn(login);
-      await c.post("/api/repos/pipeline-off", { name: "photocraft" }, 403);
+      await c.post("/api/repos/photocraft/switch", { on: false }, 403);
     }
     assert.equal((await (await signedIn("maint")).get<TrackedRepo[]>("/api/repos/all")).find((r) => r.name === "photocraft")?.canSwitch, false);
     await writer.json("PUT", "/api/pipeline/state", { enabled: true }, 403);
-    assert.equal((await writer.post<TrackedRepo>("/api/repos/pipeline-off", { name: "photocraft" })).pipeline, false);
+    assert.equal((await writer.post<RepoSwitch>("/api/repos/photocraft/switch", { on: false })).on, false);
+    assert.equal((await writer.get<TrackedRepo[]>("/api/repos/all")).find((r) => r.name === "photocraft")?.on, false);
   });
 
   test("an override changes the effective status and is audited without its note", async () => {
@@ -244,5 +249,25 @@ describe("admin api", () => {
     const bySecond = await boss.get<AuditPage>("/api/audit?login=second");
     assert.deepEqual(bySecond.entries.map((e) => e.action), ["access-remove", "access-role", "session-revoke", "sign-in", "access-add"]);
     await boss.get("/api/audit?action=nope", 400);
+  });
+
+  test("access: an operator sets and clears one login's agent limits; a bad value is refused and nothing is written", async () => {
+    const boss = await signedIn("boss");
+    const entry = (a: AccessOverview) => a.entries.find((e) => e.login === "maint")!;
+    const before = await auditRows();
+    let a = await boss.post<AccessOverview>("/api/access/limits", { login: "maint", workspaces: 2 });
+    assert.deepEqual([entry(a).agentWorkspaces, entry(a).agentBuilds], [2, null]);
+    assert.ok(a.entries.filter((e) => e.login !== "maint").every((e) => e.agentWorkspaces === null && e.agentBuilds === null), "other logins keep the defaults");
+    assert.ok(a.agentDefaults.workspaces > 2 && a.agentDefaults.builds > 2);
+    for (const bad of [{ workspaces: 1001 }, { builds: 1.5 }, { builds: -1 }, { workspaces: "3" }, {}, { workspaces: 2, extra: 1 }]) await boss.post("/api/access/limits", { login: "maint", ...bad }, 400);
+    await boss.post("/api/access/limits", { login: "nobody-here", builds: 2 }, 400);
+    assert.equal(await auditRows(), before + 1);
+    assert.deepEqual({ ...await lastAudit() }, { login: "boss", action: "access-agent-limits", target: "maint" });
+    a = await boss.post<AccessOverview>("/api/access/limits", { login: "maint", workspaces: null, builds: 3 });
+    assert.deepEqual([entry(a).agentWorkspaces, entry(a).agentBuilds], [null, 3]);
+    a = await boss.post<AccessOverview>("/api/access/limits", { login: "maint", builds: 0 });
+    assert.deepEqual([entry(a).agentWorkspaces, entry(a).agentBuilds], [null, null]);
+    // Maintainers do not read the audit rows of access changes.
+    await (await signedIn("maint")).get("/api/audit?action=access-agent-limits", 400);
   });
 });

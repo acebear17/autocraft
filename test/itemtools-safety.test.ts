@@ -9,7 +9,7 @@ import { after, describe, test } from "node:test";
 import { buildSnapshot } from "../src/itemtools/snapshot.ts";
 import { callTool, frame, openDb } from "../src/itemtools/server/tools.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "itemtools-safety-"));
@@ -21,8 +21,8 @@ const cfg = { db: snap, diffs: null };
 process.env.AUTOCRAFT_DB = mirrorFile;
 
 const src = await connectDb(mirrorFile);
-for (const r of ["open", "later"]) await src.prepare("INSERT INTO repos (name, visibility) VALUES (?, 'public')").run(r);
-await src.prepare("INSERT INTO repos (name, visibility) VALUES ('hidden', 'private')").run();
+for (const r of ["open", "later"]) await src.prepare("INSERT INTO repos (name, owner, visibility) VALUES (?, 'storytold', 'public')").run(r);
+await src.prepare("INSERT INTO repos (name, owner, visibility) VALUES ('hidden', 'storytold', 'private')").run();
 const item = src.prepare("INSERT INTO items (repo, number, kind, state, title, body) VALUES (?, ?, 'issue', 'OPEN', ?, ?)");
 for (let i = 1; i <= 300; i++) await item.run("open", i, `Open ${i}`, "x".repeat(2000));
 await item.run("later", 1, "Soon private", "about glitter");

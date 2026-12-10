@@ -14,24 +14,30 @@
     "craft-auto": "src/cli.ts"
   },
   "scripts": {
-    "check": "tsc --noEmit && npm run docs:check && npm run pg-schema:check && npm run db-types:check",
+    "check": "tsc --noEmit && npm run lint && npm run docs:check && npm run pg-schema:check && npm run db-types:check",
     "db-types": "node scripts/gen-db-types.ts",
     "db-types:check": "node scripts/gen-db-types.ts --check",
     "docs": "node scripts/gen-docs.ts",
     "docs:check": "node scripts/gen-docs.ts --check",
-    "docs:image": "node scripts/flowchart-shot.mjs",
     "gql-schema": "scripts/gql-schema.sh",
+    "lint": "oxlint",
     "pg-schema": "node scripts/gen-pg-schema.ts",
     "pg-schema:check": "node scripts/gen-pg-schema.ts --check",
-    "test": "node --test",
+    "test": "node --no-warnings scripts/test.ts",
     "test:pg": "scripts/pg-test.sh run",
-    "test:pg:suite": "scripts/pg-test.sh suite"
+    "test:pg:suite": "scripts/pg-test.sh suite",
+    "test:pg:ci": "AUTOCRAFT_TEST_PG_URL=${DATABASE_URL:?needs DATABASE_URL} node --no-warnings scripts/test.ts",
+    "loadtest:scale": "node --no-warnings scripts/loadtest/scale.ts",
+    "sim:day": "node --no-warnings --max-old-space-size=8192 scripts/simday.ts"
   },
   "devDependencies": {
+    "@cloudflare/oxlint-config": "0.2.0",
     "@types/node": "^26.6.6",
     "@types/pg": "^8.23.1",
     "graphql": "^17.0.2",
+    "oxlint": "1.96.0",
     "ts5": "npm:typescript@~5.9.3",
+    "tsrs": "7.1.0-beta.tsrs9",
     "typescript": "^7.0.2"
   },
   "dependencies": {

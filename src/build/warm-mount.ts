@@ -1,6 +1,7 @@
 // Build pods that start warm: an offline step pod of a repository with a warm target (build_sizes.warm_target) whose node
 // holds the repository's warm key (warm-sync, src/warm/sync-agent.ts) copies that version into its target dir before its
-// steps run, instead of building from an empty one.
+// steps run, instead of building from an empty one. A `fetch` or `mirror` step pod before it (the dependency fetch) copies
+// only the version's CARGO_HOME before its steps, so the fetch downloads only what the version lacks.
 //
 // The node's warm dir reaches the pod through the read-only claim `craft-warm-<node>` (a static volume over the node's
 // /var/lib/craft-warm; a hostPath volume is not allowed in the build namespace) mounted with `subPath: <key>` at /warm.
@@ -41,6 +42,10 @@ export type WarmUse = {
   target: "tmpfs" | "pvc"; node: string; key: string; commit: string; bytes: number;
   /** The version must have been built from the checkout's Cargo.lock (warm-copy checks it again). */
   sameLock: boolean;
+  /** Only the version's CARGO_HOME is copied (decideCargoWarm): the target starts cold. */
+  cargoOnly?: boolean;
+  /** With `cargoOnly`: the version was built with the pod's toolchain, so a matching Cargo.lock needs no fetch after the copy. */
+  sameToolchain?: boolean;
 };
 
 export type WarmInputs = {
@@ -87,10 +92,26 @@ export function decideWarm(i: WarmInputs): { use: WarmUse; why: null } | { use: 
   return { use: { target: i.target, node: i.node, key: i.key, commit: s.commit, bytes: s.bytes, sameLock: i.target === "pvc" }, why: null };
 }
 
+/**
+ * Whether a pod copies only the CARGO_HOME of the node's version before a dependency fetch, or why not. The crates a version
+ * downloaded do not depend on its toolchain, CI env or Cargo.lock, so the version only has to be there: the fetch then adds what
+ * the checkout's Cargo.lock needs beyond it. warm-copy still verifies the version's signature, manifest and CARGO_HOME path.
+ */
+export function decideCargoWarm(i: Pick<WarmInputs, "target" | "key" | "node" | "status" | "checkout">): { use: WarmUse; why: null } | { use: null; why: string } {
+  const cold = (why: string) => ({ use: null, why });
+  if (i.target === "none") return cold("the repository has no warm target");
+  if (!i.checkout) return cold("the repository has no CI checkout path");
+  if (!i.node || !NODE_RE.test(i.node)) return cold("the task's node is not known");
+  if (!KEY_RE.test(i.key)) return cold(`${i.key} is not a warm key`);
+  const s = i.status;
+  if (!s) return cold(`node ${i.node} holds no version of ${i.key}`);
+  return { use: { target: i.target, node: i.node, key: i.key, commit: s.commit, bytes: s.bytes, sameLock: false, cargoOnly: true }, why: null };
+}
+
 const gb = (b: number) => (b / 1e9).toFixed(1);
 
 /** The node's warm claim, read-only. */
-export const warmNodeVolume = (use: WarmUse) => ({ name: "warm-node", persistentVolumeClaim: { claimName: `craft-warm-${use.node}`, readOnly: true } });
+export const warmNodeVolume = (use: Pick<WarmUse, "node">) => ({ name: "warm-node", persistentVolumeClaim: { claimName: `craft-warm-${use.node}`, readOnly: true } });
 /** Optional: without the ConfigMap the pod still starts, and warm-copy starts cold. */
 export const warmVerifyVolume = () => ({ name: "warm-copy-verify", configMap: { name: WARM_VERIFY_CONFIGMAP, items: [{ key: "public.pem", path: "public.pem" }], optional: true } });
 
@@ -115,16 +136,17 @@ export const toolchainIdParts = (volumeMounts: object[], dir = TOOLCHAIN_ID_DIR)
 /**
  * The warm-copy container's args, env and mounts (pods.ts and workspace-pods.ts add image and resources). `target` is the
  * target volume as the steps mount it, at `checkout`/target; CARGO_HOME is /cache/cargo on the volume `work`. `env` adds
- * settings (a workspace's checkout arrives after the copy: warm-copy.ts warmCopyPhase).
+ * settings (a workspace's checkout arrives after the copy: warm-copy.ts warmCopyPhase). `cargoOnly`: the copy before a
+ * network pod's fetch, which fills only CARGO_HOME and does not mount the target.
  */
-export function warmCopyParts(use: WarmUse, o: { checkout: string; image: string; envHash: string; targetVolume: { name: string; subPath?: string }; tmpVolume: string; env?: Record<string, string> }) {
+export function warmCopyParts(use: WarmUse, o: { checkout: string; image: string; envHash: string; targetVolume: { name: string; subPath?: string }; tmpVolume: string; env?: Record<string, string>; cargoOnly?: boolean }) {
   const target = `${o.checkout}/target`;
   const env: Record<string, string> = {
     HOME: "/tmp", AUTOCRAFT_POD_WORK: "/work",
     AUTOCRAFT_WARM_KEY: use.key, AUTOCRAFT_WARM_COMMIT: use.commit, AUTOCRAFT_WARM_SOURCE: WARM_MOUNT, AUTOCRAFT_WARM_VERIFY_KEYS: `${WARM_VERIFY_DIR}/public.pem`,
     AUTOCRAFT_WARM_TARGET: target, AUTOCRAFT_WARM_CARGO_HOME: "/cache/cargo", AUTOCRAFT_WARM_CHECKOUT: o.checkout,
     AUTOCRAFT_WARM_IMAGE: o.image, AUTOCRAFT_WARM_TOOLCHAIN_DIR: TOOLCHAIN_ID_DIR, AUTOCRAFT_WARM_ENV_HASH: o.envHash, AUTOCRAFT_WARM_MODE: use.target,
-    ...(use.sameLock ? { AUTOCRAFT_WARM_SAME_LOCK: "1" } : {}),
+    ...(o.cargoOnly ? { AUTOCRAFT_WARM_PART: "cargo" } : use.sameLock ? { AUTOCRAFT_WARM_SAME_LOCK: "1" } : {}),
     ...o.env,
   };
   return {
@@ -133,7 +155,7 @@ export function warmCopyParts(use: WarmUse, o: { checkout: string; image: string
     volumeMounts: [
       { name: "warm-node", mountPath: WARM_MOUNT, subPath: use.key, readOnly: true },
       { name: "warm-copy-verify", mountPath: WARM_VERIFY_DIR, readOnly: true },
-      { ...o.targetVolume, mountPath: target },
+      ...(o.cargoOnly ? [] : [{ ...o.targetVolume, mountPath: target }]),
       { name: "work", mountPath: "/work" },
       { name: "work", mountPath: "/cache", subPath: "cache" },
       { name: o.tmpVolume, mountPath: "/tmp" },

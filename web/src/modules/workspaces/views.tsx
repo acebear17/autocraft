@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { AppWindowIcon, CameraIcon, CaretDownIcon, CaretRightIcon, CubeIcon, DownloadSimpleIcon, FileTextIcon, MagnifyingGlassIcon, PencilSimpleIcon, TerminalWindowIcon, type Icon } from "@phosphor-icons/react";
 import { useApi, usePagedQuery, useQuery } from "../../api/client";
-import type { WorkspaceCall, WorkspaceCallOutput, WorkspaceDetail, WorkspaceSession, WorkspaceState, WorkspaceSummary } from "../../api/types";
+import type { AgentBuildQueue, WorkspaceCall, WorkspaceCallOutput, WorkspaceDetail, WorkspaceSession, WorkspaceState, WorkspaceSummary } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { nowMs, span, when } from "../../lib/format";
 import { useNow } from "../../lib/useNow";
@@ -21,6 +21,8 @@ import { ItemRef } from "../../ui/molecules/ItemRef";
 import { Segmented } from "../../ui/molecules/Segmented";
 import { Page } from "../../ui/organisms/Page";
 import { useUrlState } from "../../lib/hooks";
+import { useUser } from "../../shell/UserContext";
+import { t } from "../../../../src/i18n/index.ts";
 
 const STATE_TONE: Record<WorkspaceState, Tone> = { requested: "neutral", starting: "accent", seeding: "accent", ready: "ok", parked: "neutral", ended: "neutral", failed: "bad" };
 const STATE_LABEL: Record<WorkspaceState, string> = { requested: "Requested", starting: "Starting", seeding: "Seeding", ready: "Ready", parked: "Parked", ended: "Ended", failed: "Failed" };
@@ -54,16 +56,90 @@ function WorkspaceRow({ w }: { w: WorkspaceSummary }) {
   );
 }
 
-function List() {
+// ---- agent build share ------------------------------------------------------------------------------
+
+const where = (e: { workspace: number | null; call: number | null }) =>
+  e.workspace !== null ? <Link to={`/workspaces/${e.workspace}`} className="code text-accent-ink hover:underline max-md:min-h-11">workspace {e.workspace}, command {e.call}</Link> : null;
+
+/** A limit with its number, marked when an operator set it for the viewer; the other is the instance setting. */
+const own = (n: number, what: string, override: boolean) => (override ? t("{n} {what} (an operator's limit for you)", { n, what }) : `${n} ${what}`);
+
+/**
+ * Who uses the agent build share: the slots in use of the total, each user's agent workspaces and builds running and waiting,
+ * and the builds in line, next first. Operators and maintainers only; other users' workspaces are named only to operators.
+ */
+function AgentBuilds() {
+  const q = useQuery<AgentBuildQueue>("workspaces:agent-builds", (a) => a.workspaces.agentBuilds());
+  const d = q.data;
+  return (
+    <Block title="Agent builds" aside={d && <span className="num">{d.slots.inUse} of {d.slots.total} slots in use, {d.slots.free} free</span>}>
+      <ErrorLine error={q.error?.message} />
+      {d && (
+        <div className="space-y-3 text-sm">
+          <p className="text-xs text-ink/60">
+            {t("Build commands of agents' workspaces run in at most {total} slots over all users and {perLogin} per user unless an operator set a limit for that user; more wait in a line that takes users in turn. The slots are not reserved: AutoCraft's own builds use the room agents leave.", { total: d.slots.total, perLogin: d.slots.perLogin })}
+            {" "}
+            {t("Your limits: {builds}, {workspaces}.", {
+              builds: own(d.limits.builds, t("build pods at once"), d.limits.buildsOverride),
+              workspaces: own(d.limits.workspaces, t("live workspaces"), d.limits.workspacesOverride),
+            })}
+          </p>
+          {d.logins.length > 0 ? (
+            <ul className="divide-y divide-line rounded border border-line" aria-label="Agent workspaces and builds by user">
+              {d.logins.map((u) => {
+                const ws = u.workspaces.reduce((a, w) => a + w.count, 0);
+                return (
+                  <li key={u.login} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2">
+                    <span className="code font-medium">{u.login}</span>
+                    <span className="text-xs text-ink/60">
+                      {ws} live workspace{ws === 1 ? "" : "s"}{u.workspaces.length > 0 && ` (${u.workspaces.map((w) => `${w.count} ${w.state}`).join(", ")})`}
+                    </span>
+                    <span className="ml-auto flex flex-wrap gap-1">
+                      <Badge tone={u.running > 0 ? "accent" : "neutral"}>{u.running} running</Badge>
+                      <Badge tone={u.waiting > 0 ? "warn" : "neutral"}>{u.waiting} waiting</Badge>
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="text-xs text-ink/60">No user has a live agent workspace or a build.</p>
+          )}
+          <div>
+            <h3 className="text-xs font-semibold text-ink/70">Line, next first</h3>
+            {d.line.length > 0 ? (
+              <ol className="mt-1 divide-y divide-line rounded border border-line">
+                {d.line.map((e) => (
+                  <li key={`${e.place}-${e.login}-${e.since}`} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-xs">
+                    <span className="num font-medium">{e.place}.</span>
+                    <span className="code">{e.login}</span>
+                    {where(e)}
+                    <span className="num ml-auto text-ink/55">waiting since <TimeAgo iso={e.since} /></span>
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <p className="mt-1 text-xs text-ink/60">Nobody waits for a slot.</p>
+            )}
+          </div>
+        </div>
+      )}
+    </Block>
+  );
+}
+
+/** The workspace list without its page frame. */
+export function WorkspacesList() {
   const { state: f, update } = useUrlState();
+  const staff = useUser().role !== "viewer";
   const which = f.show === "all" ? "all" : "live";
   const q = usePagedQuery(`workspaces:list:${which}`, (api, cursor) => api.workspaces.list({ state: which, cursor }), (p) => p.next);
   const rows = q.pages?.flatMap((p) => p.workspaces) ?? [];
   return (
-    <Page title="Workspaces">
-      <div className="mt-4 space-y-3">
+      <div className="space-y-3">
         <Segmented label="Show" value={which} onChange={(v) => update({ show: v === "all" ? "all" : null })} options={[{ value: "live", label: "Live" }, { value: "all", label: "All" }]} />
         <ErrorLine error={q.error?.message} />
+        {staff && <AgentBuilds />}
         <Block title="Workspaces" aside="newest first" flush>
           {rows.length > 0 && <ul className="divide-y divide-line">{rows.map((w) => <WorkspaceRow key={w.id} w={w} />)}</ul>}
           {!q.loading && rows.length === 0 && <EmptyState icon={CubeIcon}>{which === "live" ? "No workspace is live." : "No workspace yet."}</EmptyState>}
@@ -73,6 +149,15 @@ function List() {
             </div>
           )}
         </Block>
+      </div>
+  );
+}
+
+function List() {
+  return (
+    <Page title="Workspaces">
+      <div className="mt-4">
+        <WorkspacesList />
       </div>
     </Page>
   );
@@ -137,7 +222,12 @@ function CallRow({ c, wsId, imageUrl }: { c: WorkspaceCall; wsId: number; imageU
         </span>
         {canOpen && (open ? <CaretDownIcon className="mt-1 shrink-0 text-ink/45" aria-hidden /> : <CaretRightIcon className="mt-1 shrink-0 text-ink/45" aria-hidden />)}
       </button>
-      {c.images > 0 && (
+      {c.images > 0 && c.notKept && (
+        <p className="num mx-4 mb-2 ml-10 break-words text-xs text-ink/60 [overflow-wrap:anywhere]">
+          Screenshot not kept ({c.notKept.bytes.toLocaleString("en")} bytes, sha256 <span className="code">{c.notKept.sha256.slice(0, 12)}</span>){c.notKept.note ? `: ${c.notKept.note}` : ""}
+        </p>
+      )}
+      {c.images > 0 && !c.notKept && (
         <a href={imageUrl(wsId, c.id)} target="_blank" rel="noopener noreferrer" aria-label={`Open the screenshot of call ${c.id} full size`} className="mx-4 mb-2 ml-10 block w-fit max-w-full">
           <img src={imageUrl(wsId, c.id)} alt={`Screenshot of call ${c.id}`} loading="lazy" className={cn("rounded border border-line object-contain", open ? "max-h-[70vh]" : "max-h-40")} />
         </a>

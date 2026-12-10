@@ -1,26 +1,38 @@
-// Each user's "Interactive slots" for their user-local helpers, stored in `user_settings` under `interactive_slots`: the calls
-// all their helpers may hold on the interactive lane together (claimCall with `interactiveLane`). Only interactive calls
-// (INTERACTIVE_PROMPTS) use these slots, and interactive calls use no other slot. No row means the role's default.
-import { audit } from "../dash/audit.ts";
+// Each user's "Interactive slots" for their user-local helpers (runners user settings, `interactive_slots`): the calls all
+// their helpers may hold on the interactive lane together (claimCall with `interactiveLane`). Only calls on the interactive
+// lane (remote_calls.lane) use these slots, and they use no other slot. No row means the default: 1 for an operator and for a
+// shared runner (a user whose settings take everything: not Manual only, every repo, every task, every item), 0 for others. So the
+// chat router's reading (read.ts) finds a shared runner first, and the sender's own runner stays its fallback. Discord calls
+// (discord.*) run in the Interactive slots of any maintainer's or operator's Task Runner whose settings take them, a shared
+// runner's first (src/remote/calls.ts claimOrder); one whose data includes a private repo needs write permission on it
+// (enqueueCall), as every other call.
 import type { Db } from "../db/index.ts";
-import { excluded } from "../db/kx.ts";
+import { INTERACTIVE_SLOTS_MAX, laneOf, loadUserSettings, saveUserSettings, type UserSettings } from "../data/runners/index.ts";
 
+export { INTERACTIVE_SLOTS_MAX };
 export const INTERACTIVE_SLOTS_KEY = "interactive_slots";
-export const INTERACTIVE_SLOTS_MAX = 4;
-/** Prompt id prefixes of calls a person waits for; each is withdrawn after a few seconds without a taker, so it takes only a free interactive slot. */
-export const INTERACTIVE_PROMPTS: readonly string[] = ["discord."];
 /** The first helper version that runs the interactive lane; older ones are offered interactive calls in their ordinary claims. */
 export const INTERACTIVE_HELPER = "1.4.0";
-export const interactive = (r: { prompt_id: string }): boolean => INTERACTIVE_PROMPTS.some((p) => r.prompt_id.startsWith(p));
+/** Whether a call runs on the interactive lane. */
+export const interactive = (r: { lane: string | null; prompt_id: string }): boolean => laneOf(r) === "interactive";
 
-/** The slots of a stored value (undefined: no row): the role's default, 1 for an operator and 0 for others. */
-export function interactiveSlotsOf(value: string | undefined, role: string): number {
-  const n = value !== undefined ? Number(value) : NaN;
-  return Number.isInteger(n) && n >= 0 && n <= INTERACTIVE_SLOTS_MAX ? n : role === "operator" ? 1 : 0;
-}
+/** The settings that make a user's runners shared runners: they take everything. */
+export type SharedSettings = Pick<UserSettings, "manualOnly" | "repos" | "skipTasks" | "taskItems">;
+/** Whether the settings take everything: not Manual only, every repo, every task and every item. */
+export const takesEverything = (s: SharedSettings): boolean => !s.manualOnly && !s.repos.length && !s.skipTasks.length && s.taskItems === "all";
+
+/** The slots of loaded settings: the stored number, else 1 for an operator or a shared runner and 0 for others. */
+export const slotsOf = (s: SharedSettings & Pick<UserSettings, "interactiveSlots">, role: string): number =>
+  s.interactiveSlots ?? (role === "operator" || takesEverything(s) ? 1 : 0);
+
+/**
+ * The slots that take other people's questions (a read-only `do`, src/runner/core-route.ts): the stored number, else 1 for a shared
+ * runner. An operator's default slot serves Discord calls alone.
+ */
+export const questionSlotsOf = (s: SharedSettings & Pick<UserSettings, "interactiveSlots">): number => s.interactiveSlots ?? (takesEverything(s) ? 1 : 0);
 
 export async function userInteractiveSlots(db: Db, login: string, role: string): Promise<number> {
-  return interactiveSlotsOf((await db.get(db.k.selectFrom("main.user_settings").select("value").where("login", "=", login).where("key", "=", INTERACTIVE_SLOTS_KEY)))?.value, role);
+  return slotsOf((await loadUserSettings(db, [login])).get(login.toLowerCase())!, role);
 }
 
 /** A count from a request body, checked: a whole number from 0 to INTERACTIVE_SLOTS_MAX; throws with the reason for a bad one. */
@@ -31,9 +43,5 @@ export function parseInteractiveSlots(raw: unknown): number {
 
 /** Stores the user's slots; a change is audited. */
 export async function setUserInteractiveSlots(db: Db, login: string, role: string, slots: number): Promise<number> {
-  const was = await userInteractiveSlots(db, login, role);
-  await db.run(db.k.insertInto("main.user_settings").values({ login, key: INTERACTIVE_SLOTS_KEY, value: String(slots), updated_at: new Date().toISOString() })
-    .onConflict((oc) => oc.columns(["login", "key"]).doUpdateSet(excluded(["value", "updated_at"]))));
-  if (was !== slots) await audit(db, login, "interactive-slots", login, { interactiveSlots: slots, was });
-  return slots;
+  return slotsOf(await saveUserSettings(db, login, { interactiveSlots: slots }, login), role);
 }

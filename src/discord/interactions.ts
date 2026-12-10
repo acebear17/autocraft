@@ -5,21 +5,40 @@
 // registered when the bot sees a guild.
 import { createHash } from "node:crypto";
 import type { CommandDef, DiscordRest, EditBody } from "./rest.ts";
+import { messageText } from "./refs.ts";
 
 /** A submitted modal's components: action rows hold `components`; a Label (type 18) holds one `component`. A select gives `values`, a text input `value`. */
 export type ModalComponent = { type?: number; custom_id?: string; value?: string; values?: string[]; component?: ModalComponent; components?: ModalComponent[] };
 
+/** A file of a submitted File Upload (type 19), from the interaction's `data.resolved.attachments`. */
+export type DiscordAttachment = { id: string; filename: string; url: string; content_type?: string; size: number };
+
 export type DiscordUser = { id: string; username?: string; global_name?: string | null };
+
+/** An option of a command: a subcommand group (type 2) holds subcommands (type 1), which hold the values. */
+export type InteractionOption = { name: string; type: number; value?: unknown; focused?: boolean; options?: InteractionOption[] };
+
+/**
+ * The key of an invoked command ("autocraft runner connect" for a subcommand of a group, "autocraft search" for a subcommand) and
+ * the options its handler reads.
+ */
+function invoked(i: Interaction): { key: string; sub: InteractionOption | undefined; opts: InteractionOption[] } {
+  const group = i.data?.options?.find((o) => o.type === 2);
+  const sub = (group?.options ?? i.data?.options)?.find((o) => o.type === 1);
+  const name = i.data?.name ?? "";
+  const key = group && sub ? `${name} ${group.name} ${sub.name}` : sub ? `${name} ${sub.name}` : name;
+  return { key, sub, opts: sub?.options ?? i.data?.options ?? [] };
+}
 
 export type Interaction = {
   id: string; token: string; type: number; application_id?: string; guild_id?: string; channel_id?: string;
-  member?: { nick?: string | null; user?: DiscordUser }; user?: DiscordUser;
+  member?: { nick?: string | null; user?: DiscordUser; roles?: string[] }; user?: DiscordUser;
   data?: {
     name?: string; type?: number; custom_id?: string; target_id?: string;
     values?: string[];
     components?: ModalComponent[];
-    options?: { name: string; type: number; value?: unknown; focused?: boolean; options?: { name: string; type: number; value?: unknown; focused?: boolean }[] }[];
-    resolved?: { messages?: Record<string, { content?: string }> };
+    options?: InteractionOption[];
+    resolved?: { messages?: Record<string, { content?: string; message_snapshots?: { message?: { content?: string } }[] }>; attachments?: Record<string, DiscordAttachment> };
   };
 };
 
@@ -39,6 +58,8 @@ export type Call = {
   edit(body: EditBody): Promise<void>;
   /** The values of a submitted modal, by custom_id: the text of an input, or the first chosen value of a select. */
   fields(): Record<string, string>;
+  /** The files of each File Upload of a submitted modal, by custom_id, resolved from the attachment ids it gives. */
+  files(): Record<string, DiscordAttachment[]>;
   /** The chosen values of a select menu that was used in a message. */
   values(): string[];
   /** For handlers added with `immediate`: acknowledges a select or button without changing the message. */
@@ -64,6 +85,7 @@ type Entry = { handler: Handler; ephemeral: boolean; immediate: boolean };
 type EntryOpts = { ephemeral?: boolean; immediate?: boolean };
 
 export type Choice = { name: string; value: string };
+const FILE_UPLOAD = 19;
 const COMMAND = 2, COMPONENT = 3, AUTOCOMPLETE = 4, MODAL_SUBMIT = 5, MESSAGE_COMMAND = 3;
 
 export class Interactions {
@@ -139,17 +161,18 @@ export class Interactions {
       return this.#components.get(id.split(":")[0]!);
     }
     if (i.type !== COMMAND) return undefined;
-    const sub = i.data?.options?.find((o) => o.type === 1);
-    return this.#commands.get(sub ? `${i.data?.name} ${sub.name}` : (i.data?.name ?? ""));
+    const { key, sub } = invoked(i);
+    // A subcommand with an `action` choice (autocraft account) is registered per action: "autocraft account link".
+    const action = sub?.options?.find((o) => o.name === "action")?.value;
+    return (typeof action === "string" ? this.#commands.get(`${key} ${action}`) : undefined) ?? this.#commands.get(key);
   }
 
   async #complete(i: Interaction): Promise<void> {
-    const sub = i.data?.options?.find((o) => o.type === 1);
-    const find = this.#completers.get(sub ? `${i.data?.name} ${sub.name}` : (i.data?.name ?? ""));
+    const { key, opts } = invoked(i);
+    const find = this.#completers.get(key);
     if (!find) return;
     try {
-      const opts = sub?.options ?? i.data?.options ?? [];
-      const call = { interaction: i, userId: i.member?.user?.id ?? i.user?.id ?? null, userName: null, option: () => undefined, targetText: () => undefined, edit: async () => {}, fields: () => ({}), values: () => [], ack: async () => {}, showModal: async () => {}, reply: async () => {}, defer: async () => {},
+      const call = { interaction: i, userId: i.member?.user?.id ?? i.user?.id ?? null, userName: null, option: () => undefined, targetText: () => undefined, edit: async () => {}, fields: () => ({}), files: () => ({}), values: () => [], ack: async () => {}, showModal: async () => {}, reply: async () => {}, defer: async () => {},
         focused: () => { const o = opts.find((x) => x.focused); return o ? { name: o.name, value: typeof o.value === "string" ? o.value : "" } : undefined; } } as Call;
       await this.#rest.interactionCallback(i.id, i.token, 8, { choices: (await find(call)).slice(0, 25) });
     } catch (e) {
@@ -175,17 +198,21 @@ export class Interactions {
         await this.#rest.interactionCallback(i.id, i.token, 5, { ephemeral: entry.ephemeral });
         answered = true;
       }
-      const sub = i.data?.options?.find((o) => o.type === 1);
-      const opts = sub?.options ?? i.data?.options ?? [];
+      const { opts } = invoked(i);
       const call: Call = {
         interaction: i,
         userId: i.member?.user?.id ?? i.user?.id ?? null,
         userName: nameOf(i),
         option: (name) => { const v = opts.find((o) => o.name === name)?.value; return typeof v === "string" ? v : undefined; },
         focused: () => { const o = opts.find((x) => x.focused); return o ? { name: o.name, value: typeof o.value === "string" ? o.value : "" } : undefined; },
-        targetText: () => (i.data?.type === MESSAGE_COMMAND && i.data.target_id ? i.data.resolved?.messages?.[i.data.target_id]?.content : undefined),
+        targetText: () => {
+          const t = i.data?.type === MESSAGE_COMMAND && i.data.target_id ? i.data.resolved?.messages?.[i.data.target_id] : undefined;
+          return t ? messageText(t) : undefined;
+        },
         edit: (body) => this.#rest.editInteractionResponse(appId, i.token, body),
         fields: () => Object.fromEntries((i.data?.components ?? []).flatMap((r) => (r.component ? [r.component] : (r.components ?? []))).filter((c) => c.custom_id).map((c) => [c.custom_id!, c.value ?? c.values?.[0] ?? ""])),
+        files: () => Object.fromEntries((i.data?.components ?? []).flatMap((r) => (r.component ? [r.component] : (r.components ?? []))).filter((c) => c.type === FILE_UPLOAD && c.custom_id)
+          .map((c) => [c.custom_id!, (c.values ?? []).flatMap((id) => { const a = i.data?.resolved?.attachments?.[id]; return a ? [a] : []; })])),
         values: () => i.data?.values ?? [],
         ack: async () => { answered = true; await this.#rest.interactionCallback(i.id, i.token, 6); },
         showModal: async (m) => { answered = true; await this.#rest.interactionCallback(i.id, i.token, 9, m); },

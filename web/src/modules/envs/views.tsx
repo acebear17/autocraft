@@ -5,7 +5,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { Dialog } from "radix-ui";
 import { CheckIcon, CopyIcon, DownloadSimpleIcon, PencilSimpleIcon, PlusIcon, XIcon } from "@phosphor-icons/react";
 import { useApi, usePagedQuery, useQuery } from "../../api/client";
-import type { BuildEnv, EnvTask, BuildSummary, BuildTask, BuildTaskDetail, Capabilities, EnvKind, Requires, TaskBatch, TaskFilter, TaskState } from "../../api/types";
+import type { BuildEnv, EnvTask, BuildTask, BuildTaskDetail, Capabilities, EnvKind, Requires, TaskBatch, TaskFilter, TaskState } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { memSize, nowMs, num, span, eventTime } from "../../lib/format";
 import { TimeAgo } from "../../ui/atoms/TimeAgo";
@@ -126,15 +126,13 @@ function EditEnv({ e, onDone }: { e: BuildEnv; onDone: () => void }) {
   );
 }
 
-const currentStep = (plan: { name: string }[], results: { step: string }[]) => plan.find((s) => !results.some((r) => r.step === s.name))?.name ?? null;
-
 function EnvTaskLine({ t }: { t: EnvTask }) {
   const ms = Math.max(0, nowMs() - Date.parse(t.startedAt));
   return (
     <li>
       <Link to={`/envs/${t.id}`} className="block min-w-0 break-words py-0.5 text-xs hover:underline max-md:py-2">
         <span className="code">{t.repo.split("/").pop()}{t.number !== null && `#${t.number}`}</span>
-        <span className="text-ink/60"> · {t.step}{t.current && ` · ${t.current}`} · <span className="num whitespace-nowrap">{span(ms)}</span></span>
+        <span className="text-ink/60"> · {t.step}{t.runningSteps.length > 0 && ` · ${t.runningSteps.join(", ")}`} · <span className="num whitespace-nowrap">{span(ms)}</span></span>
       </Link>
     </li>
   );
@@ -287,7 +285,7 @@ function AddEnv({ onDone }: { onDone: () => void }) {
 // "Online" ages out of last_seen_at with no database write, so the list also refreshes on a timer.
 const useEnvs = () => useQuery<BuildEnv[]>("envs", (a) => a.envs.list(), { pollMs: 30_000 });
 
-function EnvsPanel() {
+export function EnvsPanel() {
   const q = useEnvs();
   const operator = useUser().role === "operator";
   const [adding, setAdding] = useState(false);
@@ -407,7 +405,7 @@ function Filters({ f, update }: { f: Record<string, string | undefined>; update:
   );
 }
 
-function Tasks({ selected }: { selected?: number }) {
+export function Tasks({ selected }: { selected?: number }) {
   const { state: f, update } = useUrlState();
   const t = useTasks({ state: f.state as TaskFilter["state"], env: f.env, repo: f.repo, limit: 50 });
   useNow(t.rows.some((r) => ACTIVE.includes(r.state)) ? 1000 : undefined);
@@ -471,7 +469,6 @@ function DetailBody({ id }: { id: number }) {
   const t = q.data;
   if (!t) return <div className="p-4">{q.error ? <ErrorLine error={q.error.message} /> : <span className="text-sm text-ink/50">Loading.</span>}</div>;
   const active = ACTIVE.includes(t.state);
-  const now = t.state === "running" || t.state === "claimed" ? currentStep(t.plan, t.results) : null;
   return (
     <div className="flex flex-col gap-3 p-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -494,12 +491,12 @@ function DetailBody({ id }: { id: number }) {
             {/* The commit exists only on the fork the branch was pushed to; without it there is no link. */}
             <dd className="min-w-0 break-all"><CommitLink href={t.batch.fork ? gh(`${t.batch.fork}/commit/${t.batch.commitSha}`) : null} sha={t.batch.commitSha} className="text-xs" /></dd>
             <dt className="text-ink/55">Base</dt>
-            <dd className="min-w-0 break-all"><CommitLink href={gh(`${repoSlug(t.repo)}/commit/${t.batch.baseSha}`)} sha={t.batch.baseSha} className="text-xs" /></dd>
+            <dd className="min-w-0 break-all"><CommitLink href={repoSlug(t.repo) === null ? null : gh(`${repoSlug(t.repo)!}/commit/${t.batch.baseSha}`)} sha={t.batch.baseSha} className="text-xs" /></dd>
           </>
         ) : t.baseline ? (
           <>
             <dt className="text-ink/55">Source</dt>
-            <dd className="min-w-0 break-all"><span className="font-medium">Baseline build</span> of <span className="code">{t.baseline.branch ?? t.repo}</span> at <CommitLink href={gh(`storytold/${t.repo}/commit/${t.headSha}`)} sha={t.headSha} className="text-xs" /></dd>
+            <dd className="min-w-0 break-all"><span className="font-medium">Baseline build</span> of <span className="code">{t.baseline.branch ?? t.repo}</span> at <CommitLink href={repoSlug(t.repo) === null ? null : gh(`${repoSlug(t.repo)!}/commit/${t.headSha}`)} sha={t.headSha} className="text-xs" /></dd>
           </>
         ) : (
           <>
@@ -523,7 +520,9 @@ function DetailBody({ id }: { id: number }) {
           <>
             <dt className="text-ink/55">CI parity</dt>
             <dd className="text-xs">
-              {t.sandbox.packages.length} packages; craft-fonts <span className="code">{t.sandbox.craftFontsRef?.slice(0, 12) ?? "none"}</span>; craft-i18n <span className="code">{t.sandbox.craftI18nRev?.slice(0, 12) ?? "none"}</span>
+              {t.sandbox.packages.length} packages{t.sandbox.checkouts.map((c) => (
+                <span key={c.repo}>; {c.repo} <span className="code">{c.ref?.slice(0, 12) ?? "none"}</span></span>
+              ))}
             </dd>
           </>
         )}
@@ -551,7 +550,7 @@ function DetailBody({ id }: { id: number }) {
                   <span className="num ml-auto text-xs text-ink/60">
                     {r ? `${r.timedOut ? "timed out" : `exit ${r.exitCode ?? "–"}`} · ${span(r.durationMs)}`.replace("<1 m", `${(r.durationMs / 1000).toFixed(1)} s`) + (r.peakMemBytes !== undefined ? ` · peak ${memSize(r.peakMemBytes)}` : "") + (r.oomKilled ? " · out of memory" : "") : `limit ${s.timeoutSec} s`}
                   </span>
-                  {!r && now === s.name && <Badge tone="accent">Running now</Badge>}
+                  {!r && t.runningSteps.includes(s.name) && <Badge tone="accent">Running now</Badge>}
                   {r && <Badge tone={r.exitCode === 0 && !r.timedOut ? "ok" : "bad"}>{r.exitCode === 0 && !r.timedOut ? "Passed" : "Failed"}</Badge>}
                 </div>
                 <code className="code mt-0.5 block break-all text-xs text-ink/60">{s.cmd.join(" ")}</code>
@@ -665,31 +664,3 @@ export function PhoneEnvs(props: ViewProps) {
 }
 
 /** Queued and running tasks and free slots in the Verify stage's panel (slot flow.panel). */
-export function FlowVerify({ params }: ViewProps) {
-  const q = useQuery<BuildSummary>("build-summary", (a) => a.tasks.summary(), { pollMs: 30_000 });
-  if (params.node !== "verify") return null;
-  const s = q.data;
-  return (
-    <section className="border-t border-line px-4 py-3">
-      <div className="mb-1.5 flex flex-wrap items-baseline gap-x-2">
-        <h3 className="text-xs font-semibold text-ink/60">Build environments</h3>
-        <Link to="/envs" className="ml-auto text-xs text-accent-ink hover:underline">
-          Build environments page
-        </Link>
-      </div>
-      <ErrorLine error={q.error?.message} />
-      {s && (
-        <dl className="num grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-sm">
-          <dt className="text-ink/55">Queued</dt>
-          <dd>{num(s.queued)} tasks</dd>
-          <dt className="text-ink/55">Running</dt>
-          <dd>{num(s.running)} tasks</dd>
-          <dt className="text-ink/55">Free slots</dt>
-          <dd>{s.online === 0 ? "no environment is online" : `${num(s.free)} of ${num(s.slots)} on ${s.online} online`}</dd>
-        </dl>
-      )}
-      <p className="mt-2 text-xs text-ink/50">Verify itself is planned; no step queues tasks yet.</p>
-    </section>
-  );
-}
-

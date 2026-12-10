@@ -12,7 +12,7 @@ type Step = { label: string; alts: Alt[] };
 /** A Task Runner's setup, one command per step (or one per alternative); `origin` is this dashboard. The same for everyone, always. */
 const steps = (origin: string): Step[] => [
   // `setup` asks before installing what is missing (bubblewrap, git, tar, the AppArmor rule, Claude Code), then logs in.
-  { label: "Install and set up, then approve the code here", alts: [{ key: "", label: "", text: `mkdir -p ~/.local/bin && curl -fsSL ${origin}/worker/autocraft.mjs -o ~/.local/bin/autocraft && chmod +x ~/.local/bin/autocraft && ~/.local/bin/autocraft setup ${origin}` }] },
+  { label: "Install and set up, then approve the code here", alts: [{ key: "", label: "", text: `mkdir -p ~/.local/bin && curl -fsSL ${origin}/mcp/autocraft.mjs -o ~/.local/bin/autocraft && chmod +x ~/.local/bin/autocraft && ~/.local/bin/autocraft setup ${origin}` }] },
   {
     label: "Harness, if setup did not pick one",
     alts: [

@@ -58,9 +58,9 @@ export function collect(rig) {
   const outcomes = leaseOutcomes(rig);
   m.acceptedTwice = [...outcomes].filter(([, o]) => o.filter((x) => x === "submitted").length > 1).map(([call, o]) => ({ call, outcomes: o }));
   m.rerunOutcomes = m.duplicateRuns.map((d) => ({ call: d.call, outcomes: outcomes.get(d.call) ?? [] }));
-  // The cool-off is per login: the audit target is the login cooled off.
-  m.cooloffs = db.prepare("SELECT at, target FROM main.audit WHERE action = 'remote-cooloff' ORDER BY at").all().map((r) => ({ at: r.at, login: String(r.target) }));
-  m.cooloffHelpers = [...new Set(m.cooloffs.flatMap((c) => rig.helpers.flatMap((h, i) => (h && h.login.toLowerCase() === c.login.toLowerCase() ? [i + 1] : []))))];
+  // The cool-off is per Task Runner credential: the audit details name the credential cooled off.
+  m.cooloffs = db.prepare("SELECT at, json_extract(details, '$.tokenId') AS token FROM main.audit WHERE action = 'remote-cooloff' ORDER BY at").all().map((r) => ({ at: r.at, tokenId: Number(r.token) }));
+  m.cooloffHelpers = [...new Set(m.cooloffs.flatMap((c) => rig.helpers.flatMap((h, i) => (h && h.tokenId === c.tokenId ? [i + 1] : []))))];
   m.requeues = db.prepare("SELECT COUNT(*) AS n FROM main.remote_calls WHERE attempt > 1").get().n;
   const reqs = readFileSync(rig.proxyLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   const clean = reqs.filter((r) => r.upMs !== undefined && r.status > 0 && !/-after$|^upstream/.test(r.fault) && r.fault !== "reset-after");

@@ -8,13 +8,14 @@
 // Loading never blocks a request: it runs in chunks between event-loop turns.
 // The first load is awaited by the request that needs it (`ready`); after that
 // the index serves what it has while rows added past the last rowid seen are
-// read in. A rewritten row is replaced (embedItems, kx.replaceRow) and so gets a rowid above every other: it is read
+// read in. A rewritten row is replaced (saveEmbeddings) and so gets a rowid above every other: it is read
 // again and overwrites its slot. Deleted rows and changed tracked repos need a
 // rebuild, done on the side and swapped in when complete; a rebuild also runs
 // every REBUILD_MS to drop vectors of deleted rows.
+import { apart } from "../apart.ts";
 import type { Embedder } from "./model.ts";
 import type { Db } from "../db/index.ts";
-import * as kx from "../db/kx.ts";
+import { embeddingIndexMark, streamEmbeddings } from "../data/triage/index.ts";
 
 export type Hit = { repo: string; number: number; score: number };
 
@@ -103,22 +104,23 @@ export class VectorIndex {
     const now = Date.now();
     if (this.store && now - this.checked < CHECK_MS) return;
     this.checked = now;
-    const s = (await db.get(db.k.selectNoFrom((eb) => [
-      eb.selectFrom("main.item_embeddings").select(eb.fn.countAll<number>().as("n")).as("n"),
-      eb.selectFrom("main.item_embeddings").select(eb.fn.max<number | null>(kx.rowid("main.item_embeddings")).as("m")).as("m"),
-      eb.selectFrom("main.tracked_repos").select(kx.groupConcat(db, "name", ",", "name").as("t")).as("t"),
-    ]).$narrowType<{ n: number }>()))!;
-    const tracked = s.t ?? "";
+    const s = await embeddingIndexMark(db);
+    const tracked = s.tracked;
     const cur = this.store;
-    const rebuild = !cur || cur.tracked !== tracked || s.n < this.tableRows || now - cur.builtAt > REBUILD_MS;
-    if (!rebuild && (s.m ?? 0) <= cur.lastRowid) {
-      this.tableRows = s.n;
+    const rebuild = !cur || cur.tracked !== tracked || s.rows < this.tableRows || now - cur.builtAt > REBUILD_MS;
+    if (!rebuild && (s.maxRowid ?? 0) <= cur.lastRowid) {
+      this.tableRows = s.rows;
       return;
     }
     this.loading = true;
-    this.job = this.load(db, rebuild ? null : cur, tracked, s.n).catch((e) => {
+    this.job = apart(() => this.load(db, rebuild ? null : cur, tracked, s.rows)).catch((e) => {
       console.error(`vector index: ${(e as Error).message}`);
     });
+  }
+
+  /** Whether the loaded index holds a vector of an item of `repo`. */
+  hasRepo(repo: string): boolean {
+    return this.store?.keys.some((k) => k.repo === repo) ?? false;
   }
 
   /** Resolves once the first load finished (at once when the index has vectors). */
@@ -130,17 +132,9 @@ export class VectorIndex {
   private async load(db: Db, into: Store | null, tracked: string, tableRows: number): Promise<void> {
     // A full rebuild fills a new store, swapped in at the end; an incremental load writes into the live one.
     const s = into ?? newStore(this.embedder.dim, Math.max(1024, Math.ceil(tableRows * 1.2)), tracked);
-    const next = (after: number) => db.k.selectFrom("main.item_embeddings")
-      .select([kx.rowid("main.item_embeddings").as("rid"), "repo", "number", "vec"])
-      .where((eb) => eb.and([
-        eb(kx.rowid("main.item_embeddings"), ">", after),
-        eb("model", "=", this.embedder.id),
-        eb("repo", "in", eb.selectFrom("main.tracked_repos").select("name")),
-      ]))
-      .orderBy(kx.rowid("main.item_embeddings")).limit(CHUNK);
     try {
       for (;;) {
-        const rows = await db.all(next(s.lastRowid));
+        const rows = await streamEmbeddings(db, this.embedder.id, s.lastRowid, CHUNK);
         for (const r of rows) put(s, r.repo, r.number, r.vec);
         if (rows.length) s.lastRowid = rows[rows.length - 1]!.rid;
         if (rows.length < CHUNK) break;
@@ -164,11 +158,12 @@ export class VectorIndex {
     return out;
   }
 
-  // The `limit` items closest to `q`, best first, leaving out `skip` ("repo#n"); with `repo`, only items of that repo.
-  async nearest(db: Db, q: Float32Array, limit: number, skip?: string, repo?: string): Promise<Hit[]> {
+  // The `limit` items closest to `q`, best first, leaving out `skip` ("repo#n"); with `repo`, only items of that repo, or of one of the repos of a set.
+  async nearest(db: Db, q: Float32Array, limit: number, skip?: string, repo?: string | ReadonlySet<string>): Promise<Hit[]> {
     await this.refresh(db);
     const s = this.store;
     if (!s) return [];
+    const only = typeof repo === "string" ? new Set([repo]) : repo;
     const dim = s.dim;
     const v = s.q;
     const skipAt = skip === undefined ? -1 : (s.at.get(skip) ?? -1);
@@ -178,7 +173,7 @@ export class VectorIndex {
     const topS: number[] = [];
     let floor = -Infinity;
     for (let i = 0, off = 0; i < n; i++, off += dim) {
-      if (i === skipAt || (repo !== undefined && s.keys[i]!.repo !== repo)) continue;
+      if (i === skipAt || (only !== undefined && !only.has(s.keys[i]!.repo))) continue;
       let dot = 0;
       for (let d = 0; d < dim; d++) dot += v[off + d]! * q[d]!;
       const sc = dot * s.scale[i]!;

@@ -18,7 +18,6 @@ test("a SQLite database copied to Postgres and back verifies equal; a changed ro
   s.exec(`INSERT INTO items (repo, number, kind, state, title, body) VALUES ('a/b', 1, 'pr', 'OPEN', 'Fix the parser', 'It crashed on "quotes"'), ('a/b', 2, 'issue', 'CLOSED', 'Crash', NULL);
     INSERT INTO stages (repo, number, stage, at) VALUES ('a/b', 1, 'reviewed', '2026-01-01T00:00:00Z'), ('a/b', 1, 'take', '2026-01-02T00:00:00Z');
     DELETE FROM stages WHERE stage = 'reviewed';
-    INSERT INTO decisions (id, kind, items, question, options, asked_at) VALUES ('d1', 'merge', '[{"repo":"a/b","number":1},{"repo":"a/b","number":2}]', 'Merge?', '[]', '2026-01-03T00:00:00Z');
     INSERT INTO jobs (step, params, requested_by, requested_at, state, repo) VALUES ('sync', '{}', 'cli', 'x', 'done', 'c/d');
     DELETE FROM ever_tracked_repos WHERE name = 'c/d';
     INSERT INTO agent_runs (id, step, stage, prompt_id, prompt_version, provider, model, state, started_at) VALUES (7, 's', 1, 'p', '1', 'claude', 'm', 'done', 'x'), (9, 's', 1, 'p', '1', 'claude', 'm', 'done', 'x');
@@ -35,7 +34,7 @@ test("a SQLite database copied to Postgres and back verifies equal; a changed ro
   s.prepare("INSERT INTO item_embeddings (repo, number, model, hash, vec, at) VALUES ('a/b', 1, 'm', 'h', ?, 'x')").run(new Uint8Array([1, 2, 3, 255]));
   s.close();
 
-  const pg = await testDatabase("", "postgres");
+  const pg = await testDatabase("", "postgres", { empty: true });
   const back = join(SCRATCH, "copy-back.db");
   try {
     // A table of a retired feature that SQLite kept: refused unless left out on purpose.
@@ -60,9 +59,10 @@ test("a SQLite database copied to Postgres and back verifies equal; a changed ro
 
     const db = await pg.open();
     // Copied rows fired no triggers (verify saw ever_tracked_repos without c/d); the triggers work after the copy.
-    await db.prepare("INSERT INTO decisions (id, kind, items, question, options, asked_at) VALUES ('d2', 'merge', '[{\"repo\":\"e/f\",\"number\":3}]', 'Merge?', '[]', 'x')").run();
-    assert.ok(await db.prepare("SELECT 1 FROM decision_items WHERE decision_id = 'd2'").get());
-    await db.prepare("DELETE FROM decisions WHERE id = 'd2'").run();
+    const job = (await db.prepare("INSERT INTO jobs (step, params, requested_by, requested_at, state, repo) VALUES ('sync', '{}', 'cli', 'x', 'done', 'e/f') RETURNING id").get()) as { id: number };
+    assert.ok(await db.prepare("SELECT 1 FROM ever_tracked_repos WHERE name = 'e/f'").get());
+    await db.prepare("DELETE FROM jobs WHERE id = ?").run(job.id);
+    await db.prepare("DELETE FROM ever_tracked_repos WHERE name = 'e/f'").run();
     // Keys continue past the source's counter, not just past the copied rows.
     const next = (await db.prepare("INSERT INTO agent_runs (step, stage, prompt_id, prompt_version, provider, model, state, started_at) VALUES ('s', 1, 'p', '1', 'claude', 'm', 'done', 'x') RETURNING id").get()) as { id: number };
     assert.ok(next.id > 9, `next agent_runs id ${next.id} is past the deleted 9`);

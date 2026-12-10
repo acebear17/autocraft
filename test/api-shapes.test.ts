@@ -4,17 +4,19 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import type { AccessOverview, BatchList, CostReport, Flow, Item, MainCi, PipelineState, Progress, PromptsReport, QueuePage, User, WorkList } from "../web/src/api/types.ts";
-import type { ItemPageData } from "../src/dash/api/item-page.ts";
+import type { AccessOverview, MainCi, PipelineState, Progress, PromptsReport, User } from "../web/src/api/types.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
-import { tmpdir, world } from "./world-db.ts";
+import { T0, tmpdir, world } from "./world-db.ts";
 
 const keys = <T>() => (...k: (keyof T & string)[]): string[] => k;
 
-const w = await (await (await (await (await (await (await (await world()).repo()).pr(1)).review(1)).verified(1)).premerge(1, "clean")).pr(2, { ci: "failure" })).issue(3);
+const w = await (await (await (await world()).repo()).pr(1)).pr(2, { ci: "failure" });
+await w.issue(3);
+// PR 1 is under review in the item core.
+await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, goal, started_by, started_at, started_via, updated_at) VALUES ('app', 1, 'pr', 'working', 'review', 'op', ?, 'test', ?)").run(T0, T0);
 await w.db.prepare("INSERT INTO security_scans (id, repo, state, started_by, started_at) VALUES (900, 'app', 'done', 'op', '2026-01-01T00:00:00Z')").run();
 await w.db.prepare(`INSERT INTO security_findings (repo, number, scan_id, area, title, severity, urgent, state, refs, reach, impact, fingerprint, fix_attempts, last_failure, created_at, updated_at)
   VALUES ('app', 1, 900, 'a', 't', 'high', 0, 'new', '[]', 'r', 'i', 'fp1', 1, 'the test passes without the fix', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
@@ -35,35 +37,17 @@ async function get(path: string): Promise<{ status: number; json: unknown }> {
 /** [path, fields of the object, or of the first row of the array]. */
 const OBJECTS: [string, string[]][] = [
   ["/api/me", keys<User>()("login", "role", "writeRepos")],
-  ["/api/progress", keys<Progress>()("funnel", "repos", "decisionsOpen", "mainCi")],
-  ["/api/items/app/1", keys<Item>()("repo", "number", "title", "state", "author", "additions", "deletions", "ci", "mergeable", "classifications", "reviews", "premerge", "stages", "queue")],
-  ["/api/security/findings", ["groups"]],
-  ["/api/security/findings/app/1/page", ["finding", "decision", "choices", "status", "attempts", "rounds", "history", "costUsd"]],
-  ["/api/items/app/1/page", keys<ItemPageData>()("repo", "number", "kind", "state", "title", "author", "stamp", "header", "status", "costUsd", "reviews", "timeline", "github")],
-  ["/api/items", ["total", "byStatus", "rows"]],
-  ["/api/queue/page", keys<QueuePage>()("tab", "repos", "counts", "rows", "mergeRows", "batches", "total", "next")],
-  ["/api/queue", ["rows", "counts", "total", "next"]],
-  ["/api/queue/batches", keys<BatchList>()("batches", "total", "next")],
-  ["/api/decisions", ["decisions", "total", "byKind", "next"]],
+  ["/api/progress", keys<Progress>()("funnel", "repos", "mainCi")],
   ["/api/pipeline", ["stages", "steps", "runner", "sync", "counts"]],
-  ["/api/pipeline/state", keys<PipelineState>()("enabled", "changedBy", "limits", "pilot")],
+  ["/api/pipeline/state", keys<PipelineState>()("enabled", "changedBy", "limits")],
   ["/api/pipeline/jobs", ["jobs", "total"]],
-  ["/api/flow", keys<Flow>()("repo", "nodes", "edges")],
-  ["/api/work", keys<WorkList>()("rows", "total", "next")],
-  ["/api/cost", keys<CostReport>()("runs", "total", "stages", "repos", "series")],
-  ["/api/agents", ["runs", "nextCursor"]],
-  ["/api/rates", ["window", "bucket", "stages", "accounts"]],
   ["/api/prompts", keys<PromptsReport>()("commit", "prompts")],
   ["/api/main-ci", keys<MainCi>()("summary", "repos")],
   ["/api/tasks", ["tasks", "next"]],
   ["/api/access", keys<AccessOverview>()("entries", "sessions")],
   ["/api/audit", ["entries", "total", "actions"]],
   ["/api/contributors", ["rule", "total", "byTier", "contributors"]],
-  ["/api/classifiers", ["runs", "run", "overall", "confusion"]],
-  ["/api/build/summary", ["queued", "running", "slots", "free", "online"]],
-  ["/api/repos/all", ["name", "tracked", "openPrs", "openIssues", "pipeline", "merging", "pushing", "commenting"]],
-  ["/api/home", ["needs", "problems", "phases", "running", "progress", "done"]],
-  ["/api/items/status", ["rows", "byPhase", "total", "nextCursor"]],
+  ["/api/repos/all", ["name", "tracked", "openPrs", "openIssues", "on", "canSwitch", "mainFixing"]],
   ["/api/search?q=PR", ["repo", "number", "kind", "title", "state"]],
 ];
 
@@ -99,18 +83,12 @@ describe("dashboard API shapes", () => {
 
   test("an approval answers with the one repo it changed", async () => {
     await get("/api/me");
-    const r = await fetch(new URL("/api/repos/labels-approve", base), {
+    const r = await fetch(new URL("/api/repos/mainfix-approve", base), {
       method: "POST", headers: { cookie: [...jar].map(([k, v]) => `${k}=${v}`).join("; "), "x-csrf-token": csrf, "content-type": "application/json" }, body: JSON.stringify({ name: "app" }),
     });
-    const json = (await r.json()) as { name?: string; labels?: { approved: boolean }; error?: string };
+    const json = (await r.json()) as { name?: string; mainFixing?: { approved: boolean }; error?: string };
     assert.equal(r.status, 200, String(json.error));
     assert.equal(json.name, "app");
-    assert.equal(json.labels?.approved, true);
-  });
-
-  test("an unknown item answers 404 JSON, not a page", async () => {
-    const { status, json } = await get("/api/items/app/999");
-    assert.equal(status, 404);
-    assert.ok((json as { error: string }).error);
+    assert.equal(json.mainFixing?.approved, true);
   });
 });

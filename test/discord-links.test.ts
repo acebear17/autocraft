@@ -7,8 +7,10 @@ import { DiscordKeys } from "../src/discord/keys.ts";
 import { CODE_TTL_MS, createLinkCode, forgetLink, loginOf, redeemLinkCode } from "../src/discord/links.ts";
 import { publicStats, publicStatus } from "../src/public/status.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 import { cols } from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-links-"));
@@ -44,22 +46,26 @@ describe("link codes", () => {
 
 describe("public status", async () => {
   const item = (repo: string, number: number, title: string, url: string) => db.run(db.k.insertInto("items").values({ repo, number, kind: "pr", state: "OPEN", title, url, created_at: "2026-11-01T00:00:00Z", labels: "[]" }));
-  const plan = (repo: string, number: number, state: string, view: string) => db.run(db.k.insertInto("item_plans").values({ repo, number, kind: "pr", state, actions: "[]", reasons: "[]", view, planned_at: "x" }));
-  await db.run(db.k.insertInto("repos").values([{ name: "openrepo", visibility: "PUBLIC" }, { name: "secret", visibility: "PRIVATE" }]));
+  /** The item core's row: approved for merge, queued at `at`, with `weight`. */
+  const queue = async (repo: string, number: number, weight: number, at: string) => {
+    const row = await ensureItemRow(db, { repo, number }, "pr", at);
+    const by = { login: "x", at, via: "github" as const };
+    assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, weight, mergeQueued: { head: `sha${number}`, at } }, row.version));
+  };
+  await putRepos(db, [{ name: "openrepo", visibility: "PUBLIC" }, { name: "secret", visibility: "PRIVATE" }]);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "openrepo" }, { name: "secret" }]));
-  const queued = JSON.stringify({ gh: "OPEN", queue: { held: false } });
   await item("openrepo", 1, "First", "https://github.com/o/openrepo/pull/1");
   await item("openrepo", 2, "Second", "https://github.com/o/openrepo/pull/2");
   await item("openrepo", 3, "Fix", "https://github.com/o/openrepo/pull/3");
   await item("secret", 1, "Hidden", "https://github.com/o/secret/pull/1");
-  await plan("openrepo", 1, "ready", queued);
-  await plan("openrepo", 2, "ready", queued);
-  await plan("openrepo", 3, "ready", queued);
-  await plan("secret", 1, "ready", queued);
-  await db.run(db.k.insertInto("item_rank").values([{ repo: "openrepo", number: 2, score: 90, breakdown: "{}", computed_at: "x" }, { repo: "openrepo", number: 1, score: 10, breakdown: "{}", computed_at: "x" }]));
+  // #1 was queued first; #2 has the higher weight.
+  await queue("openrepo", 1, 5, "2026-11-02T00:00:00Z");
+  await queue("openrepo", 2, 8, "2026-11-03T00:00:00Z");
+  await queue("openrepo", 3, 5, "2026-11-02T00:00:00Z");
+  await queue("secret", 1, 5, "2026-11-02T00:00:00Z");
   await db.run(db.k.insertInto("security_findings").values({ repo: "openrepo", number: 1, scan_id: 1, area: "a", title: "t", severity: "high", state: "landing", refs: "[]", reach: "r", impact: "i", fingerprint: "f", created_at: "x", updated_at: "x", fix_pr: 3 }));
 
-  test("queue position follows rank; security-fix PRs and private repos are hidden", async () => {
+  test("queue position follows the merge queue's rank; security-fix PRs and private repos are hidden", async () => {
     const s = (await publicStatus(db, "openrepo", 1))!;
     assert.equal(s.step, "In the merge queue");
     assert.deepEqual(s.queue, { position: 2, of: 2 });
@@ -71,8 +77,9 @@ describe("public status", async () => {
     const st = (await publicStats(db))!;
     assert.equal(st.queueLength, 2);
     assert.equal(st.openPrs, 2);
-    // The Queue page's order: a fast-tracked PR goes first whatever its rank.
-    await db.run(db.k.insertInto("fast_track").values({ repo: "openrepo", number: 1, added_by: "x", added_at: "x" }));
+    // Raising the weight moves a PR ahead, as it does in the merge queue.
+    const row = (await loadItemRow(db, { repo: "openrepo", number: 1 }))!;
+    assert.ok(await writeItemRow(db, { ...row, weight: 10 }, row.version));
     assert.deepEqual((await publicStatus(db, "openrepo", 1))!.queue, { position: 1, of: 2 });
   });
 });

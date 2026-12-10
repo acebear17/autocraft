@@ -1,31 +1,34 @@
 import type { FeatureModule } from "../../registry/types";
 import { lazyView } from "../../registry/lazyView";
-import { RobotIcon } from "@phosphor-icons/react";
 
-const AgentsView = lazyView(() => import("./views"), "AgentsView");
-const DetailPanel = lazyView(() => import("./views"), "DetailPanel");
-const FlowRunning = lazyView(() => import("./views"), "FlowRunning");
-const PhoneAgents = lazyView(() => import("./views"), "PhoneAgents");
-const ModelQueueView = lazyView(() => import("./queue"), "ModelQueueView");
+const AgentsView = lazyView(() => import("../maintain/core/PagesV2"), "AgentsV2View");
+const TranscriptPage = lazyView(() => import("./transcript"), "TranscriptPage");
+const RunTranscriptPage = lazyView(() => import("./transcript"), "RunTranscriptPage");
 
 export const agentsModule: FeatureModule = {
   id: "agents",
   permission: "viewer",
-  nav: { label: "Model calls", icon: RobotIcon, to: "/agents" },
-  slots: [{ slot: "flow.panel", order: 10, component: FlowRunning }],
   routes: [
     {
       path: "agents/:id?",
       view: {
         id: "agents",
         title: "Agents",
-        phone: PhoneAgents,
+        phone: AgentsView,
         panels: [
-          { id: "main", title: "Agents", component: AgentsView, defaultSize: 62, minSize: 40 },
-          { id: "run", title: "Run", component: DetailPanel, defaultSize: 38, minSize: 24, collapsible: true },
+          { id: "main", title: "Agents", component: AgentsView, defaultSize: 100 },
         ],
       },
     },
-    { path: "model-queue", view: { id: "model-queue", title: "Model call queue", panels: [{ id: "main", title: "Model call queue", component: ModelQueueView, defaultSize: 100 }] } },
+    {
+      path: "agents/:id/transcript",
+      permission: "staff",
+      view: { id: "agent-run-transcript", title: "Transcript", panels: [{ id: "main", title: "Transcript", component: RunTranscriptPage, defaultSize: 100 }] },
+    },
+    {
+      path: "agents/:id/transcripts/:tid",
+      permission: "staff",
+      view: { id: "agent-transcript", title: "Transcript", panels: [{ id: "main", title: "Transcript", component: TranscriptPage, defaultSize: 100 }] },
+    },
   ],
 };

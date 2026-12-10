@@ -25,7 +25,7 @@ export type RunSpec = {
   bare?: boolean;
   /** Extra env vars from the repo's CI gate (environment.ts); the worker's own vars win. Not passed to a `fetch` step. */
   env?: Record<string, string>;
-  /** Read-only bind mounts: craft-fonts and craft-i18n checkouts. Not mounted in a `fetch` step. */
+  /** Read-only bind mounts: the CI gate's extra checkouts. Not mounted in a `fetch` step. */
   extraMounts?: { source: string; target: string }[];
 };
 

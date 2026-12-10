@@ -2,26 +2,24 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { finishRun, getRun, insertRun, pruneRuns, rates, RUN_KEEP_MS, runTools } from "../src/agents/runs.ts";
 import { saveTools } from "../src/agents/tools.ts";
-import type { Db } from "../src/db/index.ts";
-import { connectDb } from "../src/db/open.ts";
+import { loadCallSpend } from "../src/data/inference/index.ts";
+import { connectDb, type Db } from "./helpers/raw-db.ts";
 
-const start = async (db: Db) => await insertRun(db, { jobId: null, step: "fixup", stage: 1, promptId: "p", promptVersion: "1", provider: "claude", model: "m", accountId: null, items: [{ repo: "app", number: 1 }], prompt: "the prompt" });
+const start = async (db: Db) => await insertRun(db, { jobId: null, step: "fixup", stage: 1, promptId: "p", promptVersion: "1", provider: "claude", model: "m", items: [{ repo: "app", number: 1 }], prompt: "the prompt" });
 const use = (id: string, name: string, input: unknown) => ({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } });
 const result = (id: string, content: unknown, is_error = false) => ({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content, is_error }] } });
 
-test("tool uses of a call are stored with result sizes, scrubbed arguments and the check row they ran", async () => {
+test("tool uses of a call are stored with result sizes and capped arguments", async () => {
   const db = await connectDb(":memory:");
   const run = await start(db);
-  const check = (await db.get(db.k.insertInto("model_checks").values({ run_id: run, step: "fixup", repo: "app", number: 1, head: "h", command: "clippy", started_at: "t" }).returning("id")))!.id;
   await saveTools(db, run, [
     use("a", "Read", { file_path: "/repo/x.rs" }), result("a", "héllo"),
-    use("b", "mcp__build__check", { command: "fmt", patch: "p" }), result("b", [{ type: "text", text: "refused" }], true),
-    use("c", "mcp__build__check", { command: "clippy", patch: "x".repeat(10_000) }), result("c", "0 findings"),
+    use("b", "Edit", { file_path: "/repo/x.rs" }), result("b", [{ type: "text", text: "refused" }], true),
+    use("c", "Write", { content: "x".repeat(10_000) }), result("c", "0 findings"),
   ]);
   const tools = await runTools(db, run);
-  assert.deepEqual(tools.map((t) => [t.seq, t.tool, t.resultBytes, t.isError, t.check?.id ?? null]), [[1, "Read", 6, false, null], [2, "mcp__build__check", 7, true, null], [3, "mcp__build__check", 10, false, check]]);
+  assert.deepEqual(tools.map((t) => [t.seq, t.tool, t.resultBytes, t.isError]), [[1, "Read", 6, false], [2, "Edit", 7, true], [3, "Write", 10, false]]);
   assert.ok(tools[2]!.args!.length <= 4000);
-  assert.equal(tools[2]!.check?.command, "clippy");
 });
 
 test("texts past 14 days are kept compressed and read back; old plain rows still read", async () => {
@@ -43,17 +41,6 @@ test("texts past 14 days are kept compressed and read back; old plain rows still
   await db.run(db.k.updateTable("agent_runs").set({ started_at: ago(RUN_KEEP_MS / 86_400_000 + 1) }));
   await pruneRuns(db);
   assert.equal((await db.get(db.k.selectFrom("agent_run_texts").select((eb) => eb.fn.countAll<number>().as("n"))))!.n, 0);
-});
-
-test("a check use that wrote no row does not take the row of a later use of the same command", async () => {
-  const db = await connectDb(":memory:");
-  const run = await start(db);
-  const check = (await db.get(db.k.insertInto("model_checks").values({ run_id: run, step: "fixup", repo: "app", number: 1, head: "h", command: "fmt", started_at: "t" }).returning("id")))!.id;
-  await saveTools(db, run, [
-    use("a", "mcp__build__check", { command: "fmt", patch: "p" }), result("a", "rustfmt: the patch changes no .rs file; nothing to format"),
-    use("b", "mcp__build__check", { command: "fmt", patch: "q" }), result("b", "ok"),
-  ]);
-  assert.deepEqual((await runTools(db, run)).map((t) => t.check?.id ?? null), [null, check]);
 });
 
 test("viewers without text access get tools without arguments", async () => {
@@ -81,4 +68,26 @@ test("rates count runs in the UTC hour or day their ISO start time falls in", as
     for (const t of times.slice(0, 3)) assert.ok(await strftime("%Y-%m-%dT%H:00:00.000Z", t) in hours, t);
     for (const t of times) assert.ok(await strftime("%Y-%m-%dT00:00:00.000Z", t) in days, t);
   }
+});
+
+test("spend counts the runs ended since the period start, per day and reported model and per day and step, leaves out hidden repos and counts runs without a cost", async () => {
+  const db = await connectDb(":memory:");
+  const ended = async (repo: string, set: { ended_at: string; cost_usd: number | null; reported_model?: string }, step = "review") => {
+    const id = await insertRun(db, { jobId: null, step, stage: 1, promptId: "p", promptVersion: "1", provider: "claude", model: "m", items: [{ repo, number: 1 }], prompt: "x" });
+    await db.run(db.k.updateTable("agent_runs").set({ state: "done", input_tokens: 10, ...set }).where("id", "=", id));
+  };
+  await ended("app", { ended_at: "2026-11-20T10:00:00.000Z", cost_usd: 1.5, reported_model: "m-1" });
+  await ended("app", { ended_at: "2026-11-20T23:00:00.000Z", cost_usd: null });
+  await ended("secret", { ended_at: "2026-11-20T11:00:00.000Z", cost_usd: 9 });
+  await ended("app", { ended_at: "2026-11-18T10:00:00.000Z", cost_usd: 4 });
+  await ended("app", { ended_at: "2026-11-20T12:00:00.000Z", cost_usd: 0.5, reported_model: "m-1" }, "fixup");
+  await ended("secret", { ended_at: "2026-11-20T13:00:00.000Z", cost_usd: 7 }, "fixup");
+  const s = await loadCallSpend(db, { from: "2026-11-19T00:00:00.000Z", vis: { hidden: ["secret"], staff: true } });
+  const byModel = Object.fromEntries(s.dayModel.map((r) => [`${r.day} ${r.model}`, [r.calls, r.usd, r.unpriced]]));
+  assert.deepEqual(byModel, { "2026-11-20 m-1": [2, 2, 0], "2026-11-20 m": [1, 0, 1] });
+  assert.deepEqual(s.repos.map((r) => [r.repo, r.calls]), [["app", 3]]);
+  // Per day and step, the hidden repo's runs and the run before the period are left out as they are per step.
+  const byDayStep = Object.fromEntries(s.daySteps.map((r) => [`${r.day} ${r.step}`, [r.calls, r.usd, r.unpriced]]));
+  assert.deepEqual(byDayStep, { "2026-11-20 review": [2, 1.5, 1], "2026-11-20 fixup": [1, 0.5, 0] });
+  assert.deepEqual(Object.fromEntries(s.steps.map((r) => [r.step, [r.input, r.calls, r.usd]])), { review: [20, 2, 1.5], fixup: [10, 1, 0.5] });
 });

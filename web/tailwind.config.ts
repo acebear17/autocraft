@@ -17,6 +17,7 @@ export default {
       panel: "var(--st-panel)",
       raised: "var(--st-raised)",
       sunken: "var(--st-sunken)",
+      bubble: "var(--st-bubble)",
       controls: rgb("--st-controls-rgb"),
       ink: rgb("--st-fg-rgb"),
       inv: rgb("--st-inv-rgb"),
@@ -44,6 +45,9 @@ export default {
       DEFAULT: "3px",
       md: "4px",
       lg: "6px",
+      /* chat surfaces: the reply box and message bubbles */
+      xl: "12px",
+      bubble: "18px",
       full: "9999px",
     },
     extend: {
@@ -67,7 +71,8 @@ export default {
       },
       keyframes: {
         fadeIn: { "0%": { opacity: "0" }, "100%": { opacity: "1" } },
-        rise: { "0%": { opacity: "0", transform: "translateY(4px)" }, "100%": { opacity: "1", transform: "none" } },
+        // `translate`, not `transform`: a centred dialog keeps its -translate-x/y-1/2 (a transform) while it rises.
+        rise: { "0%": { opacity: "0", translate: "0 4px" }, "100%": { opacity: "1", translate: "none" } },
       },
       animation: {
         fadeIn: "fadeIn var(--dur-base) var(--ease-out)",

@@ -1,29 +1,22 @@
-import { SAMPLE_CIFIX_PRS } from "../src/cifix/types.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { setRunner, askClaude, type Runner } from "../src/classify/run.ts";
+import { askClaude, type SessionAsk } from "../src/classify/run.ts";
 import { claudeArgs, claudeParts } from "../src/prompts/index.ts";
-import { SAMPLE_OPUS_PRS } from "../src/prompts/samples.ts";
-import { SAMPLE_FIXUP_CHECK } from "../src/patchcheck/types.ts";
-import { SAMPLE_FIXUP_PRS } from "../src/prompts/samples.ts";
-import { SAMPLE_VERIFY_PLAN } from "../src/verify/types.ts";
-import { buildCheckout, safePath } from "../src/sandbox/checkout.ts";
+import { SAMPLE_COMPARE_PRS } from "../src/prompts/samples.ts";
+import { BatchReader, buildCheckout, holdCheckouts, pruneCheckouts, safePath } from "../src/sandbox/checkout.ts";
 import { REPO_PATH, sandboxCommand } from "../src/sandbox/command.ts";
-import { tokenNearExpiry } from "../src/sandbox/index.ts";
-import type { SessionAsk } from "../src/prepush/resume.ts";
-import { useTestAccount } from "./accounts-fixture.ts";
+import { fakeTaskRunner } from "./fake-runner.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 import { rowid } from "../src/db/kx.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "sandbox-test-"));
 
-const fakeCreds = (expiresAt: number | string) => JSON.stringify({ claudeAiOauth: { accessToken: "fake-access", refreshToken: "fake-refresh", expiresAt } });
 const spec = { claudeBin: "/h/claude-bin", checkout: "/h/checkout", credentials: "/h/acct/.credentials.json", claudeArgs: ["-p", "--tools", "Read"] };
 const pairs = (args: string[], flag: string) => args.flatMap((a, i) => (a === flag ? [args.slice(i + 1, i + 3).join(" ")] : []));
 
@@ -36,7 +29,10 @@ describe("sandbox command", () => {
     assert.deepEqual(pairs(args, "--bind"), [], "nothing is writable");
     assert.equal(REPO_PATH, "/repo");
     assert.deepEqual(pairs(args, "--tmpfs").map((t) => t.split(" ")[0]), ["/tmp", "/home/sandbox", "/home/sandbox/.claude", "/work"]);
-    assert.ok(!args.some((a) => a === "--dev-bind" || a === "--bind-try" || a === homedir() || a.startsWith(`${homedir()}/`)));
+    assert.ok(!args.some((a) => a === "--dev-bind" || a === "--bind-try"));
+    // A bind's first argument is the host path; the others are the sandbox's own paths (its /tmp is a tmpfs even where HOME=/tmp).
+    const hostPaths = ["--ro-bind", "--bind"].flatMap((f) => pairs(args, f).map((p) => p.split(" ")[0]!));
+    assert.ok(!hostPaths.some((a) => a === homedir() || a.startsWith(`${homedir()}/`)), hostPaths.join(", "));
   });
 
   test("the workspace is mounted read-only: /repos/<name>, the agents file and extra mounts", () => {
@@ -67,8 +63,7 @@ describe("sandbox command", () => {
 
 describe("sandbox adoption", () => {
   const cases = [
-    ["fixup.patch", SAMPLE_FIXUP_PRS, 20], ["cifix.patch", SAMPLE_CIFIX_PRS, 20], ["verify.plan", SAMPLE_VERIFY_PLAN, 20],
-    ["fixup.check", SAMPLE_FIXUP_CHECK, 20],
+    ["dupes.compare-prs.opus", SAMPLE_COMPARE_PRS, 20],
   ] as const;
   for (const [id, sample, turns] of cases) {
   }
@@ -76,19 +71,6 @@ describe("sandbox adoption", () => {
 });
 
 describe("instruction files", () => {
-});
-
-describe("token expiry", () => {
-  const f = (name: string, body: string) => { const p = join(dir, name); writeFileSync(p, body); return p; };
-  const now = Date.UTC(2026, 10, 3);
-  test("under 30 minutes left, expired, unreadable or without an expiry counts as near", () => {
-    assert.equal(tokenNearExpiry(f("c1.json", fakeCreds(now + 29 * 60_000)), now), true);
-    assert.equal(tokenNearExpiry(f("c2.json", fakeCreds(now - 1)), now), true);
-    assert.equal(tokenNearExpiry(f("c3.json", "not json"), now), true);
-    assert.equal(tokenNearExpiry(f("c4.json", "{}"), now), true);
-    assert.equal(tokenNearExpiry(f("c5.json", fakeCreds("soon")), now), true);
-    assert.equal(tokenNearExpiry(join(dir, "missing.json"), now), true);
-  });
 });
 
 describe("checkout", () => {
@@ -118,6 +100,39 @@ describe("checkout", () => {
     assert.equal(lstatSync(join(dest, "run.sh")).mode & 0o111, 0);
     for (const gone of ["link", "big.bin", "sub"]) assert.equal(existsSync(join(dest, gone)), false, gone);
     assert.equal((await buildCheckout(bare, sha, dest)).ok, true, "reused");
+  });
+
+  test("cat-file output split at any byte gives the same blobs; a cut-off stream is not complete", () => {
+    const out = Buffer.from("aa blob 3\nabc\nbb blob 0\n\ncc blob 2\n\n\n\n");
+    const got: string[] = [];
+    const r = new BatchReader(3, (i, b) => got.push(`${i}:${b.toString()}`));
+    for (let i = 0; i < out.length; i++) r.push(out.subarray(i, i + 1));
+    assert.deepEqual(got, ["0:abc", "1:", "2:\n\n"]);
+    assert.equal(r.end(), true);
+    const cut = new BatchReader(3, () => {});
+    cut.push(out.subarray(0, 20));
+    assert.equal(cut.end(), false);
+  });
+
+  test("over the size cap, the least recently used checkouts go first and a held one stays", async () => {
+    const root = join(dir, "lru");
+    const now = Date.now();
+    const make = (name: string, minutesAgo: number): string => {
+      const d = join(root, "app", name);
+      mkdirSync(d, { recursive: true });
+      writeFileSync(join(d, "f"), Buffer.alloc(1000));
+      const t = new Date(now - minutesAgo * 60_000);
+      utimesSync(d, t, t);
+      return d;
+    };
+    const oldest = make("a", 30), held = make("b", 20), mid = make("c", 10), newest = make("d", 1);
+    const release = holdCheckouts([held]);
+    const t = new Date(now - 20 * 60_000);
+    utimesSync(held, t, t);
+    assert.equal(await pruneCheckouts(root, 24 * 3600_000, now, 2500), 2);
+    release();
+    assert.deepEqual([oldest, held, mid, newest].map(existsSync), [false, true, false, true]);
+    assert.deepEqual([oldest, newest].map((d) => existsSync(`${d}.bytes`)), [false, true], "a removed checkout takes its byte count with it");
   });
 
 
@@ -158,95 +173,56 @@ describe("bubblewrap (no model)", { skip: !bwrapOk && "bwrap unavailable" }, () 
 
 describe("askClaude in tool mode", async () => {
   const db = await connectDb(join(dir, "t.db"));
-  const box = await useTestAccount(db);
-
-  test("runs claude inside bwrap with the sandbox arguments, records turns, removes token-like text", async () => {
-    const cfg = box.configDir + "t";
-    mkdirSync(cfg, { recursive: true });
-    writeFileSync(join(cfg, ".credentials.json"), fakeCreds(Date.now() + 6 * 3600_000));
-    process.env.AUTOCRAFT_CLAUDE_BIN = "/usr/bin/true";
-    const calls: { cmd: string; args: string[] }[] = [];
+  process.env.AUTOCRAFT_CHECKOUT_DIR = join(dir, "checkouts");
+  const checkout = join(dir, "checkouts", "photocraft", "b".repeat(40));
+  test("a sandboxed call hands the Task Runner the checkout and the sandbox arguments, records turns, removes token-like text", async () => {
     const leak = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4";
-    const fake: Runner = async (cmd, args) => {
-      calls.push({ cmd, args });
-      return { code: 0, stdout: JSON.stringify({ type: "result", result: `{"ref":"x","reason":"${leak}"}`, num_turns: 4, usage: {} }), stderr: "" };
-    };
-    const restore = setRunner(fake);
+    const runner = await fakeTaskRunner(db, () => ({ text: `{"ref":"x","reason":"${leak}"}`, turns: 4 }));
     try {
-      const r = await askClaude("review.opus", "opus", SAMPLE_OPUS_PRS, db, { checkout: join(dir, "co") });
-      assert.equal(calls[0]!.cmd, "/usr/bin/bwrap");
-      assert.ok(calls[0]!.args.join(" ").includes(`${join(dir, "co")} ${REPO_PATH}`));
-      assert.deepEqual(calls[0]!.args.slice(-claudeArgs("review.opus", "opus", true).length), claudeArgs("review.opus", "opus", true));
+      const r = await askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { checkout });
+      const [call] = runner.calls;
+      assert.ok(call!.mounts.some((m) => m.path === REPO_PATH && "sha" in m && m.sha === "b".repeat(40)), "the checkout is mounted at the repo path");
+      assert.ok(call!.hints.claude!.args.includes("--allowedTools") && call!.hints.claude!.args.includes("--no-session-persistence"), "tools on, and no session kept");
       assert.equal(r!.turns, 4);
       assert.ok(!r!.text.includes(leak));
       const run = await db.get(db.k.selectFrom("agent_runs").select("summary").orderBy(rowid("agent_runs"), "desc").limit(1));
       assert.match(run?.summary ?? "", /4 turns/);
-      // Without a checkout the same prompt runs tool-free through plain claude.
-      await askClaude("review.opus", "opus", SAMPLE_OPUS_PRS, db);
-      assert.equal(calls[1]!.cmd, "claude");
-      assert.deepEqual(calls[1]!.args, claudeArgs("review.opus", "opus", false, undefined, claudeParts("review.opus", SAMPLE_OPUS_PRS, false).system));
+      // Without a checkout the same prompt runs tool-free.
+      await askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
+      assert.deepEqual(runner.calls[1]!.mounts, []);
+      assert.deepEqual(runner.calls[1]!.hints.claude!.args, claudeArgs("dupes.compare-prs.opus", "opus", false, undefined, claudeParts("dupes.compare-prs.opus", SAMPLE_COMPARE_PRS, false).system));
     } finally {
-      restore();
-      delete process.env.AUTOCRAFT_CLAUDE_BIN;
+      await runner.stop();
     }
   });
 
   test("the reply is parsed before scrubbing, so token-like review text keeps the JSON valid", async () => {
-    const cfg = box.configDir + "t";
-    process.env.AUTOCRAFT_CLAUDE_BIN = "/usr/bin/true";
     const reply = '{"ref":"x","reason":"token: aB3dE9fG2hJ5kL8mN4pQ and password=Zx9Yw8Vu7Ts6Rq5Po4 in the text"}';
-    const restore = setRunner(async () => ({ code: 0, stdout: JSON.stringify({ type: "result", result: reply, num_turns: 2, usage: {} }), stderr: "password=hunter2" }));
+    const runner = await fakeTaskRunner(db, () => ({ text: reply, turns: 2 }));
     try {
-      const r = await askClaude("review.opus", "opus", SAMPLE_OPUS_PRS, db, { checkout: join(dir, "co") });
+      const r = await askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { checkout });
       assert.ok(r, "parsed");
       assert.ok(!r!.text.includes("aB3dE9") && !r!.text.includes("Zx9Yw8"), r!.text);
       assert.doesNotThrow(() => JSON.parse(r!.text));
-      assert.ok(cfg);
     } finally {
-      restore();
-      delete process.env.AUTOCRAFT_CLAUDE_BIN;
+      await runner.stop();
     }
   });
 
-
-  test("a resume continues the kept session; a failed resume falls back to a fresh call and removes the kept store", async () => {
-    mkdirSync(box.configDir + "t", { recursive: true });
-    writeFileSync(join(box.configDir + "t", ".credentials.json"), fakeCreds(Date.now() + 6 * 3600_000));
-    process.env.AUTOCRAFT_CLAUDE_BIN = "/usr/bin/true";
-    const checkout = join(dir, "co");
-    const kept = () => {
-      const d = mkdtempSync(join(dir, "kept-"));
-      return { id: "s1", dir: d, account: "t", checkout };
-    };
-    const ok = JSON.stringify({ type: "result", result: "reply", session_id: "s2", num_turns: 1, usage: {} });
-    const calls: string[][] = [];
-    const run = async (fail: boolean) => {
-      calls.length = 0;
-      const session: SessionAsk = { resume: { session: kept(), message: "fix it" } };
-      const first = session.resume!.session;
-      const restore = setRunner(async (_cmd, args) => {
-        calls.push(args);
-        return args.includes("--resume") && fail ? { code: 1, stdout: "", stderr: "boom" } : { code: 0, stdout: ok, stderr: "" };
-      });
-      try {
-        const r = await askClaude("fixup.patch", "sonnet", SAMPLE_FIXUP_PRS, db, { checkout, session });
-        return { r, session, first };
-      } finally { restore(); }
-    };
-    const good = await run(false);
-    assert.equal(calls.length, 1);
-    assert.ok(calls[0]!.includes("--resume"));
-    assert.equal(good.r!.text, "reply");
-    assert.ok(existsSync(good.first.dir), "the kept store survives a resume that worked");
-    assert.equal(good.session.kept?.dir, good.first.dir);
-
-    const bad = await run(true);
-    assert.equal(calls.length, 2);
-    assert.ok(calls[0]!.includes("--resume") && !calls[1]!.includes("--resume"));
-    assert.equal(bad.r!.text, "reply");
-    assert.ok(!existsSync(bad.first.dir), "the store of a failed resume is removed");
-    assert.equal(bad.session.resume, undefined);
-    delete process.env.AUTOCRAFT_CLAUDE_BIN;
+  test("a call that asks to keep its session reports it, and a resume continues the session of that call", async () => {
+    const runner = await fakeTaskRunner(db, (c) => ({ text: c.resume ? "second" : "first", sessionId: "s1", turns: 1 }));
+    try {
+      const session: SessionAsk = {};
+      assert.equal((await askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { checkout, session }))!.text, "first");
+      const kept = session.kept!;
+      assert.equal(kept.checkout, checkout);
+      assert.ok(!runner.calls[0]!.hints.claude!.args.includes("--no-session-persistence"), "the session is kept");
+      const again: SessionAsk = { resume: { session: kept, message: "fix it" } };
+      assert.equal((await askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { checkout, session: again }))!.text, "second");
+      assert.equal(runner.calls[1]!.resume?.parentCallId, runner.calls[0]!.callId);
+      assert.match(runner.calls[1]!.stdin, /fix it/);
+    } finally {
+      await runner.stop();
+    }
   });
-
 });

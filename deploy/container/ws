@@ -56,6 +56,9 @@ now_ms() {
   echo $((${_up%.*} * 1000 + _f * 10))
 }
 
+# This pod's hostname (its name).
+host_name() { cat /proc/sys/kernel/hostname 2>/dev/null || hostname; }
+
 is_uint() { case $1 in '' | *[!0-9]*) return 1 ;; esac; }
 is_pos() { is_uint "$1" && case $1 in 0*) return 1 ;; esac; }
 
@@ -285,16 +288,20 @@ cmd_init() {
 }
 
 cmd_run() {
-  [ $# -ge 2 ] || die usage 2 "run <n> <timeout_sec> [--cwd <dir>] [--background] -- <argv...>"
+  [ $# -ge 2 ] || die usage 2 "run <n> <timeout_sec> [--cwd <dir>] [--background] [--build-pod] -- <argv...>"
   n=$1; t=$2; shift 2
   is_pos "$n" || die usage 2 "call number must be a positive integer"
   is_pos "$t" || die usage 2 "timeout must be a positive integer"
   cwd=$ROOT/src
   bg=0
+  pidf=pid
   while [ $# -gt 0 ]; do
     case $1 in
       --cwd) [ $# -ge 2 ] || die usage 2 "--cwd needs a value"; cwd=$2; shift 2 ;;
       --background) bg=1; shift ;;
+      # A build pod (src/build/workspace-build.ts) runs the call on the workspace's volume: the call records the pod's
+      # hostname, and its pid goes in .rpid, so a helper in another pod never signals a pid of its own namespace.
+      --build-pod) pidf=rpid; shift ;;
       --) shift; break ;;
       *) die usage 2 "unknown argument $1" ;;
     esac
@@ -307,6 +314,7 @@ cmd_run() {
   done
   start=$(now_ms)
   (set -C; echo "$start" >"$CALLS/$n.start") 2>/dev/null || die conflict 4 "call $n already used"
+  [ "$pidf" = rpid ] && host_name >"$CALLS/$n.host"
   echo "$t" >"$CALLS/$n.limit"
   head -c $((IN_LIMIT + 1)) >"$CALLS/$n.in"
   if [ "$(wc -c <"$CALLS/$n.in" | tr -d ' ')" -gt "$IN_LIMIT" ]; then
@@ -316,12 +324,12 @@ cmd_run() {
   : >"$CALLS/$n.log"
   # shellcheck disable=SC2016
   setsid sh -c '
-    c=$1; n=$2; t=$3; d=$4; HOME=$5; shift 5
+    c=$1; n=$2; t=$3; d=$4; HOME=$5; pf=$6; shift 6
     export HOME; DISPLAY=:0; export DISPLAY
     if cd "$d" 2>/dev/null; then
       timeout -k 5 "$t" "$@" <"$c/$n.in" >"$c/$n.log" 2>&1 &
       tp=$!
-      echo "$tp" >"$c/$n.pid"
+      echo "$tp" >"$c/$n.$pf"
       wait "$tp"; rc=$?
     else
       echo "ws: no such directory: $d" >"$c/$n.log"; rc=127
@@ -332,7 +340,7 @@ cmd_run() {
     echo $((${_up%.*} * 1000 + _f * 10)) >"$c/$n.end"
     echo "$rc" >"$c/$n.exit.tmp"
     mv "$c/$n.exit.tmp" "$c/$n.exit"
-  ' ws-wrap "$CALLS" "$n" "$t" "$cwd" "$ROOT/home" "$@" </dev/null >/dev/null 2>&1 &
+  ' ws-wrap "$CALLS" "$n" "$t" "$cwd" "$ROOT/home" "$pidf" "$@" </dev/null >/dev/null 2>&1 &
   if [ "$bg" = 1 ]; then
     printf 'WS started %s\n' "$n"
     return 0
@@ -347,7 +355,7 @@ prune_calls() {
   find "$CALLS" -maxdepth 1 -name '*.exit' -mmin +1440 2>/dev/null | while read -r _x; do
     _b=${_x%.exit}
     case ${_b##*/} in '' | *[!0-9]*) continue ;; esac
-    rm -f "$_b".start "$_b".limit "$_b".in "$_b".log "$_b".pid "$_b".end "$_b".exit "$_b".exit.tmp
+    rm -f "$_b".start "$_b".limit "$_b".in "$_b".log "$_b".pid "$_b".rpid "$_b".host "$_b".end "$_b".exit "$_b".exit.tmp
   done
 }
 
@@ -379,13 +387,22 @@ cmd_kill() {
   [ $# -eq 1 ] || die usage 2 "kill <n>"
   n=$1
   need_call "$n"
+  pf=$CALLS/$n.pid
+  if [ -f "$CALLS/$n.host" ]; then
+    if [ "$(cat "$CALLS/$n.host" 2>/dev/null)" = "$(host_name)" ]; then
+      pf=$CALLS/$n.rpid
+    else
+      # The call ran in a build pod that is gone (the job kills a live one there): it ended with that pod.
+      mark_killed "$n"
+    fi
+  fi
   if [ ! -f "$CALLS/$n.exit" ]; then
     : >"$CALLS/$n.killed"
     wait_pid=0
-    while [ ! -f "$CALLS/$n.pid" ] && [ ! -f "$CALLS/$n.exit" ] && [ "$wait_pid" -lt 40 ]; do
+    while [ ! -f "$pf" ] && [ ! -f "$CALLS/$n.exit" ] && [ "$wait_pid" -lt 40 ]; do
       sleep 0.05; wait_pid=$((wait_pid + 1))
     done
-    pid=$(cat "$CALLS/$n.pid" 2>/dev/null)
+    pid=$(cat "$pf" 2>/dev/null)
     if [ -n "$pid" ] && [ ! -f "$CALLS/$n.exit" ]; then
       kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
       wait_exit "$n" 5
@@ -598,6 +615,106 @@ cmd_untar() {
     commit -q --allow-empty -m base >&2 || die git 2 "git commit failed"
   printf 'WS ok %s\n' "$(git rev-parse HEAD)"
 }
+
+# Stops the calls and apps still running: they work on a tree that is about to go.
+stop_all() {
+  for _s in "$CALLS"/*.start; do
+    [ -f "$_s" ] || continue
+    _k=${_s##*/}; _k=${_k%.start}
+    is_pos "$_k" && [ ! -f "$CALLS/$_k.exit" ] || continue
+    (cmd_kill "$_k") >/dev/null 2>&1
+  done
+  for _m in $(live_apps); do
+    (cmd_app_stop "$_m" --force) >/dev/null 2>&1
+  done
+}
+
+# stop: stops the calls and apps still running, `WS ok stopped`.
+# Marks call $1 killed (exit 137) unless it has an exit; a call that never started gets its start too.
+mark_killed() {
+  [ -f "$CALLS/$1.exit" ] && return 0
+  [ -f "$CALLS/$1.start" ] || now_ms >"$CALLS/$1.start"
+  : >"$CALLS/$1.killed"
+  now_ms >"$CALLS/$1.end"
+  echo 137 >"$CALLS/$1.exit.tmp" && mv "$CALLS/$1.exit.tmp" "$CALLS/$1.exit"
+}
+
+# mark-killed <n>: the job deleted the build pod that ran or was to run call n; marks it killed and prints its status.
+cmd_mark_killed() {
+  [ $# -eq 1 ] || die usage 2 "mark-killed <n>"
+  is_pos "$1" || die usage 2 "call number must be a positive integer"
+  mkdir -p "$CALLS" || die io 2 "cannot create $CALLS"
+  mark_killed "$1"
+  status_header "$1"
+}
+
+# features: what this helper supports, `WS ok <feature>...`; `build-pod`: run --build-pod, mark-killed, and kill that never
+# signals a build pod's call from another pod.
+cmd_features() {
+  printf 'WS ok build-pod\n'
+}
+
+cmd_stop() {
+  [ $# -eq 0 ] || die usage 2 "stop takes no arguments"
+  stop_all
+  printf 'WS ok stopped\n'
+}
+
+# reseed: replaces the seeded tree with the one of the tar on stdin and prints its base commit, `WS ok <commit>`, the
+# commit `untar` makes of the same tree. Calls and apps still running are stopped and the tree's changes are dropped,
+# also those to the repository's config, info and hooks, which are put back to what `untar` makes. Everything in
+# $ROOT/src but the build target goes; files the new tree has unchanged keep their mtimes, so a build after it
+# rebuilds only what changed. The new tree is unpacked beside the old one first, so the source takes twice its space.
+cmd_reseed() {
+  [ $# -eq 0 ] || die usage 2 "reseed takes no arguments"
+  [ -d "$ROOT/src/.git" ] || die nofile 3 "$ROOT/src holds no seeded tree"
+  mkdir -p "$ROOT/.ws/locks" "$ROOT/home" || die io 2 "cannot create $ROOT/.ws/locks"
+  (
+    flock 9
+    stop_all
+    new=$ROOT/.ws/reseed
+    idx=$ROOT/.ws/reseed.index
+    fresh=$ROOT/.ws/reseed.init
+    rm -rf "$new" "$idx" "$fresh" && mkdir -p "$new" || die io 2 "cannot create $new"
+    if ! tar -x -f - -C "$new" --no-same-owner --no-same-permissions >&2; then
+      rm -rf "$new"; die tar 2 "tar extraction failed"
+    fi
+    cd "$ROOT/src" || die io 2 "cannot enter $ROOT/src"
+    HOME=$ROOT/home
+    # Nothing the session wrote reaches these git commands: no global, system or repository-chosen config, hooks,
+    # fsmonitor or system attributes.
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
+    GIT_AUTHOR_NAME=workspace GIT_AUTHOR_EMAIL=workspace@localhost
+    GIT_COMMITTER_NAME=workspace GIT_COMMITTER_EMAIL=workspace@localhost
+    GIT_AUTHOR_DATE="2000-01-01T00:00:00+0000" GIT_COMMITTER_DATE="2000-01-01T00:00:00+0000"
+    export HOME GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM GIT_ATTR_NOSYSTEM
+    export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_DATE
+    git init -q "$fresh" >&2 || { rm -rf "$new"; die git 2 "git init failed"; }
+    for d in config info hooks; do
+      rm -rf ".git/$d" && cp -R "$fresh/.git/$d" ".git/$d" || { rm -rf "$new" "$fresh"; die io 2 "cannot reset .git/$d"; }
+    done
+    rm -rf "$fresh" .git/objects/info/alternates
+    if [ -n "$CHECKOUT" ]; then
+      echo /target >>.git/info/exclude || { rm -rf "$new"; die io 2 "cannot write .git/info/exclude"; }
+    fi
+    # The calls that held git's lock were stopped above.
+    rm -f .git/index.lock
+    # The new tree goes into the repository from its own directory and index, as `untar` would add it; then a hard
+    # reset writes only the files that differ, and clean removes what the new tree lacks, the target excepted.
+    if ! GIT_INDEX_FILE=$idx wsgit --work-tree="$new" add -A >&2 || ! tree=$(GIT_INDEX_FILE=$idx wsgit write-tree) ||
+      ! commit=$(wsgit -c commit.gpgsign=false commit-tree "$tree" -m base); then
+      rm -rf "$new" "$idx"; die git 2 "cannot commit the new tree"
+    fi
+    rm -rf "$new" "$idx"
+    # A refresh first, so a file whose mtime changed but whose content did not (the warm copy's mtimes) is not rewritten.
+    wsgit update-index -q --refresh >/dev/null 2>&1
+    wsgit reset -q --hard "$commit" >&2 || die git 2 "git reset failed"
+    wsgit clean -ffdxq -e /target >&2 || die git 2 "git clean failed"
+    printf 'WS ok %s\n' "$commit"
+  ) 9>"$ROOT/.ws/locks/reseed"
+}
+
+wsgit() { git -c core.fsmonitor= -c core.hooksPath=/dev/null "$@"; }
 
 # ---- apps -------------------------------------------------------------------
 
@@ -854,7 +971,7 @@ EOF
   image_out "shot $app $win $wx $wy $ww $wh" "$full" "$m"
 }
 
-[ $# -ge 1 ] || die usage 2 "ws <init|run|status|kill|put|untar|read|image|cat|rg|app-start|app-stop|shot>"
+[ $# -ge 1 ] || die usage 2 "ws <init|run|status|kill|put|untar|reseed|stop|mark-killed|features|read|image|cat|rg|app-start|app-stop|shot>"
 sub=$1; shift
 case $sub in
   init) cmd_init "$@" ;;
@@ -863,6 +980,10 @@ case $sub in
   kill) cmd_kill "$@" ;;
   put) cmd_put "$@" ;;
   untar) cmd_untar "$@" ;;
+  reseed) cmd_reseed "$@" ;;
+  stop) cmd_stop "$@" ;;
+  mark-killed) cmd_mark_killed "$@" ;;
+  features) cmd_features "$@" ;;
   read) cmd_read "$@" ;;
   image) cmd_image "$@" ;;
   cat) cmd_cat "$@" ;;

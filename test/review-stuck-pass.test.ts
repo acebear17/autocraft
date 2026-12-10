@@ -1,0 +1,131 @@
+// A review's parallel specialist passes run against a time bound (src/task/review/variant.ts PASSES_WAIT_MS, PASS_STRAGGLER_MS):
+// a sibling pass whose turn never returns is cut, named by what it was waiting on (PassContext.stalled), and its call withdrawn
+// (PassContext.withdraw), and the review goes on with the passes that finished; with none reporting it fails naming each pass.
+// A pass cut at the bound does not count toward the rule that most passes failing fails the review. A review_variant value that
+// names no variant falls back to the auto plan rather than failing the review.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { insertTask } from "../src/data/task/index.ts";
+import { writeSetting } from "../src/data/control/index.ts";
+import { InfraError } from "../src/effects/infra.ts";
+import type { KindModule, PassCall, PassContext, SessionInput, SessionReport, Task } from "../src/task/contract.ts";
+import type { TurnAs } from "../src/task/session.ts";
+import { reviewPasses, type PassBounds } from "../src/task/review/variant.ts";
+import { REVIEW_LENSES } from "../src/prompts/tasks.ts";
+import type { Db } from "../src/db/index.ts";
+import { testDatabase } from "./test-db.ts";
+
+const HEAD = "1".repeat(40);
+const BOUNDS: PassBounds = { waitMs: 300, stragglerMs: 50, settleMs: 2000 };
+const STALL = "its last workspace tool call (shell) was running for 20 min";
+const diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+
+const base: KindModule = {
+  kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "review", scopeSentence: () => null,
+  end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary } }) as never,
+};
+
+/** A pass's turn: `report` gives candidates, `fail` fails its call, `stuck` never returns until its call is withdrawn. */
+type Behaviour = "report" | "fail" | "stuck";
+
+async function setup(passes: number): Promise<{ db: Db; task: Task; close: () => Promise<void> }> {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  await writeSetting(db, "review_variant", JSON.stringify({ preset: "arm-c", specialists: { count: passes }, parallel: true }));
+  const task = await insertTask(db, { item: { repo: "demo", number: 9 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, "2026-01-01T00:00:00Z");
+  return { db, task, close: async () => await t.close() };
+}
+
+/** A pass context whose pass n behaves as `of[n]`, with what it saw: the keys withdrawn, the stuck turns still open, the state saved. */
+function context(task: Task, of: readonly Behaviour[]) {
+  const input: SessionInput = { task, item: { title: "Change", body: "", comments: [] }, diff, ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null };
+  const hung = new Map<string, (e: Error) => void>();
+  const seen = { withdrawn: [] as string[], open: 0, saved: null as unknown };
+  const c: PassContext = {
+    task, input, saved: null,
+    save: async (s) => { seen.saved = structuredClone(s); },
+    place: async () => {},
+    treeChanged: () => false,
+    stalled: async (key) => (hung.has(key) ? STALL : null),
+    withdraw: async (keys, reason) => {
+      for (const k of keys) {
+        seen.withdrawn.push(k);
+        hung.get(k)?.(new InfraError("call", `call failed: ${reason}`));
+      }
+    },
+    turn: async (_prompt: string, as: TurnAs, _resume?: string | null, o?: { sibling?: boolean; key?: string }) => {
+      assert.equal(o?.sibling, true, "parallel passes are sibling calls");
+      const n = Number(o!.key!.split(" ")[1]);
+      const b = of[n]!;
+      if (b === "fail") throw new InfraError("call", "call 7 failed: the helper crashed");
+      if (b === "stuck") {
+        seen.open++;
+        return await new Promise<never>((_, reject) => { hung.set(o!.key!, (e) => { seen.open--; hung.delete(o!.key!); reject(e); }); });
+      }
+      const report = { outcome: "replied", summary: "pass", candidates: [{ title: `Defect seen by pass ${n}`, detail: "d", file: "src/a.rs", line: 1 + 20 * n }] };
+      return { callId: String(100 + n), report: report as unknown as SessionReport, cost: 0.01, model: as.model, ms: 5 };
+    },
+  };
+  return { c, seen };
+}
+
+const callsOf = (saved: unknown): PassCall[] => (saved as { merged: { calls: PassCall[] } }).merged.calls;
+
+test("a stuck sibling pass is cut at the bound, named and withdrawn, and the review goes on with the passes that finished", async () => {
+  const { db, task, close } = await setup(3);
+  const { c, seen } = context(task, ["report", "report", "stuck"]);
+  const plan = await reviewPasses(db, c, base, BOUNDS);
+  assert.ok(plan && "prompt" in plan, "the review goes on to the integrator");
+  assert.deepEqual(seen.withdrawn, ["pass 2"], "only the stuck pass's call is withdrawn");
+  assert.equal(seen.open, 0, "the withdrawn turn ended before the integrator's turn");
+  const calls = callsOf(seen.saved);
+  assert.equal(calls.length, 3);
+  assert.ok(calls[2]!.late, "the cut pass is marked late on the record");
+  assert.ok(calls[2]!.error?.includes(STALL), `the cut pass is named by what it waited on: ${calls[2]!.error}`);
+  assert.ok(!calls[0]!.late && calls[0]!.candidates === 1 && calls[1]!.candidates === 1, "the finished passes keep their candidates");
+  assert.ok(plan.prompt.includes("Defect seen by pass 0") && plan.prompt.includes("Defect seen by pass 1"));
+  const cut = plan.prompt.slice(plan.prompt.indexOf("did not finish"));
+  assert.ok(plan.prompt.includes("did not finish") && cut.includes(REVIEW_LENSES[2]!), "the integrator is told which lens got no candidates");
+  await close();
+});
+
+test("with every pass stuck the review fails naming each pass and what it waited on", async () => {
+  const { db, task, close } = await setup(2);
+  const { c, seen } = context(task, ["stuck", "stuck"]);
+  await assert.rejects(reviewPasses(db, c, base, BOUNDS), (e: unknown) => {
+    assert.ok(e instanceof InfraError && e.layer === "call");
+    assert.match(e.message, /pass 1 \(.*\): did not finish within .*its last workspace tool call \(shell\)/);
+    assert.match(e.message, /pass 2 \(.*\): did not finish within/);
+    return true;
+  });
+  assert.deepEqual(seen.withdrawn.sort(), ["pass 0", "pass 1"]);
+  assert.equal(seen.open, 0, "no pass runs on after the review failed");
+  await close();
+});
+
+test("passes cut at the bound do not count toward the rule that most failed passes fail the review", async () => {
+  const { db, task, close } = await setup(4);
+  const { c, seen } = context(task, ["report", "fail", "stuck", "stuck"]);
+  const plan = await reviewPasses(db, c, base, BOUNDS);
+  assert.ok(plan && "prompt" in plan, "one reporting pass and one failed one: the review goes on");
+  const calls = callsOf(seen.saved);
+  assert.ok(calls[1]!.error && !calls[1]!.late, "the failed pass stays a failure, not a late pass");
+  assert.equal(calls.filter((x) => x.late).length, 2);
+  await close();
+});
+
+test("an unreadable review_variant is logged and the full review runs the auto plan instead of failing", async (t) => {
+  for (const bad of ["arm-x", "{bad"]) {
+    const { db, task, close } = await setup(1);
+    await writeSetting(db, "review_variant", bad);
+    const logged = t.mock.method(console, "error", () => {});
+    const { c, seen } = context(task, ["report"]);
+    const plan = await reviewPasses(db, c, base, BOUNDS);
+    logged.mock.restore();
+    assert.ok(plan && "prompt" in plan, `${bad}: the review gets a plan, not an end`);
+    assert.equal((seen.saved as { run: { name: string } }).run.name, "auto", `${bad}: the record names the plan that ran`);
+    const lines = logged.mock.calls.map((x) => String(x.arguments[0]));
+    assert.ok(lines.some((l) => l.includes("review_variant") && l.includes("auto")), `${bad}: the fallback is logged: ${lines.join(" | ")}`);
+    await close();
+  }
+});

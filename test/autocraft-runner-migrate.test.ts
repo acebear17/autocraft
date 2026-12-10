@@ -192,7 +192,7 @@ test("a server that refuses the current protocol is asked again with each older 
     const r = await helper.claimRequest(srv.url, "acrun_x", base);
     assert.deepEqual(r, { lease: null, retryAfter: 5, reserve: { fiveHour: 20, weekly: 20 } });
     await helper.claimRequest(srv.url, "acrun_x", { ...base, requestId: "r2" });
-    assert.deepEqual(seen, [{ protocol: helper.PROTOCOL_VERSION, wait: helper.CLAIM_WAIT_S }, { protocol: 4, wait: helper.CLAIM_WAIT_S }, { protocol: 3 }, { protocol: 3 }]);
+    assert.deepEqual(seen, [{ protocol: helper.PROTOCOL_VERSION, wait: helper.CLAIM_WAIT_S }, { protocol: 5, wait: helper.CLAIM_WAIT_S }, { protocol: 4, wait: helper.CLAIM_WAIT_S }, { protocol: 3 }, { protocol: 3 }]);
   } finally { await srv.close(); }
 });
 

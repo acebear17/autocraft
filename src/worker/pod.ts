@@ -1,8 +1,10 @@
 // `autocraft-server worker pod task|source|upload`: the AutoCraft-image phases of a build task that runs in Kubernetes
 // pods (src/build/pods.ts). They run no repository code. The plan's steps run in their own pods, in the toolchain image,
 // and the runner reads their results from pod status; nothing here reports a result.
-//   task    (network `api`)   fetches the task with the pod key and writes it to the task's volume
-//   source  (network `fetch`) source tarball, patch and CI-gate inputs into the volume; its termination message tells the runner what it found
+//   task    (network `api`)   fetches the task with the pod key and writes it to the task's volume; for a repo that is not public
+//                             also the tar of its commit from AutoCraft's clone (src/build/clone-source.ts), or why there is none
+//   source  (network `fetch`) source (the public tarball, or the clone's tar the task stage left), patch and CI-gate inputs into the
+//                             volume; its termination message tells the runner what it found
 //   upload  (network `api`)   uploads the artifacts of the steps that ran
 //   disk    (first in every step pod) fails the pod when the task's volume holds more than the environment's size,
 //           which a local-path volume does not enforce itself
@@ -16,25 +18,31 @@
 //                 admits a new pod's IP a few seconds after the pod starts, and until then connections are refused
 //   warm-copy     fills a build pod's target from its node's warm version (src/worker/warm-copy.ts)
 // Warm phases read AUTOCRAFT_WARM_* (warmOptions below). The store layout is in src/warm/store-client.ts.
-import type { KeyObject } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, type KeyObject } from "node:crypto";
+import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { isAbsolute, join, relative } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import type { PodTask } from "../build/tasks.ts";
-import { BadBlobError, clearDir, DEFAULT_EXCLUDES, loadEd25519, removeCargoLocks, WARM_BASE_MARK, type Roots } from "../warm/manifest.ts";
+import { BadBlobError, clearDir, decodeManifest, DEFAULT_EXCLUDES, loadEd25519, parseLatest, removeCargoLocks, verifyLatest, WARM_BASE_MARK, type ManifestHeader, type Previous, type Roots } from "../warm/manifest.ts";
 import { WarmStore } from "../warm/store-client.ts";
 import { markBuildStart, readBuildStart, trimTarget } from "../warm/trim.ts";
 import { readToolchain, toolchainRefusal, type BuiltWith } from "../warm/toolchain.ts";
 import { checkServiceUrl } from "./config.ts";
 import { WorkerApi } from "./client.ts";
+import { slugIn } from "../owners.ts";
 import { gateInputs } from "./environment.ts";
 import { collectArtifacts, contentTypeOf } from "./executor.ts";
-import { resolveGate } from "./gate.ts";
+import { checkoutRefs, checkoutsLine, resolveGate } from "./gate.ts";
+import { gateConfigOf } from "./ext-checkouts.ts";
 import { applyPatch } from "./patch.ts";
-import { downloadAndExtract } from "./tarball.ts";
-import { cargoLockOf, warmCopyPhase, writeChanged } from "./warm-copy.ts";
+import {
+  cloneSourceError, cloneTarCap, DEFAULT_EXTRACT_LIMITS, downloadAndExtract, extractCloneSource, SOURCE_MAX_MIB_DEFAULT, SOURCE_SUMMARY_MAX, sourceDownloadCap, sourceFailure, SourceTooLarge, TarError, taskSourceSetting,
+  type CloneSourceAnswer, type ExtractLimits,
+} from "./tarball.ts";
+import { cargoLockOf, probeReflink, setExtMtimes, setMtimes, warmCopyPhase, writeChanged } from "./warm-copy.ts";
 
-const MAX_SOURCE_BYTES = 300 * 1024 * 1024;
 /** Kubernetes keeps at most 4096 bytes of a termination message. */
 const MESSAGE_MAX = 4096;
 
@@ -55,11 +63,64 @@ function api(e: PodEnv): WorkerApi {
   return new WorkerApi(e.url, e.key, e.fetchImpl);
 }
 
+/** Where the task stage leaves a clone source's tar for the source stage, and why it has none when the coordinator sent none. */
+const CLONE_TAR = "source.tar";
+const CLONE_REFUSAL = "source-refusal.json";
+
 async function taskPhase(e: PodEnv): Promise<number> {
-  const t = await api(e).podTask();
+  const client = api(e);
+  const t = await client.podTask();
   writeFileSync(join(e.work, "task.json"), JSON.stringify(t), { mode: 0o600 });
   e.log(`task ${t.id}: ${t.repo}@${t.headSha.slice(0, 12)}, ${t.steps.length} step${t.steps.length === 1 ? "" : "s"}${t.patch ? ", with a patch" : ""}`);
+  if (t.source === "clone") await fetchCloneSource(e, client, t);
   return 0;
+}
+
+/**
+ * A repo that is not public: the tar of the task's commit from the coordinator's clone, read with the pod key (only this stage
+ * holds one) into the task's volume, where the source stage unpacks it. An answer other than the tar, a cut stream or one over
+ * the cap is written down for the source stage to report, as a failed download is; the task itself was read, so the stage passes.
+ */
+async function fetchCloneSource(e: PodEnv, client: WorkerApi, t: PodTask): Promise<void> {
+  const tar = join(e.work, CLONE_TAR), part = `${tar}.part`, refusal = join(e.work, CLONE_REFUSAL);
+  const refuse = (a: CloneSourceAnswer) => {
+    rmSync(part, { force: true });
+    writeFileSync(refusal, JSON.stringify(a), { mode: 0o600 });
+    e.log(`source: ${a.error}`);
+  };
+  const maxBytes = t.sourceMaxBytes ?? SOURCE_MAX_MIB_DEFAULT * 1024 ** 2;
+  const cap = cloneTarCap({ ...DEFAULT_EXTRACT_LIMITS, maxBytes });
+  let got = 0;
+  try {
+    const r = await client.source(t.id);
+    if (!r.ok) return refuse(r);
+    const capped = (async function* () {
+      for await (const c of Readable.fromWeb(r.body as never) as AsyncIterable<Buffer>) {
+        got += c.length;
+        if (got > cap) throw new SourceTooLarge("source tar too large");
+        yield c;
+      }
+    })();
+    await pipeline(Readable.from(capped), createWriteStream(part, { mode: 0o600 }));
+    // A refusal an earlier run of this stage left on the volume must not override this tar.
+    rmSync(refusal, { force: true });
+    renameSync(part, tar);
+    e.log(`source: ${got} bytes from AutoCraft's clone`);
+  } catch (err) {
+    if (err instanceof SourceTooLarge) return refuse({ status: 413, error: err.message, refused: "size", bytes: got, limitBytes: maxBytes });
+    return refuse({ status: 0, error: `the source stream failed: ${(err as Error).message}` });
+  }
+}
+
+/**
+ * Unpacks the clone source the task stage left (fetchCloneSource), or throws the refusal it wrote down. The files stay until the
+ * source stage has reported (sourcePhase), so a rerun of the stage on the same volume finds them.
+ */
+async function unpackCloneSource(e: PodEnv, dest: string, limits: ExtractLimits): Promise<number> {
+  const tar = join(e.work, CLONE_TAR), refusal = join(e.work, CLONE_REFUSAL);
+  if (existsSync(refusal)) throw cloneSourceError(JSON.parse(readFileSync(refusal, "utf8")) as CloneSourceAnswer);
+  if (!existsSync(tar)) throw new TarError("the task stage left no source");
+  return await extractCloneSource(createReadStream(tar) as AsyncIterable<Buffer>, dest, limits);
 }
 
 /** Writes the report the runner reads from pod status. */
@@ -69,10 +130,20 @@ function report(e: PodEnv, o: object): void {
   writeFileSync(e.message, text);
 }
 
+/** The source stage; the clone source's tar and refusal (fetchCloneSource) go once it has reported, whatever it reported. */
 async function sourcePhase(e: PodEnv): Promise<number> {
+  try {
+    return await sourceStage(e);
+  } finally {
+    rmSync(join(e.work, CLONE_TAR), { force: true });
+    rmSync(join(e.work, CLONE_REFUSAL), { force: true });
+  }
+}
+
+async function sourceStage(e: PodEnv): Promise<number> {
   const fail = (summary: string) => {
     e.log(summary);
-    report(e, { ok: false, summary: summary.slice(0, 300) });
+    report(e, { ok: false, summary: summary.slice(0, SOURCE_SUMMARY_MAX) });
     return 1;
   };
   let t: PodTask;
@@ -81,35 +152,44 @@ async function sourcePhase(e: PodEnv): Promise<number> {
   } catch (err) {
     return fail(`source: the task file is missing (${(err as Error).message})`);
   }
+  const slugOf = slugIn(t.owners);
   const src = join(e.work, "src");
   for (const d of [src, join(e.work, "target"), join(e.work, "cache", "cargo"), join(e.work, "ext"), join(e.work, "scratch"), ...t.steps.map((_, i) => join(e.work, "out", String(i)))]) {
     mkdirSync(d, { recursive: true });
   }
   e.log(`fetching source for ${t.repo}@${t.headSha.slice(0, 12)}`);
+  // The repo's source size limit (setting source_max_mib) bounds the unpacked tree and, with gzip's margin, the download; a task
+  // from a coordinator that sends none takes the setting's default. The pod counts the files' bytes alone (extractTar), while the
+  // workspace seed counts the archive's headers and padding too (workspace-launch.ts sourceBytes): the pod's measure is the looser.
+  // A refusal over the limit names the setting that gives it; a build pod has no cap of its own.
+  const maxBytes = t.sourceMaxBytes ?? SOURCE_MAX_MIB_DEFAULT * 1024 ** 2;
+  // A repo that is not public: the task stage read its tar from AutoCraft's clone (fetchCloneSource), unpacked here by the same rules.
   try {
-    e.log(`unpacked ${await downloadAndExtract(t.sourceUrl, src, MAX_SOURCE_BYTES, undefined, e.fetchImpl)} files`);
+    const limits = { ...DEFAULT_EXTRACT_LIMITS, maxBytes };
+    e.log(`unpacked ${t.source === "clone" ? await unpackCloneSource(e, src, limits) : await downloadAndExtract(t.sourceUrl, src, sourceDownloadCap(maxBytes), limits, e.fetchImpl)} files`);
   } catch (err) {
-    return fail(`source failed: ${(err as Error).message}`);
+    return fail(sourceFailure(err, { repo: t.repo, sha: t.headSha, setting: taskSourceSetting(t.repo, t) }));
   }
   if (t.patch !== undefined) {
     const err = await applyPatch(t.patch, src, join(e.work, "scratch"));
     e.log(err ?? "patch applied");
     if (err) return fail(err);
   }
-  const out = { ok: true, env: {} as Record<string, string>, mounts: [] as { sub: string; target: string }[], packages: [] as string[], craftFontsRef: null as string | null, craftI18nRev: null as string | null, cacheVersion: null as string | null, warmCommand: null as string | null, cargoLock: cargoLockOf(src) };
+  const config = gateConfigOf(t.gateConfig);
+  const out = { ok: true, env: {} as Record<string, string>, mounts: [] as { sub: string; target: string }[], packages: [] as string[], checkouts: checkoutRefs(null, config.checkouts), cacheVersion: null as string | null, warmCommand: null as string | null, cargoLock: cargoLockOf(src) };
   try {
-    const gate = t.baseSha ? await resolveGate(t.repo, t.baseSha, e.fetchImpl) : null;
-    if (!t.baseSha || !gate) e.log(`${t.baseSha ? "no CI gate for this repo at the base commit" : "no base commit for this task"}; the steps run in the toolchain image as it is`);
+    const gate = t.baseSha ? await resolveGate(t.repo, t.baseSha, slugOf, config, e.fetchImpl) : null;
+    if (!t.baseSha || !gate) e.log(`${!t.baseSha ? "no base commit for this task" : config.workflow === null ? "no gate workflow is configured" : "no CI gate for this repo at the base commit"}; the steps run in the toolchain image as it is`);
     else {
-      const g = await gateInputs(e.work, t.repo, t.baseSha, gate, { fetchImpl: e.fetchImpl, log: e.log });
+      const g = await gateInputs(e.work, gate, { slugOf, gate: config, fetchImpl: e.fetchImpl, log: e.log });
       const root = realpathSync(e.work);
-      Object.assign(out, { env: g.env, packages: gate.packages, craftFontsRef: gate.craftFontsRef, craftI18nRev: g.craftI18nRev, cacheVersion: gate.cacheVersion, warmCommand: t.warm ? gate.warmCommand : null, mounts: g.mounts.map((m) => ({ sub: relative(root, realpathSync(m.source)), target: m.target })) });
-      e.log(`environment: gate ${gate.gateRef} (gate.yml sha256 ${gate.gateSha256?.slice(0, 16) ?? "unknown"}), packages ${gate.packages.join(" ") || "none"}, craft-fonts ${gate.craftFontsRef?.slice(0, 12) ?? "none"}, craft-i18n ${g.craftI18nRev?.slice(0, 12) ?? "none"}, cache version ${gate.cacheVersion ?? "none"}, gate env ${Object.keys(gate.env).join(", ") || "none"}${t.warm ? `, warm-command ${gate.warmCommand ? "from the gate" : "none (the default warm build)"}` : ""}`);
+      Object.assign(out, { env: g.env, packages: gate.packages, checkouts: checkoutRefs(gate, config.checkouts), cacheVersion: gate.cacheVersion, warmCommand: t.warm ? gate.warmCommand : null, mounts: g.mounts.map((m) => ({ sub: relative(root, realpathSync(m.source)), target: m.target })) });
+      e.log(`environment: gate ${gate.gateRef} (gate workflow sha256 ${gate.gateSha256?.slice(0, 16) ?? "unknown"}), packages ${gate.packages.join(" ") || "none"}, ${checkoutsLine(out.checkouts)}, cache version ${gate.cacheVersion ?? "none"}, gate env ${Object.keys(gate.env).join(", ") || "none"}${t.warm ? `, warm-command ${gate.warmCommand ? "from the gate" : "none (the default warm build)"}` : ""}`);
     }
   } catch (err) {
     return fail(`environment failed: ${(err as Error).message}`);
   }
-  if (e.warmCommit) await writeChanged(e.work, t.repo, e.warmCommit, e.log);
+  if (e.warmCommit) await writeChanged(e.work, t.repo, e.warmCommit, e.log, slugOf);
   report(e, out);
   return 0;
 }
@@ -206,7 +286,8 @@ export async function mirrorWaitPhase(e: PodEnv, address: string | undefined, po
  *   SIGNING_KEY      private key PEM file (publish)
  *   TARGET, CARGO_HOME  the dirs to fill or publish; restore skips one that is unset. Publish them at the paths the
  *                    build used: the manifest records them, and cargo's fingerprints only match at the same paths.
- *   CHECKOUT, IMAGE, ENV_HASH  recorded in the manifest header
+ *   CHECKOUT, IMAGE, ENV_HASH  recorded in the manifest header; on a restore, ENV_HASH (the producer's CI env) decides
+ *                    whether the gate's checkouts get old mtimes (restoredMtimes)
  *   TOOLCHAIN_DIR    where the pod's toolchain-id container wrote `rustc -vV` and the image's toolchain file
  *                    (src/warm/toolchain.ts): publish records them, restore matches versions on them
  *   REPO, COMMIT     default to the task file's repo and head
@@ -217,6 +298,7 @@ export async function mirrorWaitPhase(e: PodEnv, address: string | undefined, po
  *   IMAGE            on a restore: a version built with another toolchain image is a cold start, unless its rustc and
  *                    toolchain key match TOOLCHAIN_DIR's
  *   GC_KEEP (3), GC_MIN_AGE_HOURS (24, publish uses it too), GC_CAP_GB (150)
+ *   SOURCE           on a restore: the key's dir in the node's warm store (read-only); files it holds are copied, not fetched
  * A configuration error fails every phase (exit 1); only store and content problems make warm-restore a cold start.
  */
 function warmOptions(env: NodeJS.ProcessEnv, e: PodEnv) {
@@ -285,7 +367,13 @@ async function restorePhase(e: PodEnv, env: NodeJS.ProcessEnv): Promise<number> 
   const verifyKeys = w.verifyKeys();
   const store = w.store(false);
   const dirs = Object.values(roots).filter((d): d is string => d !== undefined);
-  const out = (o: object) => writeFileSync(e.message, JSON.stringify(o).slice(0, MESSAGE_MAX));
+  // The node's own copy (its warm store, mounted read-only when the runner found its volume): files it holds are copied
+  // from it, by reflink where the file system has one, and only the rest are fetched.
+  const source = w.v("SOURCE");
+  const node = source ? nodeVersion(source, key, verifyKeys) : null;
+  if (node && "why" in node) e.log(`warm restore: the node's copy of ${key} is not used (${node.why}); every file is fetched`);
+  const reflink = source ? probeReflink(join(source, "current", "latest.json"), e.work) : null;
+  const out = (o: object) => writeFileSync(e.message, JSON.stringify(reflink === null ? o : { reflink, ...o }).slice(0, MESSAGE_MAX));
   const cold = (summary: string, badBlobs: string[] = []) => {
     e.log(`${summary}; cold start`);
     const badFile = w.v("BAD_BLOBS_FILE");
@@ -342,7 +430,7 @@ async function restorePhase(e: PodEnv, env: NodeJS.ProcessEnv): Promise<number> 
       out({ ok: true, warm: null, badBlobs: [], summary });
       return 0;
     }
-    const r = await store.restore(key, roots, verifyKeys);
+    const r = await store.restore(key, roots, verifyKeys, node && "previous" in node ? node.previous : undefined);
     if (!r) return cold(`warm restore: the store has no version of ${key}`);
     const refused = image ? toolchainRefusal({ image: r.manifest.header.image, rustc: r.manifest.header.rustc, toolchain: r.manifest.header.toolchain ?? null }, now) : null;
     if (refused) {
@@ -353,8 +441,10 @@ async function restorePhase(e: PodEnv, env: NodeJS.ProcessEnv): Promise<number> 
     await dropLocks();
     writeMark();
     const s = r.stats;
-    const summary = `warm restore: ${key}@${r.latest.commit.slice(0, 12)}, ${s.files} files (${(s.bytes / 1024 ** 3).toFixed(2)} GB), ${s.fetched} fetched, ${s.linked + s.copied} linked or copied, in ${((Date.now() - t0) / 1000).toFixed(1)} s`;
+    const summary = `warm restore: ${key}@${r.latest.commit.slice(0, 12)}, ${s.files} files (${(s.bytes / 1024 ** 3).toFixed(2)} GB), ${s.fetched} fetched, ${s.cloned ? `${s.cloned} copied from the node's copy, ` : ""}${s.linked + s.copied} linked or copied, in ${((Date.now() - t0) / 1000).toFixed(1)} s`;
     e.log(summary);
+    const envHash = w.v("ENV_HASH");
+    if (envHash !== undefined) e.log(`warm restore: ${restoredMtimes(e.work, r.latest.commit, r.manifest.header, envHash)}`);
     out({ ok: true, warm: { key, commit: r.latest.commit, stored: r.latest.stored, image: r.manifest.header.image, envHash: r.manifest.header.envHash, files: s.files, bytes: s.bytes, fetched: s.fetched, fetchedBytes: s.fetchedBytes }, summary });
     return 0;
   } catch (err) {
@@ -368,6 +458,41 @@ async function restorePhase(e: PodEnv, env: NodeJS.ProcessEnv): Promise<number> 
       return 1;
     }
     return cold(`warm restore failed: ${(err as Error).message}`, err instanceof BadBlobError ? [err.sha256] : []);
+  }
+}
+
+/** The node's current version of `key` under `source` (its warm store), verified as warm-copy verifies it, as a previous tree to copy from. */
+function nodeVersion(source: string, key: string, keys: KeyObject[]): { previous: Previous } | { why: string } {
+  try {
+    const gen = readlinkSync(join(source, "current"));
+    if (!/^gen-[0-9a-f]{12}(-[0-9]+)?$/.test(gen)) return { why: "it holds no current version" };
+    const cur = join(source, gen);
+    const l = parseLatest(key, readFileSync(join(cur, "latest.json"), "utf8"));
+    if (!l || !verifyLatest(l, keys)) return { why: "its record is not signed by a known key" };
+    const buf = readFileSync(join(cur, "manifest.zst"));
+    if (createHash("sha256").update(buf).digest("hex") !== l.sha256) return { why: "its manifest does not match its signed record" };
+    const st = lstatSync(join(cur, "target"));
+    return { previous: { manifest: decodeManifest(buf), roots: { target: join(cur, "target") }, uid: st.uid, gid: st.gid, copy: true } };
+  } catch (err) {
+    return { why: (err as Error).message.slice(0, 200) };
+  }
+}
+
+/**
+ * A producer's checkout mtimes for a build on the restored version of `commit`, as warm-copy sets a consumer's: unchanged
+ * files to 2001, the gate's checkouts too when the version was built with this CI env. Without it every workspace crate, and
+ * every crate that reads the gate's checkouts, rebuilds on each producer run. A failure part way leaves files at their
+ * unpack time, which counts them as changed.
+ */
+function restoredMtimes(work: string, commit: string, header: ManifestHeader, envHash: string): string {
+  if (!existsSync(join(work, "src"))) return "no checkout in the task's volume; its mtimes stay as unpacked";
+  const trimmed = header.trimmed === true;
+  try {
+    const src = setMtimes(work, commit, trimmed);
+    if (!trimmed || header.envHash !== envHash) return `${src}; the gate's checkouts count as changed (${trimmed ? "built with another CI env" : "untrimmed version"})`;
+    return `${src}; ${setExtMtimes(work)} files of the gate's checkouts set to 2001-01-01`;
+  } catch (err) {
+    return `could not set the checkout's mtimes (${(err as Error).message}); every file not yet set counts as changed`;
   }
 }
 
@@ -420,7 +545,13 @@ export async function podPhase(phase: string | undefined, env: NodeJS.ProcessEnv
     if (phase === "warm-restore") return await warmRestorePhase(e, env);
     if (phase === "warm-publish") return await warmPublishPhase(e, env);
     if (phase === "warm-gc") return await warmGcPhase(e, env);
-    if (phase === "warm-copy") return await warmCopyPhase(e.work, env, e.log);
+    if (phase === "warm-copy") {
+      const rc = await warmCopyPhase(e.work, env, e.log);
+      // What the runner learns about the node: whether its warm store reflinks into this volume (src/data/build/build-state.ts).
+      const reflink = rc === 0 && env.AUTOCRAFT_WARM_SOURCE ? probeReflink(join(env.AUTOCRAFT_WARM_SOURCE, "current", "latest.json"), e.work) : null;
+      if (reflink !== null) writeFileSync(e.message, JSON.stringify({ reflink }));
+      return rc;
+    }
   } catch (err) {
     e.log(`${phase} failed: ${(err as Error).message}`);
     return 1;

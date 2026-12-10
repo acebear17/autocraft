@@ -21,6 +21,7 @@ import { Th } from "../../ui/atoms/Th";
 import { ROLE_LABEL, ROLES } from "./parts";
 import { useWrite } from "../../lib/hooks";
 import { useNow } from "../../lib/useNow";
+import { t } from "../../../../src/i18n/index.ts";
 
 export function AccessView({ user }: ViewProps) {
   const { data, error } = useQuery("access", (api) => api.access.overview());
@@ -30,6 +31,7 @@ export function AccessView({ user }: ViewProps) {
       {data && (
         <>
           <AccessList entries={data.entries} me={user.login} />
+          <AgentLimits entries={data.entries} defaults={data.agentDefaults} me={user.login} />
           <Sessions sessions={data.sessions} />
           <AgentTokens tokens={data.tokens} />
         </>
@@ -183,6 +185,106 @@ function Remove({ e, write }: { e: AccessEntry; write: Write }) {
   );
 }
 
+/** The limit typed in a field: empty is the instance setting (null); otherwise a whole number, which the server checks. */
+const limitOf = (v: string): number | null => (v.trim() === "" ? null : Number(v.trim()));
+
+/** The fields the operator typed in; a field not in it shows, and keeps, what the entry holds now. */
+type LimitEdit = { workspaces?: string; builds?: string };
+
+/** An operator's limits for one login's agents: live agent workspaces and agent build pods at once, over the instance settings. */
+function AgentLimits({ entries, defaults, me }: { entries: AccessEntry[]; defaults: { workspaces: number; builds: number }; me: string }) {
+  const api = useApi();
+  const write = useWrite();
+  const [login, setLogin] = useState("");
+  const [edit, setEdit] = useState<LimitEdit>({});
+  const set = entries.filter((e) => e.agentWorkspaces !== null || e.agentBuilds !== null);
+  const current = entries.find((x) => x.login === login);
+  const text = (v: number | null | undefined) => (v == null ? "" : String(v));
+  const workspaces = edit.workspaces ?? text(current?.agentWorkspaces);
+  const builds = edit.builds ?? text(current?.agentBuilds);
+  const pick = (l: string) => {
+    setLogin(l);
+    setEdit({});
+  };
+  // Only what was edited is sent, so a limit another operator changed, or a Clear, is not written back from a stale form.
+  const save = () =>
+    void write
+      .run("limits", () => api.access.setLimits(login, { ...(edit.workspaces !== undefined && { workspaces: limitOf(edit.workspaces) }), ...(edit.builds !== undefined && { builds: limitOf(edit.builds) }) }))
+      .then((ok) => {
+        if (ok) setEdit({});
+      });
+  const edited = edit.workspaces !== undefined || edit.builds !== undefined;
+  const shown = (v: number | null, d: number) => (v === null ? <span className="text-ink/65">{t("{n} (default)", { n: d })}</span> : v);
+  return (
+    <Block
+      className="mt-4"
+      flush
+      title={<span className="flex items-center gap-2">{t("Agent limits per login")} <Count n={set.length} /></span>}
+      aside={t("Without a limit here, a login holds at most {workspaces} live agent workspaces (agent_workspaces_per_login) and runs at most {builds} agent build pods at once (agent_build_slots_per_login, never above agent_build_slots).", defaults)}
+    >
+      <form
+        className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (login && edited) save();
+        }}
+      >
+        <Select aria-label={t("Login")} value={login} onChange={(e) => pick(e.target.value)}>
+          <option value="">{t("Login…")}</option>
+          {entries.map((e) => (
+            <option key={e.login} value={e.login}>
+              {e.login}
+            </option>
+          ))}
+        </Select>
+        <Input type="number" min={1} max={1000} step={1} value={workspaces} onChange={(e) => setEdit((x) => ({ ...x, workspaces: e.target.value }))} placeholder={t("Workspaces: {n}", { n: defaults.workspaces })} aria-label={t("Workspaces: {n} (live agent workspaces; empty keeps the default)", { n: defaults.workspaces })} className="w-full sm:w-40" />
+        <Input type="number" min={1} max={1000} step={1} value={builds} onChange={(e) => setEdit((x) => ({ ...x, builds: e.target.value }))} placeholder={t("Build pods: {n}", { n: defaults.builds })} aria-label={t("Build pods: {n} (agent build pods at once; empty keeps the default)", { n: defaults.builds })} className="w-full sm:w-40" />
+        <Button type="submit" variant="primary" disabled={!login || !edited} loading={write.busy === "limits"} className="max-md:h-11">
+          {t("Save")}
+        </Button>
+      </form>
+      <ErrorLine error={write.error} className="px-4 pt-3" />
+      {set.length === 0 ? (
+        <EmptyState>{t("Every login has the defaults.")}</EmptyState>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[560px] border-collapse text-sm">
+            <thead className="bg-ink/[0.03] text-xs">
+              <tr className="border-b border-line">
+                <Th>{t("Login")}</Th>
+                <Th right className="w-[170px]">{t("Live workspaces")}</Th>
+                <Th right className="w-[170px]">{t("Build pods at once")}</Th>
+                <th className="w-[160px]" aria-label={t("Clear")} />
+              </tr>
+            </thead>
+            <tbody>
+              {set.map((e) => (
+                <tr key={e.login} className="h-10 border-b border-line last:border-0 hover:bg-ink/[0.03]">
+                  <td className="px-3">
+                    <Who login={e.login} me={me} />
+                  </td>
+                  <td className="num px-3 text-right">{shown(e.agentWorkspaces, defaults.workspaces)}</td>
+                  <td className="num px-3 text-right">{shown(e.agentBuilds, defaults.builds)}</td>
+                  <td className="px-3 text-right">
+                    <ConfirmButton
+                      label={t("Clear")}
+                      confirmLabel={t("Give {login} the defaults", { login: e.login })}
+                      loading={write.busy === `clear:${e.login}`}
+                      onConfirm={() => void write.run(`clear:${e.login}`, () => api.access.setLimits(e.login, { workspaces: null, builds: null })).then((ok) => {
+                        if (ok && e.login === login) setEdit({});
+                      })}
+                    />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Block>
+  );
+}
+
 /** "Safari on iPhone" from a user agent string. */
 function browser(ua: string | null): string {
   if (!ua) return "Unknown browser";
@@ -306,7 +408,8 @@ function AgentTokens({ tokens }: { tokens: AccessToken[] }) {
                   <td className="px-3 text-ink/70">
                     {t.label ?? ""}
                     <Badge className={t.label ? "ml-2" : undefined}>{t.kind === "runner" ? "Task Runner" : "MCP Connector"}</Badge>
-                    {t.canAnswer && <Badge className="ml-2">answers decisions</Badge>}
+                    {t.restricted && <Badge className="ml-2">Restricted</Badge>}
+                    {t.canAnswer && <Badge className="ml-2">sends commands</Badge>}
                   </td>
                   <td className="num whitespace-nowrap px-3 text-ink/65">{day(t.createdAt)}</td>
                   <td className="num whitespace-nowrap px-3 text-ink/65">{t.lastUsedAt ? <TimeAgo iso={t.lastUsedAt} /> : "never"}</td>

@@ -1,0 +1,43 @@
+# Toolchain image "node-24" for build and workspace pods of Node and TypeScript repositories (docs/operations.md "Build
+# pods", "Node repositories"). A repository gets it when its toolchain is node-24 (src/build/toolchain-choice.ts).
+#
+# Node 24 LTS and pnpm are pinned. pnpm is installed with npm, as in the AutoCraft image, not through corepack: corepack's
+# shim downloads whatever version a repository's `packageManager` field names, which an offline step cannot do. pnpm's own
+# switch to that version is turned off for the same reason (pnpm_config_pm_on_fail=ignore; pnpm 11.28 has no effect from
+# manage_package_manager_versions, and the steps set pm_on_fail themselves too). git, python3, make and g++ come with the
+# base image, for native modules; node-gyp builds against this Node's headers (npm_config_nodedir), so it needs no download.
+# The base is Debian 13, as in the AutoCraft image: AutoCraft's own suite runs `git merge-tree --merge-base`, which needs
+# git 2.40 (Debian 12 has 2.39). zstd is for the warm store, which AutoCraft's suite also runs.
+#
+# Workspace pods use the same image: Xvfb, x11-utils, xauth and ImageMagick for the virtual display and screenshots, ripgrep
+# for the grep tool, and the fallback fonts the Rust image has, so screenshots show the same glyphs.
+#
+# The last step writes the toolchain file /usr/local/share/autocraft/toolchain.txt (src/warm/toolchain.ts): the Node and pnpm
+# releases and the versions of the C toolchain, the tools native builds run (make, python3) and every `-dev` package.
+#
+#   podman build -f deploy/container/Containerfile.node-24 -t node-24 deploy/container
+FROM docker.io/library/node:24.22.2-trixie
+
+ENV pnpm_config_pm_on_fail=ignore \
+    npm_config_nodedir=/usr/local \
+    npm_config_update_notifier=false \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      xvfb x11-utils xauth libgl1-mesa-dri imagemagick ripgrep jq zstd \
+      fonts-dejavu-core fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji; \
+    git --version; zstd --version; \
+    rm -rf /var/lib/apt/lists/*; \
+    npm install -g pnpm@11.28.10; \
+    npm cache clean --force; \
+    pnpm --version; \
+    mkdir -p /usr/local/share/autocraft; \
+    { node --version; pnpm --version; \
+      dpkg-query -W -f '${binary:Package} ${Version}\n' \
+        | LC_ALL=C grep -E '^((gcc|g\+\+|cpp|binutils|pkg-config|pkgconf)(-[^: ]+)?|make|python3|python3\.[0-9]+|[^: ]+-dev)(:[a-z0-9]+)? ' | LC_ALL=C sort; } > /usr/local/share/autocraft/toolchain.txt; \
+    chmod 0644 /usr/local/share/autocraft/toolchain.txt
+
+# The uid build and workspace pods run as (the AutoCraft image's); steps write only to their mounts.
+USER 10001:10001

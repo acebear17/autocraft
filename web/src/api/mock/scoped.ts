@@ -4,14 +4,20 @@ import type { Api } from "../client";
 import { requestProject } from "../scope";
 
 /** The Api calls whose server routes are `scoped` (src/dash/api/index.ts). */
-const SCOPED = new Set(["decisions.list", "needs", "needsOutside", "items", "itemStatusList", "activity", "now", "nowFeed", "live", "home", "next", "queuePage", "queue", "queueBatches", "work"]);
+const SCOPED = new Set(["v2.items", "v2.home", "v2.queue", "v2.agents", "v2.stats", "v2.statsCost", "v2.statsRates"]);
+
+/** The repo a list row names: its own `repo`, or its item's (the new core's rows carry `item: { repo, number }`). */
+function repoOf(x: unknown): string | null {
+  if (!x || typeof x !== "object") return null;
+  const o = x as { repo?: unknown; item?: { repo?: unknown } | null };
+  if (typeof o.repo === "string") return o.repo;
+  return o.item && typeof o.item === "object" && typeof o.item.repo === "string" ? o.item.repo : null;
+}
 
 function narrow(v: unknown, repo: string, depth = 0): unknown {
   if (depth > 8 || v === null || typeof v !== "object") return v;
   if (Array.isArray(v)) {
-    return v
-      .filter((x) => !(x && typeof x === "object" && "repo" in x && typeof (x as { repo: unknown }).repo === "string" && (x as { repo: string }).repo !== repo))
-      .map((x) => narrow(x, repo, depth + 1));
+    return v.filter((x) => { const r = repoOf(x); return r === null || r === repo; }).map((x) => narrow(x, repo, depth + 1));
   }
   if (Object.getPrototypeOf(v) !== Object.prototype) return v;
   return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, narrow(x, repo, depth + 1)]));

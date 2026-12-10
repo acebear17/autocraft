@@ -1,20 +1,24 @@
 // The workspace tools against the real in-pod helper: a fake Kubernetes API runs deploy/container/ws locally, with /work
 // mapped to a scratch directory. Edits refuse a missing or ambiguous match and a file that changed under them, long
 // shell output comes back cut in the middle, writes keep a file's mode and go through links, shell time is counted by
-// the job's clock whatever the call files say, app_start refuses bad arguments and a fifth app, and the call limit holds
-// for a session rebuilt after a job restart. With Xvfb on the machine, the helper itself is run on a spare display: a
-// repeated app-start starts one app, and env values the shell treats specially cannot stop it recording the app.
+// the job's clock whatever the call files say, app_start refuses bad arguments and a fifth app, the call limit holds
+// for a session rebuilt after a job restart while a later run has its own budget, and a command killed for its ended run is
+// charged only up to the kill. With Xvfb on the machine, the helper itself is run on a spare display: a
+// repeated app-start starts one app, and env values the shell treats specially cannot stop it recording the app. An exec
+// that never connects is tried once more and then answered with an error, and the workspace serves the next call.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createEnv } from "../src/build/envs.ts";
-import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
+import { kubeApi, type ExecOptions, type ExecResult, type KPod, type KubeApi } from "../src/build/kube-api.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { SESSION_LIMITS, WorkspaceSession } from "../src/build/workspace-tools.ts";
-import { createWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
-import { connectDb } from "../src/db/open.ts";
+import { createWorkspace, EXEC_START, moveWorkspace, takeCallNumber } from "../src/build/workspaces.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -48,12 +52,13 @@ const api = kube as unknown as KubeApi;
 
 await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test" } }, "op");
 await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1)");
+await putRepos(db, { name: "open-app" });
 const ws = await createWorkspace(db, { repo: "open-app", baseSha: "a".repeat(40), envId: "pods", owner: "test" });
 assert.equal(ws, 1);
 await moveWorkspace(db, ws, ["requested"], "ready", { pod: "ws-1" });
 
-const queue = async (tool: string, args: unknown, state = "queued") => Number((await db.get(db.k.insertInto("workspace_calls")
-  .values({ workspace_id: ws, tool, args: JSON.stringify(args), state, created_at: new Date().toISOString() }).returning("id")))!.id);
+const queue = async (tool: string, args: unknown, state = "queued", runId: number | null = null) => Number((await db.get(db.k.insertInto("workspace_calls")
+  .values({ workspace_id: ws, tool, args: JSON.stringify(args), state, run_id: runId, created_at: new Date().toISOString() }).returning("id")))!.id);
 const session = new WorkspaceSession(db, api, ws);
 const call = async (tool: string, args: unknown) => await session.call(tool, args, await queue(tool, args));
 
@@ -184,12 +189,66 @@ test("app-start run twice with one call number starts one app, and the session's
     }
   });
 
-test("a session rebuilt after a restart still counts the calls made before it", async () => {
-  const done = await db.all(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", ws).where("state", "!=", "queued"));
+test("a command killed because its run ended is charged up to the kill in a session rebuilt after a restart", async () => {
+  // A foreground command with a 600 s limit that a job which then died left running.
+  const n = await takeCallNumber(db, ws);
+  await kube.exec("", "", "", [WS_POD_PATH, "run", String(n), "600", "--cwd", "/work/src", "--background", "--", "sleep", "30"], { maxOut: 4096, timeoutMs: 10_000 });
+  const at = new Date().toISOString();
+  const row = Number((await db.get(db.k.insertInto("workspace_calls").values({
+    workspace_id: ws, tool: "shell", args: JSON.stringify({ command: "sleep 30", timeout_sec: 600 }), state: "running", n, run_id: 5, created_at: at, started_at: at,
+  }).returning("id")))!.id);
+  assert.equal(await new WorkspaceSession(db, api, ws).stopShells([row]), 1);
+  // A background command's limit is the time its run has left.
+  const fresh = new WorkspaceSession(db, api, ws);
+  const bg = await queue("shell", { command: "true", background: true }, "queued", 5);
+  const r = await fresh.call("shell", { command: "true", background: true }, bg);
+  assert.ok(!r.isError, r.text);
+  const { acct } = JSON.parse((await db.get(db.k.selectFrom("workspace_calls").select("result").where("id", "=", bg)))!.result!) as { acct: { limit: number } };
+  assert.ok(acct.limit > SESSION_LIMITS.shellMs / 1000 - 60, `${acct.limit} s left`);
+});
+
+test("a session rebuilt after a restart still counts its run's calls, and a run that goes on in the workspace has its own", async () => {
+  const done = await db.all(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", ws).where("state", "!=", "queued").where("run_id", "is", null));
   const at = new Date().toISOString();
   const rows = Array.from({ length: SESSION_LIMITS.calls - done.length }, () => ({ workspace_id: ws, tool: "read", args: "{}", state: "done", created_at: at }));
   for (let k = 0; k < rows.length; k += 500) await db.run(db.k.insertInto("workspace_calls").values(rows.slice(k, k + 500)));
   const fresh = new WorkspaceSession(db, api, ws);
   const r = await fresh.call("read", { path: "lib.rs" }, await queue("read", { path: "lib.rs" }));
   assert.ok(r.isError && /calls are used up/.test(r.text), r.text);
+  const next = await fresh.call("read", { path: "lib.rs" }, await queue("read", { path: "lib.rs" }, "queued", 99));
+  assert.ok(!next.isError, next.text);
+});
+
+test("an exec that never connects is tried once more, answered with an error, and the next call runs", { timeout: 20_000 }, async () => {
+  // A cluster API that accepts the connection and never answers the exec's upgrade.
+  const sockets: Socket[] = [];
+  const silent = createServer((c) => { sockets.push(c); });
+  await new Promise<void>((r) => silent.listen(0, "127.0.0.1", r));
+  const port = (silent.address() as { port: number }).port;
+  const hung = kubeApi({ host: "127.0.0.1", port, tls: false });
+  let execs = 0;
+  const flaky = { ...api, listPods: kube.listPods.bind(kube), exec: (ns, pod, c, argv, o) => (++execs <= 2 ? hung.exec(ns, pod, c, argv, o) : kube.exec(ns, pod, c, argv, o)) } as KubeApi;
+  const was = EXEC_START.ms;
+  EXEC_START.ms = 300;
+  try {
+    writeFileSync(join(root, "src/notes.md"), "kept notes\n");
+    const s = new WorkspaceSession(db, flaky, ws);
+    // A run of its own: the earlier tests used up the budget of calls with no run.
+    const row = await queue("shell", { command: "cat notes.md" }, "queued", 77);
+    const r = await s.call("shell", { command: "cat notes.md" }, row);
+    assert.ok(r.isError && /workspace exec could not start/.test(r.text), r.text);
+    assert.equal(sockets.length, 2, "the exec was tried again on a new connection");
+    const stored = (await db.get(db.k.selectFrom("workspace_calls").select(["state", "result"]).where("id", "=", row)))!;
+    assert.equal(stored.state, "failed");
+    const result = JSON.parse(stored.result!) as { infra?: boolean; layer?: string; start?: string };
+    assert.deepEqual([result.infra, result.layer, result.start], [true, "cluster", "exec"]);
+
+    const next = await s.call("shell", { command: "cat notes.md" }, await queue("shell", { command: "cat notes.md" }, "queued", 77));
+    assert.ok(!next.isError, next.text);
+    assert.match(next.text, /kept notes/);
+  } finally {
+    EXEC_START.ms = was;
+    for (const c of sockets) c.destroy();
+    await new Promise((r) => silent.close(r));
+  }
 });

@@ -6,8 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { tmpdir } from "./world-db.ts";
-import type { Db } from "../src/db/index.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { sqliteOnly } from "./test-db.ts";
 
 const cols = async (db: Db, table: string): Promise<string[]> => (await db.prepare(`PRAGMA main.table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
@@ -26,7 +25,7 @@ test("the first release's database migrates in place and keeps its rows", { skip
   assert.ok((await cols(db, "comments")).includes("author_association"));
   assert.ok(!(await cols(db, "classifications")).includes("topics") && !(await cols(db, "classifications")).includes("area"), "dropped columns are gone");
   assert.ok((await cols(db, "tracked_repos")).includes("pipeline"));
-  for (const t of ["decisions", "opus_reviews", "verifications", "build_tasks", "jobs"]) assert.ok((await cols(db, t)).length > 0, `${t} exists`);
+  for (const t of ["item_state", "tasks", "task_runs", "questions", "item_events", "effects", "opus_reviews", "build_tasks", "jobs"]) assert.ok((await cols(db, t)).length > 0, `${t} exists`);
   assert.equal((await db.prepare("SELECT title FROM items WHERE repo = 'app' AND number = 1").get() as { title: string }).title, "Fix the crash");
   assert.equal((await db.prepare("SELECT type_label FROM classifications WHERE number = 1").get() as { type_label: string }).type_label, "bugfix");
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM comments").get() as { n: number }).n, 1);

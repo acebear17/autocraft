@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { after, test } from "node:test";
-import { kubeApi, KubeError } from "../src/build/kube-api.ts";
+import { kubeApi, KubeError, LocalInputError } from "../src/build/kube-api.ts";
 
 type Seen = { argv: string[]; stdin: Buffer[]; maxStdinFrame: number; stdinClosed: boolean; pong: boolean; clientClose: boolean };
 const seen = new Map<string, Seen>();
@@ -129,4 +129,19 @@ test("exec stops at maxOut and at the timeout, and a refused upgrade throws", as
     assert.ok(e instanceof KubeError && e.status === 403 && /forbidden/.test(e.message) && !/\u0007/.test(e.message));
     return true;
   });
+});
+
+test("an input that fails on its own is no transport failure; any other input failure is", async () => {
+  const failing = (e: Error) => (async function* () {
+    yield Buffer.from("partial");
+    throw e;
+  })();
+  const local = await api.exec("ns", "p", "work", ["hang"], { stdin: failing(new LocalInputError("git archive failed: bad object")), maxOut: 100, timeoutMs: 3000 });
+  assert.equal(local.exitCode, null);
+  assert.match(local.error ?? "", /the input failed: git archive failed: bad object/);
+  assert.equal(local.transport, undefined, "the pod connection did not fail");
+
+  const other = await api.exec("ns", "p", "work", ["hang"], { stdin: failing(new Error("socket reset")), maxOut: 100, timeoutMs: 3000 });
+  assert.match(other.error ?? "", /the input failed: socket reset/);
+  assert.equal(other.transport, true);
 });

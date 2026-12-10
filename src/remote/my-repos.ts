@@ -1,9 +1,9 @@
-// Each user's own repo picks for their user-local helpers, stored in `user_settings` under `repos` as a JSON list. Empty means
-// every repo. The per-repo Pipeline switch stays the operators' control: a picked repo whose pipeline is off has no calls.
-import { audit } from "../dash/audit.ts";
+// Each user's own repo picks for their user-local helpers (runners user settings, `repos`). Empty means every repo. The
+// per-repo Pipeline switch stays the operators' control: a picked repo whose pipeline is off has no calls.
+import { runnerChanged } from "./core-events.ts";
 import { trackedNames } from "../repos.ts";
 import type { Db } from "../db/index.ts";
-import { excluded } from "../db/kx.ts";
+import { loadUserSettings, saveUserSettings } from "../data/runners/index.ts";
 
 export const REPOS_KEY = "repos";
 /** The most repos one user may pick. */
@@ -11,7 +11,7 @@ export const MAX_PICKS = 500;
 
 /** The user's picked repos, sorted; empty when they never picked any (every repo). */
 export async function userRepos(db: Db, login: string): Promise<string[]> {
-  return reposOf((await db.get(db.k.selectFrom("main.user_settings").select("value").where("login", "=", login).where("key", "=", REPOS_KEY)))?.value);
+  return (await loadUserSettings(db, [login])).get(login.toLowerCase())!.repos;
 }
 
 /** The picks of a stored `repos` value (undefined: no row). */
@@ -36,25 +36,15 @@ export async function parseRepos(db: Db, raw: unknown): Promise<string[]> {
 
 /** Stores the user's picks; a change is audited. */
 export async function setUserRepos(db: Db, login: string, repos: string[]): Promise<string[]> {
-  const was = await userRepos(db, login);
-  await db.run(db.k.insertInto("main.user_settings").values({ login, key: REPOS_KEY, value: JSON.stringify(repos), updated_at: new Date().toISOString() })
-    .onConflict((oc) => oc.columns(["login", "key"]).doUpdateSet(excluded(["value", "updated_at"]))));
-  if (was.join("\n") !== repos.join("\n")) await audit(db, login, "my-repos", login, { repos, was });
-  return repos;
+  const saved = await saveUserSettings(db, login, { repos }, login);
+  await runnerChanged(db, login);
+  return saved.repos;
 }
 
 /**
- * The repos a claim may take calls from: the user's picks narrowed by the helper's own list, never widened by it. Null when
- * neither limits it. A call that names no repo is not limited by this (claimOrder checks only the repos a call names).
+ * The repos a Task Runner may take calls from: its user's picks, null when they picked none (every repo). A call that names no
+ * repo is not limited by this (the claim checks only the repos a call names).
  */
-export async function claimRepos(db: Db, login: string, helperRepos: readonly string[] | undefined): Promise<Set<string> | null> {
-  return claimReposOf(await userRepos(db, login), helperRepos);
-}
-
-/** claimRepos for picks already read. */
-export function claimReposOf(picks: readonly string[], helperRepos: readonly string[] | undefined): Set<string> | null {
-  if (!picks.length) return helperRepos ? new Set(helperRepos) : null;
-  if (!helperRepos) return new Set(picks);
-  const own = new Set(helperRepos);
-  return new Set(picks.filter((r) => own.has(r)));
+export function claimReposOf(picks: readonly string[]): Set<string> | null {
+  return picks.length ? new Set(picks) : null;
 }

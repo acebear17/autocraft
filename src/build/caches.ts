@@ -1,31 +1,31 @@
 // The warm caches report: what each node's warm-sync agent holds, where the runner placed each key, the warm producer's
-// state per repository and the crate mirror's git allowlist (GET /api/envs/caches, `autocraft-server envs caches`).
+// state per repository and the crate mirror's git allowlist (hand-kept and derived) (GET /api/envs/caches, `autocraft-server envs caches`).
 // Only the runner reads the Kubernetes API, so its pod launcher stores what it read in the settings row CACHE_REPORT_KEY
 // (CacheReporter); the dashboard and the CLI combine that with the warm tasks and settings in the database (cacheReport).
-// The row is bookkeeping for the planner and bumps only the `envs` topic (src/live.ts).
+// The row is bookkeeping for the planner and bumps only the `envs` topic (src/db/live.ts).
 import type { CacheHeld, CacheNode, CachePlaced, CacheRepo, CacheReport, TaskState } from "../../web/src/api/types.ts";
-import { mapLimit } from "../async-seq.ts";
 import { normalizeRepo } from "../cratemirror/git.ts";
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import { filtered, isHiddenRepo, type HiddenRepos } from "../hidden-sql.ts";
-import { trackedNames } from "../repos.ts";
-import { setting, writeSetting } from "../settings-read.ts";
+import { loadCacheReport, loadWarmReflink, saveWarmReport } from "../data/build/index.ts";
+import { loadTrackedRepos } from "../data/control/index.ts";
 import type { Placement } from "../warm/placement.ts";
 import type { NodeStatus } from "../warm/sync-agent.ts";
 import type { ConfigMapApi } from "./kube-api.ts";
 import { settingsOf } from "./pods.ts";
 import { autoWarmTarget } from "./sizing.ts";
-import { warmKeyOf, WARM_STEP } from "./tasks.ts";
+import { warmKeyOf } from "./tasks.ts";
 import { WARM_TARGETS } from "./warm-mount.ts";
 import type { WarmPlacer } from "./warm-place.ts";
-import { mainHead, warmCoverage, warmTaskImage, warmWriter } from "./warm-queue.ts";
+import { warmCoverage, warmTaskImage, warmWriter } from "./warm-queue.ts";
 import { STATUS_NAMESPACE, STATUS_STALE_MS, type WarmStatus } from "./warm-status.ts";
 
-export const CACHE_REPORT_KEY = "warm_report";
 /** The crate mirror's git allowlist (one `owner/repo` per line, `#` comments), in the warm status namespace. */
 export const MIRROR_ALLOWLIST_CONFIGMAP = "crate-mirror-git-allowlist";
 export const MIRROR_ALLOWLIST_DATA_KEY = "allowlist.txt";
+/** The list AutoCraft derives from the tracked repos' Cargo.lock files (src/build/mirror-sources.ts), with the same data key. */
+export const MIRROR_DERIVED_CONFIGMAP = "crate-mirror-git-derived";
 /** The row is rewritten at least this often while only report times move, and the allowlist is read this often. */
 const REFRESH_MS = 5 * 60_000;
 
@@ -38,15 +38,6 @@ export type StoredCaches = {
   placementNote: string | null;
   mirror: { allowlist: string[] | null; error: string | null; readAt: number } | null;
 };
-
-function parseStored(text: string | undefined): StoredCaches | null {
-  try {
-    const s = JSON.parse(text ?? "") as StoredCaches;
-    return s?.version === 1 && Array.isArray(s.nodes) ? s : null;
-  } catch {
-    return null;
-  }
-}
 
 /** The repositories in an allowlist file's text, sorted, as the mirror reads them. */
 export const parseAllowlist = (text: string): string[] =>
@@ -75,7 +66,9 @@ export class CacheReporter {
       const cm = await this.api!.getConfigMap(ns, name);
       const text = cm?.data?.[MIRROR_ALLOWLIST_DATA_KEY];
       if (text === undefined) return { allowlist: null, error: cm ? `ConfigMap ${name} in ${ns} has no ${MIRROR_ALLOWLIST_DATA_KEY}` : `ConfigMap ${name} is missing in ${ns}`, readAt };
-      return { allowlist: parseAllowlist(text), error: null, readAt };
+      // The mirror also serves the derived list (src/build/mirror-sources.ts); without that ConfigMap it serves the hand-kept one alone.
+      const derived = (await this.api!.getConfigMap(ns, MIRROR_DERIVED_CONFIGMAP))?.data?.[MIRROR_ALLOWLIST_DATA_KEY] ?? "";
+      return { allowlist: parseAllowlist(`${text}\n${derived}`), error: null, readAt };
     } catch (e) {
       return { allowlist: null, error: (e as Error).message.slice(0, 300), readAt };
     }
@@ -95,7 +88,7 @@ export class CacheReporter {
     // Node statuses are rewritten every 5 minutes with only `updated` moving: those changes wait for the refresh.
     const shape = JSON.stringify({ ...report, readAt: null, nodes: report.nodes.map((n) => ({ ...n, updated: 0 })), mirror: report.mirror && { ...report.mirror, readAt: 0 } });
     if (shape === this.shape && now - this.writtenAt < REFRESH_MS) return;
-    await writeSetting(db, CACHE_REPORT_KEY, full);
+    await saveWarmReport(db, full);
     this.written = full;
     this.shape = shape;
     this.writtenAt = now;
@@ -144,56 +137,31 @@ export function cacheNodes(stored: Pick<StoredCaches, "nodes" | "placement">, pu
   return { nodes, placement };
 }
 
-type TaskRow = { id: number; repo: string; state: string; summary: string | null; head_sha: string; ended_at: string | null; sandbox_env: string | null; warm_image: string | null };
-
 /** The report for a reader who may not see the `hidden` repositories. */
 export async function cacheReport(db: Db, hidden: HiddenRepos, now = Date.now()): Promise<CacheReport> {
-  const stored = parseStored(await setting(db, CACHE_REPORT_KEY));
-  const cov = await warmCoverage(db);
-  const warmTasks = () => db.k.selectFrom("build_tasks").where("step", "=", WARM_STEP);
-  const taskRepos = (await db.all(warmTasks().select("repo").distinct())).map((r) => r.repo);
-  const keyRepo = new Map([...await trackedNames(db), ...taskRepos, ...cov.added, ...cov.excluded].map((r) => [warmKeyOf(r), r]));
+  const [cov, tracked, writer, reflink] = await db.together(async () => await Promise.all([warmCoverage(db), loadTrackedRepos(db), warmWriter(db), loadWarmReflink(db)]));
+  const covered = new Map(cov.repos.map((r) => [r.repo, r.why]));
+  const known = [...new Set([...tracked.keys(), ...covered.keys(), ...cov.added, ...cov.excluded])];
+  const inputs = await loadCacheReport(db, known, { hiddenRepos: hidden, staff: false });
+  const stored = inputs.stored as StoredCaches | null;
+  const { taskRepos, last, done, bytes, heads } = inputs;
+  const keyRepo = new Map([...known, ...taskRepos].map((r) => [warmKeyOf(r), r]));
   const visible = (repo: string | null) => (repo ? !isHiddenRepo(hidden, repo) : !filtered(hidden));
   const repoOf = (key: string) => {
     const repo = keyRepo.get(key) ?? null;
     return visible(repo) ? repo : undefined;
   };
 
-  const covered = new Map(cov.repos.map((r) => [r.repo, r.why]));
   const listed = [...new Set([...covered.keys(), ...cov.added, ...cov.excluded, ...taskRepos])].filter((r) => visible(r)).sort();
-  const newestIds = async (done: boolean) => {
-    let q = warmTasks().select((eb) => eb.fn.max("id").as("id")).groupBy("repo");
-    if (done) q = q.where("state", "=", "done");
-    return (await db.all(q)).map((r) => Number(r.id));
-  };
-  const ids = [...await newestIds(false), ...await newestIds(true)];
-  const rows: TaskRow[] = ids.length
-    ? await db.all(db.k.selectFrom("build_tasks").select(["id", "repo", "state", "summary", "head_sha", "ended_at", "sandbox_env", "warm_image"]).where("id", "in", ids))
-    : [];
-  const last = new Map<string, TaskRow>(), done = new Map<string, TaskRow>();
-  for (const r of rows.sort((a, b) => a.id - b.id)) {
-    last.set(r.repo, r);
-    if (r.state === "done") done.set(r.repo, r);
-  }
   const keys = listed.map(warmKeyOf);
-  const bytes = new Map<string, number>();
-  const sizes = new Map<string, string>();
-  if (listed.length) {
-    for (const r of await db.all(db.k.selectFrom("main.settings").select(["key", "value"]).where("key", "in", keys.map((k) => `warm_bytes:${k}`)))) {
-      const n = Number(r.value);
-      if (Number.isSafeInteger(n) && n > 0) bytes.set(r.key.slice("warm_bytes:".length), n);
-    }
-    for (const r of await db.all(db.k.selectFrom("build_sizes").select(["repo", "warm_target"]).where("repo", "in", listed))) if (r.warm_target) sizes.set(r.repo, r.warm_target);
-  }
-  const heads = await mapLimit(listed, 8, async (r) => await mainHead(db, r));
-  const writer = await warmWriter(db);
+  const sizes = inputs.warmTargets;
 
   const published = new Map([...done.values()].map((r) => [warmKeyOf(r.repo), r.head_sha]));
   const { nodes, placement } = stored ? cacheNodes(stored, published, now, repoOf) : { nodes: [], placement: null };
   const freshNodes = stored?.nodes.filter((s) => now - s.updated <= STATUS_STALE_MS) ?? [];
 
   const repos = listed.map((repo, i): CacheRepo => {
-    const key = keys[i]!, head = heads[i] ?? null, l = last.get(repo), d = done.get(repo);
+    const key = keys[i]!, head = heads.get(repo) ?? null, l = last.get(repo), d = done.get(repo);
     const image = d ? warmTaskImage(d) : null;
     const set = sizes.get(repo);
     const isSet = (WARM_TARGETS as readonly string[]).includes(set ?? "");
@@ -205,14 +173,13 @@ export async function cacheReport(db: Db, hidden: HiddenRepos, now = Date.now())
       head,
       last: l ? { id: l.id, state: l.state as TaskState, summary: l.summary, headSha: l.head_sha, endedAt: l.ended_at } : null,
       published: d ? { id: d.id, headSha: d.head_sha, image, endedAt: d.ended_at } : null,
-      warmTarget: isSet ? (set as CacheRepo["warmTarget"]) : autoWarmTarget(b), warmTargetSource: isSet ? "operator" : "auto",
+      warmTarget: isSet ? (set as CacheRepo["warmTarget"]) : autoWarmTarget(b, reflink), warmTargetSource: isSet ? "operator" : "auto",
       bytes: b,
       nodes: d ? freshNodes.filter((s) => s.keys[key]?.commit === d.head_sha).length : 0, of: freshNodes.length,
     };
   });
 
-  const mirrorEnvs = (await db.all(db.k.selectFrom("build_envs").select(["id", "settings"]).where("kind", "=", "kubernetes").where("enabled", "=", 1).orderBy("id")))
-    .filter((e) => settingsOf(e.settings).crateMirror).map((e) => e.id);
+  const mirrorEnvs = inputs.kubeEnvs.filter((e) => settingsOf(e.settings).crateMirror).map((e) => e.id);
   const m = stored?.mirror;
   return {
     readAt: stored?.readAt ? iso(stored.readAt) : null,

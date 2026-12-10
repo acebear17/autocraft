@@ -3,35 +3,34 @@
 // data; nothing here executes it, renders it or puts it in a prompt.
 import { createHash } from "node:crypto";
 import { currentJobId } from "../agents/call.ts";
-import type { ItemShown, BuildSummary, BuildTask, BuildTaskDetail, Capabilities, Requires, SandboxEnv, TaskArtifact, TaskBatch, TaskFilter, TaskPage, TaskResult, TaskState, TaskStep } from "../../web/src/api/types.ts";
-import { audit } from "../dash/audit.ts";
-import { excludeHiddenExpr } from "../dash/api/visible.ts";
-import { shownLookup, shownMap } from "../dash/api/shown.ts";
-import { removeArtifacts } from "./artifacts.ts";
-import { BuildError, slotsOf } from "./envs.ts";
-import { draining } from "./worker-update.ts";
-import { baseScopeRepos } from "../pilot.ts";
-import { fastTask } from "../fasttrack.ts";
-import { featureOn } from "./features.ts";
-import { settingsOf } from "./pods.ts";
-import { warmClaim } from "./warm-queue.ts";
-import { slugOf } from "../owners.ts";
-import { mapSeq } from "../async-seq.ts";
-import type { AliasableExpression, SqlBool } from "kysely";
+import type { BuildSummary, BuildTask, BuildTaskDetail, Capabilities, Requires, SandboxEnv, TaskFilter, TaskPage, TaskResult, TaskStep } from "../../web/src/api/types.ts";
+import {
+  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTaskOnce as createTaskRowOnce, createTasks, loadInputTasks, loadJobStepTasks, moveTaskToJob, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
+  loadTaskStates, loadTasks, loadWorkerTask, pruneTaskBatch, QueueFullError, reapStaleTasks, startTasks, StatusError, TaskAccessError, touchTasks, loseTasks,
+  LOG_TAIL_BYTES, LOST_AFTER_MS, loadTaskSummary, MAX_CHUNK_BYTES, warmKeyOfRepo,
+} from "../data/build/index.ts";
+import type { ClaimInputs, EnvRecord, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
+import { WARM_TOOLCHAINS } from "../data/build/index.ts";
+import { readConfig, type Config } from "../data/control/index.ts";
+import { loadRepos } from "../data/mirror/index.ts";
+import { removeArtifactDirs } from "./artifacts.ts";
+import { BuildError, envSettings } from "./envs.ts";
+import { toolchainImage } from "./pods.ts";
+import { chooseTasks, claimConfigKeys, satisfies, type ChooseOptions, type Chosen, type ClaimFit, type FitTask } from "./choose.ts";
+import { knownOwners, slugOf } from "../owners.ts";
+import { checkoutsOf, NO_GATE, type GateConfig } from "../worker/ext-checkouts.ts";
+import { parseSourceOverLimit, SOURCE_MISSING, SOURCE_REFUSED } from "../worker/tarball.ts";
+import { gateConfig } from "./gate-settings.ts";
+import { sourceLimit, sourceLimits } from "./source-limit.ts";
+import { autocraftVersion, warmMinInterval, WARM_PRODUCER_REV } from "./warm-queue.ts";
 import type { Db } from "../db/index.ts";
-import { cols, inList, ref, type Eb, type Ex } from "../db/kx.ts";
 
-export const LOST_AFTER_MS = 2 * 60_000;
-/** A task is claimed at most this often: the first time and one requeue after a lost worker. */
-export const MAX_ATTEMPTS = 2;
-export const MAX_QUEUED = 500;
-/** Task rows and logs are kept ten years, like jobs; artifacts (built binaries) 30 days. */
-export const KEEP_MS = 3650 * 24 * 3600_000;
-export const ARTIFACT_KEEP_MS = 30 * 24 * 3600_000;
-export const MAX_LOG_BYTES = 20 * 1024 * 1024;
-export const MAX_CHUNK_BYTES = 64 * 1024;
-export const LOG_TAIL_BYTES = 64 * 1024;
-export const TERMINAL: TaskState[] = ["done", "failed", "cancelled", "lost"];
+export {
+  ARTIFACT_KEEP_MS, CONFIDENTIAL_WAIT, KEEP_MS, LOG_TAIL_BYTES, LOST_AFTER_MS, MAX_ATTEMPTS, MAX_CHUNK_BYTES, MAX_LOG_BYTES, MAX_QUEUED, PRIVATE_STEPS, TERMINAL, WARM_STEP,
+} from "../data/build/index.ts";
+export type { MemRow, NewTask, Warm } from "../data/build/index.ts";
+export type { ClaimFit, FitTask };
+export { satisfies };
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
@@ -39,44 +38,17 @@ const STEP_NAME_RE = /^[A-Za-z0-9 ._:-]{1,64}$/;
 const GLOB_RE = /^[A-Za-z0-9._*?/{},-]{1,200}$/;
 const nowIso = (): string => new Date().toISOString();
 
-type TaskRow = {
-  id: number; job_id: number | null; step: string; repo: string; number: number | null; head_sha: string; base_sha: string | null;
-  requires: string; priority: number; plan: string; state: TaskState; env_id: string | null; attempts: number;
-  queued_at: string; claimed_at: string | null; started_at: string | null; ended_at: string | null; heartbeat_at: string | null;
-  cancel_requested_at: string | null; results: string; summary: string | null; log_bytes: number; artifact_bytes: number;
-  patch?: string | null; warm_key?: string | null; warm_role?: string | null; sandbox_env?: string | null; warm_image?: string | null; warm_version?: string | null;
-  env_label?: string | null; default_branch?: string | null;
-};
-
-const json = <T>(s: string, fallback: T): T => {
-  try {
-    return JSON.parse(s) as T;
-  } catch {
-    return fallback;
-  }
-};
-
-export type NewTask = {
-  jobId?: number | null; step: string; repo: string; number?: number | null; headSha: string; baseSha?: string | null;
-  requires?: Requires; priority?: number; plan: TaskStep[];
-  /** Unified git diff applied to the checkout before the plan runs. */
-  patch?: string;
-  /** Tasks of one repo share a build cache under `key`: `build` fills it, `use` reads it. */
-  warm?: Warm;
-  /** A warm producer task: the toolchain image it was queued with. */
-  warmImage?: string;
-  warmVersion?: string;
-};
-
-export type Warm = { key: string; role: "use" | "build" };
-/** The step of the warm producer's builds (src/build/warm-queue.ts): only a `warmWriter` environment takes them, and it takes nothing else. */
-export const WARM_STEP = "warm";
-export const MAX_PATCH_BYTES = 1024 * 1024;
 /** A warm-cache key for a repo name: a readable slug (at most 49 characters) and a hash of the lowercased name, so distinct names never share a key; always valid. */
-export function warmKeyOf(name: string): string {
-  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 49).replace(/-+$/, "") || "repo";
-  return `${slug}-${createHash("sha256").update(name.toLowerCase()).digest("hex").slice(0, 14)}`;
-}
+export const warmKeyOf = warmKeyOfRepo;
+
+/** Maps the data module's refusals to the status errors the API answers with. */
+const mapped = (e: unknown): never => {
+  if (e instanceof QueueFullError) throw new BuildError(429, e.message);
+  if (e instanceof TaskAccessError || e instanceof StatusError) throw new BuildError(e.status, e.message);
+  throw e;
+};
+
+export const MAX_PATCH_BYTES = 1024 * 1024;
 const WARM_KEY_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 export function parseWarm(v: unknown): Warm {
@@ -87,7 +59,7 @@ export function parseWarm(v: unknown): Warm {
   return { key: o.key, role: o.role };
 }
 
-export function parsePatch(v: unknown): string {
+function parsePatch(v: unknown): string {
   if (typeof v !== "string" || v.length === 0) throw new BuildError(400, "patch must be a non-empty string");
   if (Buffer.byteLength(v) > MAX_PATCH_BYTES) throw new BuildError(400, "patch is larger than 1 MiB");
   if (v.includes("\0")) throw new BuildError(400, "patch must be text");
@@ -105,19 +77,25 @@ export function parseRequires(v: unknown): Requires {
     else if ((k === "display" || k === "gpu") && typeof x === "boolean") out[k] = x;
     else if ((k === "minMemGb" || k === "minDiskGb") && typeof x === "number" && x >= 0 && x <= 1e7) out[k] = x;
     else if (k === "toolchains" && Array.isArray(x) && x.length <= 40 && x.every((t) => typeof t === "string" && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$/.test(t))) out.toolchains = x as string[];
+    else if (k === "services" && Array.isArray(x) && x.every((v) => v === "postgres")) out.services = [...new Set(x as string[])];
     else throw new BuildError(400, `requires.${k} is not valid`);
   }
   return out;
 }
 
+/** The longest argument a step may have: a Node fetch carries its source check (SOURCE_CHECK_JS) inline. */
+const CMD_ARG_MAX = 32_768;
+
+const PARALLEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
 export function parsePlan(v: unknown): TaskStep[] {
   if (!Array.isArray(v) || v.length < 1 || v.length > 20) throw new BuildError(400, "plan must list 1 to 20 steps");
-  return v.map((s, i): TaskStep => {
+  const plan = v.map((s, i): TaskStep => {
     const o = s as Record<string, unknown> | null;
     const where = `plan[${i}]`;
     if (!o || typeof o !== "object") throw new BuildError(400, `${where} must be an object`);
     if (typeof o.name !== "string" || !STEP_NAME_RE.test(o.name)) throw new BuildError(400, `${where}.name is not valid`);
-    if (!Array.isArray(o.cmd) || o.cmd.length < 1 || o.cmd.length > 64 || o.cmd.some((a) => typeof a !== "string" || a.length > 8192 || a.includes("\0"))) throw new BuildError(400, `${where}.cmd must be 1 to 64 strings`);
+    if (!Array.isArray(o.cmd) || o.cmd.length < 1 || o.cmd.length > 64 || o.cmd.some((a) => typeof a !== "string" || a.length > CMD_ARG_MAX || a.includes("\0"))) throw new BuildError(400, `${where}.cmd must be 1 to 64 strings`);
     if (o.network !== "fetch" && o.network !== "none" && o.network !== "mirror") throw new BuildError(400, `${where}.network must be fetch, none or mirror`);
     if (typeof o.timeoutSec !== "number" || !Number.isInteger(o.timeoutSec) || o.timeoutSec < 1 || o.timeoutSec > 7200) throw new BuildError(400, `${where}.timeoutSec must be 1 to 7200`);
     const step: TaskStep = { name: o.name, cmd: o.cmd as string[], network: o.network, timeoutSec: o.timeoutSec };
@@ -129,12 +107,33 @@ export function parsePlan(v: unknown): TaskStep[] {
       if (typeof o.bare !== "boolean") throw new BuildError(400, `${where}.bare must be a boolean`);
       if (o.bare) step.bare = true;
     }
+    if (o.postgres !== undefined) {
+      if (typeof o.postgres !== "boolean") throw new BuildError(400, `${where}.postgres must be a boolean`);
+      if (o.postgres) step.postgres = true;
+    }
+    if (o.cpuFromRequest !== undefined) {
+      if (typeof o.cpuFromRequest !== "boolean") throw new BuildError(400, `${where}.cpuFromRequest must be a boolean`);
+      if (o.cpuFromRequest) step.cpuFromRequest = true;
+    }
+    if (o.parallel !== undefined) {
+      if (typeof o.parallel !== "string" || !PARALLEL_RE.test(o.parallel)) throw new BuildError(400, `${where}.parallel must be a short key (a-z, 0-9, -)`);
+      step.parallel = o.parallel;
+    }
     return step;
   });
+  // A parallel run is consecutive offline steps: the steps of one pod's regular containers (src/build/pods.ts stepPod).
+  plan.forEach((s, i) => {
+    if (s.parallel === undefined) return;
+    if (s.network !== "none") throw new BuildError(400, `plan[${i}].parallel is only for offline steps (network none)`);
+    if (i > 0 && plan[i - 1]!.parallel !== s.parallel && plan.slice(0, i - 1).some((x) => x.parallel === s.parallel)) {
+      throw new BuildError(400, `plan[${i}].parallel: the steps of a parallel run must be consecutive`);
+    }
+  });
+  return plan;
 }
 
-/** Queues a task. Used by pipeline steps and the CLI; the source is fetched by sha, so it must be a full commit id. */
-export async function createTask(db: Db, t: NewTask): Promise<number> {
+/** Checks a task a pipeline step or the CLI queues; the source is fetched by sha, so it must be a full commit id. */
+function checked(t: NewTask): NewTask {
   if (typeof t.step !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(t.step)) throw new BuildError(400, "step is not valid");
   if (typeof t.repo !== "string" || !REPO_RE.test(t.repo)) throw new BuildError(400, "repo is not valid");
   if (!SHA_RE.test(t.headSha)) throw new BuildError(400, "headSha must be a full lowercase commit id");
@@ -142,33 +141,93 @@ export async function createTask(db: Db, t: NewTask): Promise<number> {
   if (t.number != null && (!Number.isInteger(t.number) || t.number < 1)) throw new BuildError(400, "number is not valid");
   const priority = t.priority ?? 0;
   if (!Number.isInteger(priority) || priority < -100 || priority > 100) throw new BuildError(400, "priority must be -100 to 100");
-  const requires = parseRequires(t.requires);
   const plan = parsePlan(t.plan);
-  const patch = t.patch === undefined ? null : parsePatch(t.patch);
-  const warm = t.warm === undefined ? null : parseWarm(t.warm);
-  const queued = (await db.get(db.k.selectFrom("build_tasks").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "queued")))!.n;
-  if (queued >= MAX_QUEUED) throw new BuildError(429, `${MAX_QUEUED} tasks are already queued`);
-  const r = await db.get(db.k.insertInto("build_tasks").values({
-    job_id: t.jobId ?? currentJobId(), step: t.step, repo: t.repo, number: t.number ?? null, head_sha: t.headSha, base_sha: t.baseSha ?? null,
-    requires: JSON.stringify(requires), priority, plan: JSON.stringify(plan), state: "queued", queued_at: nowIso(),
-    patch, warm_key: warm?.key ?? null, warm_role: warm?.role ?? null, warm_image: t.warmImage ?? null, warm_version: t.warmVersion ?? null,
-  }).returning("id"));
-  return r!.id;
+  const requires = parseRequires(t.requires);
+  // A step's service is a requirement of the task, so only an environment that provides it claims the task.
+  if (plan.some((s) => s.postgres) && !requires.services?.includes("postgres")) requires.services = [...(requires.services ?? []), "postgres"];
+  return {
+    ...t, jobId: t.jobId ?? currentJobId(), priority, requires, plan,
+    ...(t.patch === undefined ? {} : { patch: parsePatch(t.patch) }), ...(t.warm === undefined ? {} : { warm: parseWarm(t.warm) }),
+  };
 }
 
-/** Whether an environment with these capabilities can run a task with these requirements. */
-export function satisfies(caps: Capabilities, req: Requires): boolean {
-  if (req.os && caps.os !== req.os) return false;
-  if (req.arch && caps.arch !== req.arch) return false;
-  if (req.display && !caps.display) return false;
-  if (req.gpu && !caps.gpu) return false;
-  if (req.toolchains && !req.toolchains.every((t) => caps.toolchains.includes(t))) return false;
-  if (req.minMemGb !== undefined && caps.memGb < req.minMemGb) return false;
-  if (req.minDiskGb !== undefined && caps.diskGb < req.minDiskGb) return false;
-  return true;
+/** Queues tasks; the whole set is refused (429) when the queue would pass MAX_QUEUED. Returns the ids in order. */
+export async function createTaskSet(db: Db, ts: NewTask[]): Promise<number[]> {
+  const rows = ts.map(checked);
+  return await createTasks(db, rows).catch(mapped);
 }
 
-export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; patch?: string; warm?: Warm };
+/** Queues a task. Used by pipeline steps and the CLI. */
+export async function createTask(db: Db, t: NewTask): Promise<number> {
+  return (await createTaskSet(db, [t]))[0]!;
+}
+
+/**
+ * A finished task stays reusable this long after its end (createTaskOnce): long enough for a restarted run to come back to it,
+ * well inside ARTIFACT_KEEP_MS, so its artifacts and logs are still there to read.
+ */
+export const REUSE_ENDED_MS = 24 * 3600_000;
+
+/**
+ * A task's whole input, hashed: step, repo, item, head and base commits, requirements, plan, warm role and the patch. Two tasks
+ * with one key run the same steps on the same tree. Of a checked task (checked), so equal inputs written differently match.
+ */
+export function inputKeyOf(t: NewTask): string {
+  const h = createHash("sha256").update(JSON.stringify([t.step, t.repo, t.number ?? null, t.headSha, t.baseSha ?? null, t.requires ?? {}, t.plan, t.warm ?? null]));
+  return h.update("\0").update(t.patch ?? "").digest("hex");
+}
+
+/**
+ * Queues a task unless one of the same input (inputKeyOf) is there to wait for, and returns that task's id instead:
+ * - one the running job queued or took over whose input differs at most in the default-branch head (the environment's
+ *   definition, which moves while the job waits): while it is open; and with `own`, after it ended (done, failed or lost, within
+ *   REUSE_ENDED_MS) before `own.endedBefore`, is not in `own.read`, and no one read it but `own.stage` (build_tasks.read_by):
+ *   the job's run resumed from its park on the task (src/runner/park.ts), or from a restart, and reads the result it waited for,
+ *   as the wait in its process would have, also when the gate stage it resumes had read it before;
+ * - else one that is open, which becomes the running job's;
+ * - else one that finished its steps within REUSE_ENDED_MS and that `passed` reads as a clear pass.
+ * A cancelled task, a task whose result the run read, and another job's failed or lost task are never reused. Finding a task
+ * takes only row locks; a full queue refuses (429) only a new task.
+ */
+export async function createTaskOnce(db: Db, t: NewTask, passed: (id: number) => Promise<boolean>, own?: { endedBefore: string; read: ReadonlySet<number>; stage: string | null }): Promise<{ id: number; reused: boolean }> {
+  const row = checked(t);
+  const inputKey = inputKeyOf(row);
+  const since = new Date(Date.now() - REUSE_ENDED_MS).toISOString();
+  const jobId = row.jobId ?? null;
+  if (jobId !== null) {
+    for (const e of await loadJobStepTasks(db, jobId, row, since)) {
+      if (e.inputKey === null || (e.inputKey !== inputKey && e.inputKey !== inputKeyOf({ ...row, baseSha: e.baseSha }))) continue;
+      const unread = own && !own.read.has(e.id) && (e.readBy === null || (own.stage !== null && e.readBy === own.stage));
+      if (e.open || (own && unread && e.state !== "cancelled" && e.endedAt !== null && e.endedAt < own.endedBefore)) return { id: e.id, reused: true };
+    }
+  }
+  const earlier = await loadInputTasks(db, inputKey, since);
+  const open = earlier.find((e) => e.open);
+  if (open) {
+    if (jobId !== null && open.jobId !== jobId) await moveTaskToJob(db, open.id, jobId);
+    return { id: open.id, reused: true };
+  }
+  for (const e of earlier) if (await passed(e.id)) return { id: e.id, reused: true };
+  return await createTaskRowOnce(db, { ...row, inputKey }).catch(mapped);
+}
+
+/** Queues a copy of each task under the running job; the whole set is refused (429) when the queue is full. Returns the new id per source id. */
+export async function cloneTasks(db: Db, ids: number[]): Promise<Map<number, number>> {
+  return await cloneTaskRows(db, ids, currentJobId()).catch(mapped);
+}
+
+/** Queues a copy of task `id`. */
+export async function cloneTask(db: Db, id: number): Promise<number> {
+  return (await cloneTasks(db, [id])).get(id)!;
+}
+
+/**
+ * `sourceMaxBytes`: the repo's source size limit (src/build/source-limit.ts), which the worker's unpack of the source keeps to;
+ * `sourceSetting`: the setting it comes from, which a refusal over it names. `source: "clone"`: the repo is not public, so the
+ * worker reads the source from AutoCraft's clone with its key (src/build/clone-source.ts) instead of downloading `sourceUrl`,
+ * which is still sent for a worker of an earlier release.
+ */
+export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
 export type ClaimResult = { tasks: ClaimedTask[]; cancel: number[] };
 
 /**
@@ -177,103 +236,120 @@ export type ClaimResult = { tasks: ClaimedTask[]; cancel: number[] };
  * repeated for LOST_AFTER_MS after the cancel.
  */
 export async function cancelIds(db: Db, envId: string): Promise<number[]> {
-  const since = new Date(Date.now() - LOST_AFTER_MS).toISOString();
-  return (await db.all(db.k.selectFrom("build_tasks").select("id").where("env_id", "=", envId).where("cancel_requested_at", ">", since).orderBy("id"))).map((r) => r.id);
+  return await loadCancelIds(db, envId, new Date(Date.now() - LOST_AFTER_MS).toISOString());
 }
 
-/** The task builds code from a PR: its head, or an integration branch of PRs. */
-const runsPrCode = (t: { step: string; number: number | null }): boolean => t.step === "pr-build" || t.step === "merge-batch" || t.number !== null;
+const sourceUrl = (repo: string, head: string): string => `https://codeload.github.com/${slugOf(repo)}/tar.gz/${head}`;
 
 /**
- * Whether an environment has room for a task it would claim (the pod launcher's cluster capacity): "fit" claims it,
- * "stop" ends claiming for now (no later task is taken in its place, so priority order holds), "skip" passes over a task
- * this environment can never run but another may, and `fail` ends the task at once with that summary (no environment can run it).
+ * How a build task of a repo with this stored visibility gets its source: `clone`, from AutoCraft's clone (src/build/clone-source.ts),
+ * unless the repo is stored as public, whose source the anonymous download reads; GitHub answers that download with a 404 for every
+ * commit of a repo that is not public. A repo with no stored visibility takes the clone, which reads any repo.
  */
-export type ClaimFit = (t: { id: number; repo: string; step: string; warmKey: string | null; requires: Requires }) => Promise<"fit" | "stop" | "skip" | { fail: string }>;
+export const cloneSourceOf = (visibility: string | null | undefined): "clone" | undefined => (visibility?.toLowerCase() === "public" ? undefined : "clone");
+
+/** Of `repos`, those whose build tasks take a clone source (cloneSourceOf), in one read. */
+export async function cloneSourceRepos(db: Db, repos: readonly string[]): Promise<Set<string>> {
+  const names = [...new Set(repos)];
+  if (!names.length) return new Set();
+  const rows = await loadRepos(db, { names, all: true });
+  return new Set(names.filter((r) => cloneSourceOf(rows.get(r)?.visibility) === "clone"));
+}
 
 /**
- * Hands out queued tasks to an environment that has `free` slots: the oldest of the highest priority
- * whose requirements it meets, at most min(free, its slots minus the tasks it is running). A disabled,
- * paused or unreported environment gets none. One write transaction, so two environments never get the same task.
- * With `fit`, its slots are only the ceiling (not the slots it reported) and `fit` decides each task.
+ * A build task's source (the commit at `headSha`, which its patch is applied on) refused for good, and what the build layer said.
+ * `missing`: GitHub has no such commit (SOURCE_MISSING): the anonymous download of a public repo's found none, or AutoCraft's clone
+ * of a repo that is not public could not fetch it (src/build/clone-source.ts); otherwise the tree broke the unpack rules or limits. `size`: the tree was over its unpack limit (sourceOverLimitText),
+ * with the lower bound of its size the unpack counted, the limit and the setting that gives it. `main`: the task's `baseSha`, the
+ * default branch's head when the task was queued.
+ */
+export type SourceRefusal = { commit: string; detail: string; missing: boolean; size?: SourceOverLimitSize; main?: string };
+/** A tree over its unpack limit: more than `bytes` (always above `limitBytes`), against the limit `setting` gives. */
+export type SourceOverLimitSize = { bytes: number; limitBytes: number; setting: string };
+
+/**
+ * Why the build layer refused a task's source for good (its summary begins SOURCE_REFUSED: GitHub has no such commit, or its tree
+ * breaks the unpack rules), when the task ended before any step ran; null for any other end. A failed or cut-short download is
+ * no refusal. The source is the commit alone: a patch the task could not apply is reported apart.
+ */
+export function sourceRefusalOf(t: Pick<TaskRecord, "headSha" | "results" | "summary"> & Partial<Pick<TaskRecord, "baseSha">>): SourceRefusal | null {
+  if (t.results.length || !t.summary?.startsWith(SOURCE_REFUSED)) return null;
+  const detail = t.summary.slice(SOURCE_REFUSED.length).trim();
+  const size = parseSourceOverLimit(detail);
+  return { commit: t.headSha, detail, missing: detail.startsWith(SOURCE_MISSING), ...(size && { size }), ...(t.baseSha && { main: t.baseSha }) };
+}
+
+/**
+ * What an environment with `free` slots would claim now, and the tasks no environment can run (their `fail` summaries): the
+ * oldest of the highest priority whose requirements it meets, at most min(free, its slots minus the tasks it is running). A
+ * disabled, paused or unreported environment gets none. Claims nothing: `claim` and the pod launcher write the picks.
+ * With `fit`, its slots are only the ceiling (not the slots it reported) and `fit` decides each task; `hold` and `holdAfterMs`
+ * hold room for the head that did not fit (chooseTasks), which comes back as `head`.
+ */
+export async function pickTasks(
+  db: Db, envId: string, free: number, nowMs: number,
+  o: {
+    fit?: ClaimFit; hold?: ChooseOptions["hold"]; holdAfterMs?: number; warm?: { version: string; rev: number; image: string | null }; inputs?: ClaimInputs; config?: Config;
+    warmMinIntervalMinutes?: number;
+    /** Also look for the tasks whose worker stopped answering (ClaimInputs.stale). */
+    stale?: boolean;
+  } = {},
+): Promise<{ inputs: ClaimInputs } & Chosen> {
+  // A warm writer's claim reads the warm facts of its toolchain image, decided from the environment the inputs read.
+  const warmOf = (env: EnvRecord | null) => {
+    const s = env?.kind === "kubernetes" ? envSettings(env) : null;
+    return s?.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) } : undefined;
+  };
+  const read = o.inputs ?? await loadClaimInputs(db, envId, nowMs, o.warm ?? warmOf, { ...(o.stale && { stale: true }) });
+  const [config, warmMinIntervalMinutes] = await db.together(() => Promise.all([
+    o.config ?? readConfig(db, claimConfigKeys(read)),
+    o.warmMinIntervalMinutes ?? warmMinInterval(db),
+  ]));
+  const out = await chooseTasks(read, { free, nowMs, fit: o.fit, hold: o.hold, holdAfterMs: o.holdAfterMs, config, warmMinIntervalMinutes });
+  return { inputs: read, ...out };
+}
+
+/**
+ * Hands out queued tasks to an environment that has `free` slots (see pickTasks). The picks are claimed with a compare-and-set, so
+ * two environments never get the same task.
  */
 export async function claim(db: Db, envId: string, free: number, nowMs: number = Date.now(), fit?: ClaimFit): Promise<ClaimResult> {
-  await reapLost(db, nowMs);
-  const tasks = await db.write(async () => {
-    const env = await db.get(db.k.selectFrom("build_envs").select(["enabled", "kind", "slots", "reported_slots", "capabilities", "paused_reason", "confidential", "settings"]).where("id", "=", envId));
-    const caps = env?.capabilities ? json<Capabilities | null>(env.capabilities, null) : null;
-    const kube = env?.kind === "kubernetes" ? settingsOf(env.settings) : null;
-    const out: ClaimedTask[] = [];
-    if (env && env.enabled === 1 && caps && !env.paused_reason && !await draining(db, env.kind) && Number.isInteger(free) && free > 0) {
-      const running = (await db.get(db.k.selectFrom("build_tasks").select((eb) => eb.fn.countAll<number>().as("n")).where("env_id", "=", envId).where("state", "in", ["claimed", "running"])))!.n;
-      const room = Math.min(free, (fit ? env.slots : slotsOf(env)) - running);
-      if (room > 0) {
-        const queued = await db.all(db.k.selectFrom("build_tasks").select(cols("build_tasks")).$narrowType<{ state: TaskState }>().where("state", "=", "queued").orderBy("priority", "desc").orderBy("id").limit(500));
-        const scope = await baseScopeRepos(db);
-        const at = new Date(nowMs).toISOString();
-        for (const t of queued) {
-          if (out.length >= room) break;
-          if (!satisfies(caps, json<Requires>(t.requires, {}))) continue;
-          // The warm producer builds trusted default-branch heads with the cache's write credentials: it takes nothing else, and nothing else takes its builds.
-          if (!!kube?.warmWriter !== (t.step === WARM_STEP)) continue;
-          // A worker's warm build fills its own warm dirs; build pods have none.
-          if (kube && t.warm_role === "build" && t.step !== WARM_STEP) continue;
-          let plan = json<TaskStep[]>(t.plan, []);
-          if (plan.some((s) => s.network === "mirror") && !kube?.crateMirror) continue;
-          // Untrusted-code builds run only while their feature's switch is on for the repo.
-          // A worker that holds the warm-snapshot signing key runs only default-branch code as it is: no PR, no patch, no merge batch.
-          if (caps.warmSigner && (runsPrCode(t) || !!t.patch)) continue;
-          // A security finding's private tasks go only to environments an operator marked confidential, which take no PR code.
-          if (env.confidential === 1 ? runsPrCode(t) : PRIVATE_STEPS.includes(t.step)) continue;
-          // The CI gate of a PR build comes from its base commit.
-          if (t.step === "pr-build" && t.base_sha === null) continue;
-          if (t.step === "pr-build" && !await featureOn(db, "pr-builds", t.repo)) continue;
-          if (t.step === "nightly" && !await featureOn(db, "nightly", t.repo)) continue;
-          if (t.step === "screenshot" && !await featureOn(db, "screenshots", t.repo)) continue;
-          // Operator smoke tests and the security fix's builds (an operator's request, under the finding's real repo) run anywhere; pipeline builds only for repos in scope, or for fast-tracked items of any repo.
-          if (t.step !== "smoke-test" && t.step !== "fix-check" && !scope.has(t.repo) && !await fastTask(db, t)) continue;
-          // A warm build waits for its repo's interval and takes the newest default-branch head, with the plan this environment runs.
-          let head = t.head_sha, base = t.base_sha;
-          if (t.step === WARM_STEP) {
-            const w = await warmClaim(db, t.repo, kube!, nowMs);
-            if (!w) continue;
-            [head, base, plan] = [w.head, w.head, w.plan];
-          }
-          if (fit) {
-            const f = await fit({ id: t.id, repo: t.repo, step: t.step, warmKey: t.warm_key, requires: json<Requires>(t.requires, {}) });
-            if (f === "stop") break;
-            if (f === "skip") continue;
-            if (f !== "fit") {
-              await db.run(db.k.updateTable("build_tasks").set({ state: "failed", ended_at: at, summary: f.fail.slice(0, 300) }).where("id", "=", t.id).where("state", "=", "queued"));
-              continue;
-            }
-          }
-          await db.run(db.k.updateTable("build_tasks").set((eb) => ({
-            state: "claimed", env_id: envId, attempts: eb("attempts", "+", 1), claimed_at: at, heartbeat_at: at,
-            ...(t.step === WARM_STEP ? { head_sha: head, base_sha: base, plan: JSON.stringify(plan) } : {}),
-          })).where("id", "=", t.id).where("state", "=", "queued"));
-          out.push({
-            id: t.id, repo: t.repo, headSha: head, baseSha: base, requires: json<Requires>(t.requires, {}), plan,
-            sourceUrl: `https://codeload.github.com/${slugOf(t.repo)}/tar.gz/${head}`,
-            ...(t.patch ? { patch: t.patch } : {}),
-            ...(t.warm_key && (t.warm_role === "use" || t.warm_role === "build") ? { warm: { key: t.warm_key, role: t.warm_role } } : {}),
-          });
-        }
-      }
-    }
-    return out;
+  // The tasks whose worker stopped answering are lost first (reapLost), read with the claim's inputs; the pick is made again after.
+  let chosen = await pickTasks(db, envId, free, nowMs, { fit, stale: true });
+  if (chosen.inputs.stale?.length) {
+    await reapLost(db, nowMs, chosen.inputs.stale);
+    chosen = await pickTasks(db, envId, free, nowMs, { fit });
+  }
+  const { picks, failed, inputs } = chosen;
+  const at = new Date(nowMs).toISOString();
+  if (failed.length) await failQueuedTasks(db, failed, at);
+  const won = new Set(picks.length ? await claimTasks(db, envId, picks, at) : []);
+  const repoOf = new Map(inputs.candidates.map((t) => [t.id, t.repo]));
+  const repos = [...new Set([...won].flatMap((id) => repoOf.get(id) ?? []))];
+  // What the claimed tasks need, and the tasks to cancel, in one wave.
+  const [records, gate, limits, clone, cancel] = await db.together(() => Promise.all([
+    won.size ? loadTasks(db, [...won], { patch: true }) : Promise.resolve(new Map<number, TaskRecord>()),
+    won.size ? gateConfig(db) : Promise.resolve(NO_GATE),
+    sourceLimits(db, repos), cloneSourceRepos(db, repos), cancelIds(db, envId),
+  ]));
+  const tasks = picks.flatMap((p): ClaimedTask[] => {
+    const t = records.get(p.id);
+    return t && won.has(p.id) ? [{
+      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), ...(clone.has(t.repo) && { source: "clone" as const }),
+      sourceMaxBytes: limits.get(t.repo)!.bytes, sourceSetting: limits.get(t.repo)!.setting, owners: knownOwners(), gateConfig: gate,
+      ...(t.patch ? { patch: t.patch } : {}), ...(t.warmKey && t.warmRole ? { warm: { key: t.warmKey, role: t.warmRole } } : {}),
+    }] : [];
   });
-  return { tasks, cancel: await cancelIds(db, envId) };
+  return { tasks, cancel };
 }
 
+const removeFiles = async (r: { files: number[] }): Promise<void> => await removeArtifactDirs(r.files);
+
 /** Tasks without a heartbeat for LOST_AFTER_MS: requeued once, then failed; a cancelled one is just cancelled. Returns how many were handled. */
-export async function reapLost(db: Db, nowMs: number = Date.now()): Promise<number> {
-  const cutoff = new Date(nowMs - LOST_AFTER_MS).toISOString();
-  // The pod launcher owns the tasks it runs in pods (launcher.ts) and loses them by their pods' state.
-  const stale = await db.all(db.k.selectFrom("build_tasks").select("id").where("state", "in", ["claimed", "running"]).where("heartbeat_at", "<", cutoff)
-    .where((eb) => eb("id", "not in", eb.selectFrom("build_pod_runs").select("task_id"))).orderBy("id"));
-  for (const t of stale) await loseTask(db, t.id, "The worker stopped answering twice (no heartbeat for 2 minutes).", "Cancelled; the worker stopped answering.", nowMs);
-  return stale.length;
+export async function reapLost(db: Db, nowMs: number = Date.now(), seen?: number[]): Promise<number> {
+  const r = await reapStaleTasks(db, nowMs, seen);
+  await removeFiles(r);
+  return r.lost;
 }
 
 /**
@@ -281,74 +357,47 @@ export async function reapLost(db: Db, nowMs: number = Date.now()): Promise<numb
  * else failed with `reason` (or cancelled with `cancelled`). Its artifacts go; a requeued task also loses its log.
  */
 export async function loseTask(db: Db, id: number, reason: string, cancelled = "Cancelled; the worker stopped answering.", nowMs: number = Date.now()): Promise<void> {
-  const t = await db.get(db.k.selectFrom("build_tasks").select(["attempts", "cancel_requested_at"]).where("id", "=", id).where("state", "in", ["claimed", "running"]));
-  if (!t) return;
-  await removeArtifacts(db, [id]);
-  if (!t.cancel_requested_at && t.attempts < MAX_ATTEMPTS) {
-    await db.run(db.k.deleteFrom("build_task_logs").where("task_id", "=", id));
-    await db.run(db.k.updateTable("build_tasks").set({ state: "queued", env_id: null, claimed_at: null, started_at: null, heartbeat_at: null, results: "[]", log_bytes: 0, summary: null })
-      .where("id", "=", id).where("state", "in", ["claimed", "running"]));
-  } else {
-    await db.run(db.k.updateTable("build_tasks").set({ state: t.cancel_requested_at ? "cancelled" : "failed", ended_at: new Date(nowMs).toISOString(), summary: t.cancel_requested_at ? cancelled : reason })
-      .where("id", "=", id).where("state", "in", ["claimed", "running"]));
-  }
+  await removeFiles(await loseTasks(db, [{ id, reason, cancelled }], nowMs));
 }
 
-/** Undoes a claim whose task never started (its first pod could not be created): queued again, the claim not counted. */
-export async function releaseClaim(db: Db, envId: string, id: number): Promise<void> {
-  await db.run(db.k.deleteFrom("build_task_logs").where("task_id", "=", id));
-  await db.run(db.k.updateTable("build_tasks").set((eb) => ({
-    state: "queued", env_id: null, attempts: eb.case().when(eb("attempts", "-", eb.lit(1)), ">", eb.lit(0)).then(eb("attempts", "-", eb.lit(1))).else(eb.lit(0)).end(),
-    claimed_at: null, started_at: null, heartbeat_at: null, results: "[]", log_bytes: 0, summary: null,
-  })).where("id", "=", id).where("env_id", "=", envId).where("state", "in", ["claimed", "running"]));
-}
-
-/** Keeps a task alive while its pods run (they send no heartbeats of their own). */
-export async function touchTask(db: Db, envId: string, id: number): Promise<void> {
-  await db.run(db.k.updateTable("build_tasks").set({ heartbeat_at: nowIso() }).where("id", "=", id).where("env_id", "=", envId).where("state", "in", ["claimed", "running"]));
-}
-
-/** What a build pod's API containers need of their task: the source to fetch, the patch, and each step's name and artifact patterns. */
+/**
+ * What a build pod's API containers need of their task: the source to fetch and the largest tree it may unpack to (the repo's source
+ * size limit, src/build/source-limit.ts) with the setting it comes from, the patch, and each step's name and artifact patterns.
+ * `source: "clone"`: the task stage reads the source from AutoCraft's clone with the pod key (src/build/clone-source.ts) and the
+ * source stage unpacks it; otherwise the source stage downloads `sourceUrl`.
+ */
 export type PodTask = {
-  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; patch?: string; steps: { name: string; artifacts: string[] }[];
+  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
   /** A warm producer's task (step `warm`): its source pod also reports the CI gate's warm-command. */
   warm?: true;
 };
 
 export async function podTask(db: Db, envId: string, id: number): Promise<PodTask> {
-  const t = await mine(db, envId, id);
+  const [t, gate] = await Promise.all([loadWorkerTask(db, envId, id, { patch: true }).catch(mapped), gateConfig(db)]);
+  const [limit, clone] = await Promise.all([sourceLimit(db, t.repo), cloneSourceRepos(db, [t.repo])]);
   return {
-    id: t.id, repo: t.repo, headSha: t.head_sha, baseSha: t.base_sha, sourceUrl: `https://codeload.github.com/${slugOf(t.repo)}/tar.gz/${t.head_sha}`,
+    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), ...(clone.has(t.repo) && { source: "clone" as const }), sourceMaxBytes: limit.bytes, sourceSetting: limit.setting, owners: knownOwners(), gateConfig: gate,
     ...(t.patch ? { patch: t.patch } : {}),
-    steps: json<TaskStep[]>(t.plan, []).map((s) => ({ name: s.name, artifacts: s.artifacts ?? [] })),
-    ...(t.step === WARM_STEP ? { warm: true as const } : {}),
+    steps: t.plan.map((s) => ({ name: s.name, artifacts: s.artifacts ?? [] })),
+    ...(t.step === "warm" ? { warm: true as const } : {}),
   };
 }
 
-/** The task row when it is running on this environment, else a 409. */
-async function mine(db: Db, envId: string, id: number): Promise<TaskRow> {
-  const t = await db.get(db.k.selectFrom("build_tasks").select(cols("build_tasks")).$narrowType<{ state: TaskState }>().where("id", "=", id));
-  if (!t) throw new BuildError(404, "no such task");
-  if (t.env_id !== envId || (t.state !== "claimed" && t.state !== "running")) throw new BuildError(409, "this task is not running on this environment");
-  return t;
-}
-
-export const ownedTask = mine;
+/** The task when it is running on this environment, else a 404 or 409. */
+export const ownedTask = async (db: Db, envId: string, id: number): Promise<TaskRecord> => await loadWorkerTask(db, envId, id).catch(mapped);
 
 export async function startTask(db: Db, envId: string, id: number): Promise<{ cancel: number[] }> {
-  const t = await mine(db, envId, id);
-  const at = nowIso();
-  const r = await db.run(db.k.updateTable("build_tasks").set((eb) => ({ state: "running", started_at: eb.fn.coalesce("started_at", eb.val(at)), heartbeat_at: at }))
-    .where("id", "=", t.id).where("env_id", "=", envId).where("state", "in", ["claimed", "running"]));
-  if (r.changes !== 1) throw new BuildError(409, "this task is not running on this environment");
-  return { cancel: await cancelIds(db, envId) };
+  const r = await startTasks(db, envId, [id], nowIso());
+  if (!r.started.includes(id)) await ownedTask(db, envId, id);
+  return { cancel: r.cancel };
 }
 
 export async function heartbeat(db: Db, envId: string, id: number): Promise<{ cancel: number[] }> {
-  const prior = await db.get(db.k.selectFrom("build_tasks").select(["state", "env_id"]).$narrowType<{ state: TaskState }>().where("id", "=", id));
-  if (prior?.env_id === envId && prior.state === "cancelled") return { cancel: await cancelIds(db, envId) };
-  const t = await mine(db, envId, id);
-  await db.run(db.k.updateTable("build_tasks").set({ heartbeat_at: nowIso() }).where("id", "=", t.id));
+  if (await touchTasks(db, envId, [id], nowIso()) === 0) {
+    const prior = (await loadTaskStates(db, [id])).get(id);
+    const t = prior ? (await loadTasks(db, [id])).get(id) : undefined;
+    if (!(t?.envId === envId && t.state === "cancelled")) await ownedTask(db, envId, id);
+  }
   return { cancel: await cancelIds(db, envId) };
 }
 
@@ -357,26 +406,10 @@ const cleanLine = (s: unknown, max: number): string | null =>
 
 /** Appends a log chunk; past the per-task cap the rest is dropped with a marker. */
 export async function appendLog(db: Db, envId: string, id: number, step: unknown, chunk: unknown): Promise<{ truncated: boolean }> {
-  const t = await mine(db, envId, id);
   if (typeof chunk !== "string") throw new BuildError(400, "chunk must be text");
-  const bytes = Buffer.byteLength(chunk);
-  if (bytes > MAX_CHUNK_BYTES) throw new BuildError(413, "a log chunk is at most 64 KB");
-  const name = cleanLine(step, 64) ?? "";
-  // The bytes are reserved first by one conditional update and its changed-row count, so concurrent appends cannot pass the cap together.
-  const claim = await db.get(db.k.updateTable("build_tasks").set((eb) => ({ log_bytes: eb("log_bytes", "+", bytes), heartbeat_at: nowIso() }))
-    .where("id", "=", id).where("log_bytes", "<", MAX_LOG_BYTES).returning("log_bytes"));
-  if (!claim) return { truncated: true };
-  let text = chunk;
-  let truncated = false;
-  if (claim.log_bytes > MAX_LOG_BYTES) {
-    const before = claim.log_bytes - bytes;
-    text = `${Buffer.from(chunk).subarray(0, MAX_LOG_BYTES - before).toString("utf8")}\n[log truncated at 20 MB]\n`;
-    truncated = true;
-    await db.run(db.k.updateTable("build_tasks").set({ log_bytes: MAX_LOG_BYTES }).where("id", "=", id).where("log_bytes", ">", MAX_LOG_BYTES));
-  }
-  const seq = ((await db.get(db.k.selectFrom("build_task_logs").select((eb) => eb.fn.max<number | null>("seq").as("m")).where("task_id", "=", id)))!.m ?? 0) + 1;
-  await db.run(db.k.insertInto("build_task_logs").values({ task_id: id, seq, step: name, chunk: text }));
-  return { truncated };
+  if (Buffer.byteLength(chunk) > MAX_CHUNK_BYTES) throw new BuildError(413, "a log chunk is at most 64 KB");
+  const r = await appendTaskLogs(db, envId, id, cleanLine(step, 64) ?? "", [chunk]).catch(mapped);
+  return { truncated: r.truncated };
 }
 
 export function parseResults(v: unknown): TaskResult[] {
@@ -392,177 +425,76 @@ export function parseResults(v: unknown): TaskResult[] {
     }
     const mem = o.peakMemBytes;
     const peakMemBytes = typeof mem === "number" && Number.isFinite(mem) && mem >= 0 ? Math.round(mem) : undefined;
-    return { step, exitCode: code as number | null, durationMs: Math.round(ms), timedOut: o.timedOut, ...(peakMemBytes !== undefined ? { peakMemBytes } : {}), ...(typeof o.oomKilled === "boolean" ? { oomKilled: o.oomKilled } : {}) };
+    const cpu = o.cpuMs;
+    const cpuMs = typeof cpu === "number" && Number.isFinite(cpu) && cpu > 0 ? Math.round(cpu) : undefined;
+    return { step, exitCode: code as number | null, durationMs: Math.round(ms), timedOut: o.timedOut, ...(peakMemBytes !== undefined ? { peakMemBytes } : {}), ...(cpuMs !== undefined ? { cpuMs } : {}), ...(typeof o.oomKilled === "boolean" ? { oomKilled: o.oomKilled } : {}) };
   });
 }
 
-const REF_RE = /^[0-9a-f]{40}$/;
 const IMAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._\-/:@]{0,299}$/;
 const PKG_RE = /^[a-z0-9][a-z0-9+.-]{0,99}$/;
 
-/** The environment a worker reports for a task: image, packages and the craft-fonts / craft-i18n commits. */
+/** The environment a worker reports for a task: image, packages and the extra checkouts' commits (a worker of an earlier release reports them as fields of their own). */
 export function parseSandboxEnv(v: unknown): SandboxEnv | null {
   if (v === undefined || v === null) return null;
   const o = v as Record<string, unknown>;
   if (typeof v !== "object" || Array.isArray(v)) throw new BuildError(400, "environment must be an object");
-  const ref = (x: unknown, name: string): string | null => {
-    if (x === null || x === undefined) return null;
-    if (typeof x !== "string" || !REF_RE.test(x)) throw new BuildError(400, `environment.${name} must be a commit id`);
-    return x;
-  };
+  const checkouts = checkoutsOf(o);
+  if (!checkouts) throw new BuildError(400, "environment.checkouts is not valid");
   if (typeof o.image !== "string" || !IMAGE_RE.test(o.image) || typeof o.baseImage !== "string" || !IMAGE_RE.test(o.baseImage)) throw new BuildError(400, "environment images are not valid");
   if (!Array.isArray(o.packages) || o.packages.length > 100 || o.packages.some((p) => typeof p !== "string" || !PKG_RE.test(p))) throw new BuildError(400, "environment.packages is not valid");
-  return { image: o.image, baseImage: o.baseImage, packages: o.packages as string[], craftFontsRef: ref(o.craftFontsRef, "craftFontsRef"), craftI18nRev: ref(o.craftI18nRev, "craftI18nRev") };
+  return { image: o.image, baseImage: o.baseImage, packages: o.packages as string[], checkouts: checkouts.map((c) => ({ repo: c.repo, ref: c.ref })) };
 }
 
 /** The worker's last word: done when every step exited 0, cancelled when an operator asked, else failed. */
 export async function finishTask(db: Db, envId: string, id: number, body: unknown): Promise<{ state: TaskState }> {
-  // A retried finish (the answer was lost) gets the state the first one set.
-  const prior = await db.get(db.k.selectFrom("build_tasks").select(["state", "env_id"]).$narrowType<{ state: TaskState }>().where("id", "=", id));
-  if (prior && prior.env_id === envId && TERMINAL.includes(prior.state)) return { state: prior.state };
-  const t = await mine(db, envId, id);
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new BuildError(400, "the body must be a JSON object");
   const o = body as Record<string, unknown>;
   const results = parseResults(o.results);
   const summary = cleanLine(o.summary, 500);
   const sandbox = parseSandboxEnv(o.environment);
   // `failed`: the runner stopped the task for a reason no step result shows (a phase before or after the steps).
-  const ok = o.failed !== true && results.length > 0 && results.every((r) => r.exitCode === 0 && !r.timedOut);
-  const state: TaskState = t.cancel_requested_at ? "cancelled" : ok ? "done" : "failed";
-  const r = await db.run(db.k.updateTable("build_tasks").set({ state, ended_at: nowIso(), results: JSON.stringify(results), summary, sandbox_env: sandbox ? JSON.stringify(sandbox) : null })
-    .where("id", "=", id).where("env_id", "=", envId).where("state", "in", ["claimed", "running"]));
-  if (r.changes !== 1) {
-    // An operator cancelled it between the read and the write: the cancel stands.
-    const now = await db.get(db.k.selectFrom("build_tasks").select("state").$narrowType<{ state: TaskState }>().where("id", "=", id));
-    if (now && TERMINAL.includes(now.state)) return { state: now.state };
-    throw new BuildError(409, "this task is not running on this environment");
-  }
-  return { state };
+  return await saveFinish(db, envId, id, { results, summary, sandbox, failed: o.failed === true }).catch(mapped);
 }
+
+const scopeOf = (hidden: string[], staff: boolean) => ({ hiddenRepos: hidden, staff });
 
 /** Cancels a task at once. An active one stays listed in its worker's claim and heartbeat responses for two minutes, so the worker kills it. */
 export async function cancelTask(db: Db, id: unknown, by: string): Promise<BuildTask> {
   const n = typeof id === "number" ? id : Number(id);
-  const t = Number.isInteger(n) ? (await db.get(db.k.selectFrom("build_tasks").select(cols("build_tasks")).$narrowType<{ state: TaskState }>().where("id", "=", n))) : undefined;
-  if (!t) throw new BuildError(404, "no such task");
-  const at = nowIso();
-  // The update names the state it saw, so the audit row records the state it really changed. A worker claiming the task in another
-  // process between the read and the write makes it match nothing; read again and retry.
-  let was = t.state;
-  for (let tries = 0; ; tries++) {
-    if (TERMINAL.includes(was)) throw new BuildError(409, `the task is already ${was}`);
-    const r = await db.run(db.k.updateTable("build_tasks").set((eb) => ({
-      state: "cancelled", ended_at: at, cancel_requested_at: at,
-      summary: eb.case("state").when("queued").then("Cancelled before it started.").else("Cancelled by an operator.").end(),
-    })).where("id", "=", t.id).where("state", "=", was));
-    if (r.changes === 1) break;
-    const now = await db.get(db.k.selectFrom("build_tasks").select("state").$narrowType<{ state: TaskState }>().where("id", "=", t.id));
-    was = now?.state ?? was;
-    if (tries >= 5) throw new BuildError(409, `the task is already ${was}`);
-  }
-  await audit(db, by, "task-cancel", `task:${t.id}`, { repo: t.repo, was });
-  return (await getTask(db, t.id))!;
+  const r = Number.isInteger(n) ? (await cancelTasks(db, { ids: [n] }, by))[0] : undefined;
+  if (!r || r.result === "missing") throw new BuildError(404, "no such task");
+  if (r.result === "already") throw new BuildError(409, `the task is already ${r.was}`);
+  return (await getTask(db, n))!;
 }
 
 // ---- reading -----------------------------------------------------------------
 
-const selectTasks = (db: Db) => db.k.selectFrom("build_tasks as t").leftJoin("build_envs as e", "e.id", "t.env_id").leftJoin("repos as r", "r.name", "t.repo")
-  .select([...cols("build_tasks", "t"), "e.label as env_label", "r.default_branch as default_branch"]).$narrowType<{ state: TaskState }>();
-
-async function artifactsOf(db: Db, ids: number[]): Promise<Map<number, TaskArtifact[]>> {
-  const out = new Map<number, TaskArtifact[]>();
-  if (!ids.length) return out;
-  const rows = await db.all(db.k.selectFrom("build_artifacts").select(["task_id", "name", "bytes", "content_type"]).where(inList(db, "task_id", ids, "bigint")).orderBy("name"));
-  for (const r of rows) (out.get(r.task_id) ?? out.set(r.task_id, []).get(r.task_id)!).push({ name: r.name, bytes: r.bytes, contentType: r.content_type });
-  return out;
-}
-
-/** The integration batches whose sandbox task is one of `ids`. */
-async function batchesOf(db: Db, ids: number[]): Promise<Map<number, TaskBatch>> {
-  const out = new Map<number, TaskBatch>();
-  if (!ids.length) return out;
-  const rows = await db.all(db.k.selectFrom("main.merge_batches").select(["id", "task_id", "repo", "branch", "commit_sha", "base_sha", "fork"]).$narrowType<{ task_id: number }>()
-    .where(inList(db, "task_id", ids, "bigint")));
-  if (!rows.length) return out;
-  const prsOf = new Map<number, number[]>();
-  for (const m of await db.all(db.k.selectFrom("main.merge_batch_prs").select(["batch_id", "number"]).where(inList(db, "batch_id", rows.map((b) => b.id), "bigint")).orderBy("batch_id").orderBy("position")))
-    (prsOf.get(m.batch_id) ?? prsOf.set(m.batch_id, []).get(m.batch_id)!).push(m.number);
-  const items = await shownMap(db, rows.flatMap((b) => (prsOf.get(b.id) ?? []).map((number) => ({ repo: b.repo, number }))));
-  for (const b of rows) {
-    const prs = prsOf.get(b.id) ?? [];
-    out.set(b.task_id, {
-      id: b.id, branch: b.branch, fork: b.fork, commitSha: b.commit_sha, baseSha: b.base_sha,
-      prs, shown: prs.map((n) => ({ ...(items.get(`${b.repo}#${n}`) ?? { kind: null, state: null, title: null }) })),
-    });
-  }
-  return out;
-}
-
-async function toTask(r: TaskRow, artifacts: TaskArtifact[], batch: TaskBatch | null, shown: (repo: string, number: number) => Promise<ItemShown>, noConfidential: boolean): Promise<BuildTask> {
-  return {
-    id: r.id, jobId: r.job_id, step: r.step, repo: r.repo, number: r.number, headSha: r.head_sha, baseSha: r.base_sha,
-    requires: json<Requires>(r.requires, {}), priority: r.priority, plan: json<TaskStep[]>(r.plan, []),
-    state: r.state, envId: r.env_id, envLabel: r.env_label ?? null, cancelRequested: r.cancel_requested_at !== null,
-    queuedAt: r.queued_at, claimedAt: r.claimed_at, startedAt: r.started_at, endedAt: r.ended_at, heartbeatAt: r.heartbeat_at,
-    results: json<TaskResult[]>(r.results, []), artifacts,
-    summary: r.summary ?? (r.state === "queued" && noConfidential && PRIVATE_STEPS.includes(r.step) ? CONFIDENTIAL_WAIT : null),
-    patchBytes: r.patch ? Buffer.byteLength(r.patch) : null,
-    warm: r.warm_key && (r.warm_role === "use" || r.warm_role === "build") ? { key: r.warm_key, role: r.warm_role } : null,
-    batch,
-    item: r.number === null ? null : await shown(r.repo, r.number),
-    baseline: r.step === "verify" && r.number === null && !r.patch ? { branch: r.default_branch ?? null } : null,
-    sandbox: r.sandbox_env ? json<SandboxEnv | null>(r.sandbox_env, null) : null,
-  };
-}
-
+/** One task with its artifacts, batch and shown item (all repos, staff view). */
 export async function getTask(db: Db, id: number): Promise<BuildTask | null> {
-  const r = await db.get(selectTasks(db).where("t.id", "=", id));
-  if (!r) return null;
-  const [arts, batches, ready] = await Promise.all([artifactsOf(db, [r.id]), batchesOf(db, [r.id]), confidentialReadyAt(db)]);
-  return await toTask(r, arts.get(r.id) ?? [], batches.get(r.id) ?? null, shownLookup(db), ready === null);
+  return await loadTaskDetail(db, id, scopeOf([], true));
 }
 
 /** The last bytes of the log, from whole chunks. */
 export async function logTail(db: Db, id: number): Promise<{ text: string; bytes: number; truncated: boolean }> {
-  const t = await db.get(db.k.selectFrom("build_tasks").select("log_bytes").where("id", "=", id));
-  const parts: string[] = [];
-  let size = 0;
-  for (const c of await db.all(db.k.selectFrom("build_task_logs").select("chunk").where("task_id", "=", id).orderBy("seq", "desc"))) {
-    parts.push(c.chunk);
-    size += Buffer.byteLength(c.chunk);
-    if (size >= LOG_TAIL_BYTES) break;
-  }
-  const joined = parts.reverse().join("");
-  const cut = size > LOG_TAIL_BYTES ? Buffer.from(joined).subarray(-LOG_TAIL_BYTES).toString("utf8") : joined;
-  return { text: cut, bytes: t?.log_bytes ?? 0, truncated: (t?.log_bytes ?? 0) > Buffer.byteLength(cut) };
+  return (await loadLogTails(db, [{ id }], { maxBytes: LOG_TAIL_BYTES })).get(id) ?? { text: "", bytes: 0, truncated: false };
 }
 
 export async function getTaskDetail(db: Db, id: number): Promise<BuildTaskDetail | null> {
-  const t = await getTask(db, id);
-  if (!t) return null;
-  const l = await logTail(db, id);
-  const p = await db.get(db.k.selectFrom("build_tasks").select("patch").where("id", "=", id));
-  return { ...t, logTail: l.text, logBytes: l.bytes, logTruncated: l.truncated, patch: p?.patch ?? null, canCancel: false };
+  return await loadTaskDetail(db, id, scopeOf([], true));
 }
 
-const CURSOR_RE = /^[1-9][0-9]{0,15}$/;
-const FILTER_STATES = ["queued", "claimed", "running", "done", "failed", "cancelled", "lost", "active"];
-
-/** The step of a security fix's builds: its tasks run under the finding's real repo, so viewers must not see them. */
-export const FIX_CHECK_STEP = "fix-check";
-/** Steps whose tasks hold a private finding: staff only. */
-export const PRIVATE_STEPS = [FIX_CHECK_STEP, "scan-test"];
-/** A private task's wait while no confidential environment can take it. */
-export const CONFIDENTIAL_WAIT = "Waiting for a confidential build environment.";
+/** The last 2,500 bytes of the failing step's log of a finished task. */
+export async function failureTail(db: Db, taskId: number, step: string): Promise<string> {
+  const tail = (await loadLogTails(db, [{ id: taskId, step }], { maxBytes: 2500, maxChunks: 40 })).get(taskId);
+  return (tail?.text ?? "").slice(-2500);
+}
 
 /**
  * Since when the private tasks can be claimed: the earliest first worker call of an enabled confidential environment
  * after its flag (or the environment) was turned on; null while none has called since.
  */
-export async function confidentialReadyAt(db: Db): Promise<number | null> {
-  const r = (await db.get(db.k.selectFrom("build_envs").select((eb) => eb.fn.min<string | null>("confidential_online_at").as("at")).where("enabled", "=", 1).where("confidential", "=", 1)))!;
-  return r.at ? Date.parse(r.at) : null;
-}
+export const confidentialReadyAt = async (db: Db): Promise<number | null> => await loadConfidentialReadyAt(db);
 
 /** When a private task's build limit starts: when it was queued, or when a confidential environment could first take it. null: it waits for one. */
 export async function privateClockStart(db: Db, queuedAt: string): Promise<number | null> {
@@ -570,100 +502,30 @@ export async function privateClockStart(db: Db, queuedAt: string): Promise<numbe
   return ready === null ? null : Math.max(Date.parse(queuedAt), ready);
 }
 
-/** SQL for the steps hidden from viewers, for `step NOT IN (...)`. */
-export const PRIVATE_STEPS_SQL = PRIVATE_STEPS.map((x) => `'${x}'`).join(", ");
-
-/** `step IN (PRIVATE_STEPS_SQL)` as an expression on the step in `col`; `eb.not(...)` for NOT IN. */
-export const privateStepExpr = (eb: Eb, col: Ex = "step"): AliasableExpression<SqlBool> => eb(ref(col), "in", PRIVATE_STEPS);
+/** `step IN (PRIVATE_STEPS)` as an expression on the step in `col`; `eb.not(...)` for NOT IN. */
+export { privateStepExpr } from "../data/build/index.ts";
 
 /** Newest first, keyset-paged by id. `hidden` repos are left out, and the security fix's tasks unless `staff`. */
 export async function listTasks(db: Db, f: TaskFilter, hidden: string[] = [], staff = true): Promise<TaskPage> {
-  let q = selectTasks(db);
-  if (!staff) q = q.where((eb) => eb.not(privateStepExpr(eb, "t.step")));
-  const hide = excludeHiddenExpr(db, "t.repo", hidden);
-  if (hide) q = q.where(hide);
-  if (f.state !== undefined) {
-    if (!FILTER_STATES.includes(f.state)) throw new BuildError(400, "unknown state");
-    q = f.state === "active" ? q.where("t.state", "in", ["queued", "claimed", "running"]) : q.where("t.state", "=", f.state);
-  }
-  if (f.env) q = q.where("t.env_id", "=", f.env);
-  if (f.repo) q = q.where("t.repo", "=", f.repo);
-  if (f.cursor !== undefined) {
-    if (!CURSOR_RE.test(f.cursor)) throw new BuildError(400, "bad cursor");
-    q = q.where("t.id", "<", Number(f.cursor));
-  }
-  const limit = Math.min(Math.max(f.limit ?? 50, 1), 200);
-  const rows = await db.all(q.orderBy("t.id", "desc").limit(limit + 1));
-  const page = rows.slice(0, limit);
-  const [arts, batches, ready] = await Promise.all([artifactsOf(db, page.map((r) => r.id)), batchesOf(db, page.map((r) => r.id)), confidentialReadyAt(db)]);
-  const shown = shownLookup(db, page.flatMap((r) => (r.number === null ? [] : [{ repo: r.repo, number: r.number }])));
-  return { tasks: await mapSeq(page, async (r) => await toTask(r, arts.get(r.id) ?? [], batches.get(r.id) ?? null, shown, ready === null)), next: rows.length > limit ? String(page[page.length - 1]!.id) : null };
+  return await loadTaskPage(db, f, scopeOf(hidden, staff)).catch(mapped);
 }
 
 export type { BuildSummary };
 /** Queued and running tasks and the slots left, over all enabled environments (the flowchart's Verify node). */
 export async function summary(db: Db, hidden: string[] = [], staff = true): Promise<BuildSummary> {
-  const hide = excludeHiddenExpr(db, "repo", hidden);
-  const c = (await db.get(db.k.selectFrom("build_tasks").select((eb) => [
-    eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("state", "=", "queued").then(eb.lit(1)).else(eb.lit(0)).end()), eb.lit(0)).as("queued"),
-    eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("state", "in", ["claimed", "running"]).then(eb.lit(1)).else(eb.lit(0)).end()), eb.lit(0)).as("running"),
-  ]).where("state", "in", ["queued", "claimed", "running"])
-    .$if(!staff, (q) => q.where((eb) => eb.not(privateStepExpr(eb))))
-    .$if(!!hide, (q) => q.where(hide!))))!;
-  const all = await db.all(db.k.selectFrom("build_envs").select(["slots", "reported_slots", "id"]).where("enabled", "=", 1).where("last_seen_at", ">", new Date(Date.now() - 60_000).toISOString()));
-  const used = await db.all(db.k.selectFrom("build_tasks").select((eb) => ["env_id as id", eb.fn.countAll<number>().as("n")]).where("state", "in", ["claimed", "running"]).groupBy("env_id"));
-  const byEnv = new Map(used.map((u) => [u.id, u.n]));
-  const slots = all.reduce((s, e) => s + slotsOf(e), 0);
-  const inUse = all.reduce((s, e) => s + Math.min(byEnv.get(e.id) ?? 0, slotsOf(e)), 0);
-  return { queued: c.queued, running: c.running, slots, free: slots - inUse, online: all.length };
+  return await loadTaskSummary(db, scopeOf(hidden, staff));
 }
 
 /** Drops the artifacts of tasks that ended more than ARTIFACT_KEEP_MS ago, and deletes tasks that ended more than KEEP_MS ago with their logs. Returns the count of deleted tasks. */
 export async function pruneTasks(db: Db, nowMs: number = Date.now()): Promise<number> {
-  const artifactsBefore = new Date(nowMs - ARTIFACT_KEEP_MS).toISOString();
-  for (;;) {
-    const ids = (await db.all(db.k.selectFrom("build_tasks").select("id").where("ended_at", "is not", null).where("ended_at", "<", artifactsBefore).where("artifact_bytes", ">", 0)
-      .where("state", "in", TERMINAL).orderBy("ended_at").limit(200))).map((r) => r.id);
-    if (!ids.length) break;
-    await removeArtifacts(db, ids);
-  }
-  const before = new Date(nowMs - KEEP_MS).toISOString();
   let n = 0;
   for (;;) {
-    const ids = (await db.all(db.k.selectFrom("build_tasks").select("id").where("ended_at", "is not", null).where("ended_at", "<", before)
-      .where("state", "in", TERMINAL).orderBy("ended_at").limit(200))).map((r) => r.id);
-    if (!ids.length) return n;
-    await removeArtifacts(db, ids);
-    for (const id of ids) {
-      await db.run(db.k.deleteFrom("build_task_logs").where("task_id", "=", id));
-      await db.run(db.k.deleteFrom("build_tasks").where("id", "=", id));
-    }
-    n += ids.length;
+    const r = await pruneTaskBatch(db, { nowMs });
+    await removeArtifactDirs(r.artifactIds);
+    n += r.deleted.length;
+    if (!r.artifactIds.length && !r.deleted.length) return n;
   }
 }
-
-export type MemRow = { repo: string; step: string; steps: number; medianBytes: number; maxBytes: number; oom: number };
 
 /** Peak memory per repo and step name over tasks that ended in the last `days` days; steps without a measurement are skipped. */
-export async function memorySummary(db: Db, days: number): Promise<MemRow[]> {
-  const since = new Date(Date.now() - days * 86400_000).toISOString();
-  const rows = await db.all(db.k.selectFrom("build_tasks").select(["repo", "results"]).where("ended_at", ">=", since).where("results", "!=", "[]"));
-  const groups = new Map<string, { repo: string; step: string; peaks: number[]; oom: number }>();
-  for (const row of rows) {
-    for (const r of json<TaskResult[]>(row.results, [])) {
-      if (typeof r.peakMemBytes !== "number") continue;
-      const key = `${row.repo}\0${r.step}`;
-      const g = groups.get(key) ?? { repo: row.repo, step: r.step, peaks: [], oom: 0 };
-      g.peaks.push(r.peakMemBytes);
-      if (r.oomKilled) g.oom++;
-      groups.set(key, g);
-    }
-  }
-  return [...groups.values()]
-    .map((g) => {
-      const p = g.peaks.sort((a, b) => a - b);
-      const mid = p.length >> 1;
-      return { repo: g.repo, step: g.step, steps: p.length, medianBytes: p.length % 2 ? p[mid]! : Math.round((p[mid - 1]! + p[mid]!) / 2), maxBytes: p[p.length - 1]!, oom: g.oom };
-    })
-    .sort((a, b) => a.repo.localeCompare(b.repo) || a.step.localeCompare(b.step));
-}
+export const memorySummary = async (db: Db, days: number): Promise<import("../data/build/index.ts").MemRow[]> => await loadMemorySummary(db, days);

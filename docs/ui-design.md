@@ -1,17 +1,17 @@
-# Triage dashboard: UI design
+# Dashboard: UI design
 
-The design for the new dashboard frontend in `web/`. The data model, routes and access rules stay as in [dashboard-spec.md](dashboard-spec.md); this document covers what the reader sees and how features plug in.
+The design of the dashboard frontend in `web/`. The data model, routes and access rules stay as in [dashboard-spec.md](dashboard-spec.md); this document covers what the reader sees and how features plug in.
 
 ## 1. Look: ArtCraft brand, developer-tool conventions
 
-The dashboard is a working tool for issue and code review, so it follows the conventions of GitHub's PR and issue pages and Linear's issue view: a normal UI sans, compact rows, real tables, 28–32 px controls, hierarchy through weight and colour rather than size. ArtCraft supplies the brand cues, applied quietly.
+The dashboard is a working tool for issue and code review, so it follows the conventions of code-host pull request and issue pages and of issue trackers: a normal UI sans, compact rows, real tables, 28–32 px controls, hierarchy through weight and colour rather than size. ArtCraft supplies the brand cues, applied quietly.
 
-### From ArtCraft branding (getartcraft.com and the ArtCraft app)
+### From ArtCraft branding (its website and app)
 
 | Cue | Source | Use here |
 |---|---|---|
-| Logo mark | `frontend/apps/artcraft/app/public/artcraft-icon.svg` (`#4e7bfb`) | Top-left of the sidebar and phone header |
-| Body face | getartcraft.com body text is Inter | Inter (bundled with `@fontsource-variable/inter`) for all UI text |
+| Logo mark | The ArtCraft icon (`#4e7bfb`); the neutral build (`VITE_BRANDING=neutral`) shows the AutoCraft mark instead | Top-left of the sidebar and phone header |
+| Body face | The website's body text is Inter | Inter (bundled with `@fontsource-variable/inter`) for all UI text |
 | Mono face | ArtCraft's Geist Mono | Only for code-like values: `repo#number`, diff stats, file paths, SHAs |
 | Surfaces | App `--st-bg #121316`, `--st-panel #101014`, controls `#1e1f22`; site paper `#f2f1ee`, ink `#101014` | Dark: chrome `#101014`, content `#141518`, menus `#1e1f22`. Light: chrome `#f2f1ee`, content `#fbfaf8`, menus white |
 | Accent | Primary `#2d81ff`, accent ink `#74aaff` | Primary buttons, the recommended option, links, focus ring, selected row |
@@ -29,7 +29,7 @@ Not taken: Archivo display headings, uppercase letter-spaced mono labels, regist
 - List rows of two lines (title; `repo#n` · recommendation) at about 52 px, tables with 32–36 px rows, sortable headers with arrows.
 - Badges are small rounded pills with a tinted fill for state (Whitelisted, write / no write, role).
 - Controls 28–32 px on desktop, at least 44 px on phones.
-- Key-value property lists (GitHub's PR sidebar, Linear's properties) for facts and item metadata.
+- Key-value property lists (as in a code host's pull request sidebar) for facts and item metadata.
 
 ## 2. Tokens
 
@@ -40,18 +40,17 @@ Not taken: Archivo display headings, uppercase letter-spaced mono labels, regist
 | Lines | `line` (8 % dark, 10 % light), `line-strong` (16 % / 20 %) |
 | State | `accent` / `accent-ink`, `ok`, `warn`, `bad`, `merged` (purple, GitHub's merged colour) |
 | Charts | `c1`–`c5`, validated per theme (lightness band, chroma floor, CVD ΔE ≥ 8, normal-vision ΔE ≥ 15, 3:1 contrast) |
-| Type | `2xs` 11, `xs` 12, `sm` 13 (body), `base` 14, `md` 15, `lg` 17 (decision question), `xl` 20 (page and item titles), `2xl` 24 (stat values) |
+| Type | `2xs` 11, `xs` 12, `sm` 13 (body), `base` 14, `md` 15, `lg` 17 (recommendation), `xl` 20 (page and item titles), `2xl` 24 (stat values) |
 | Radius | 3 px controls, 4 px boxes, 6 px menus and dialogs, full for pills and avatars |
 | Shadow | menus and dialogs only |
 
 ## 3. Component rules
 
 - **Buttons**: primary (accent fill) for the one main action; secondary (raised, hairline) for the rest; ghost for icon and toolbar actions. Sentence-case labels.
-- **Decision options**: a vertical list of 40 px buttons, label then a short hint, key number on the right. The recommended option uses the accent fill and a "Recommended" pill.
-- **Refs** (`photocraft#4127`) are mono. A ref is only ever shown as part of an item (see Items below) or as a mention inside prose.
-- **Items**: every issue or PR is drawn by `ItemRef` (`web/src/ui/molecules/ItemRef.tsx`): the kind and state icon, `repo#number` in mono, then the full title. The title wraps; it is never truncated or clamped. The icon (`ItemIcon`) is a plain icon, one text line tall (`1lh`), so it sits with the text also on wrapped titles. Icon, `repo#number` and title together are one link to the item page; with `stretch` the whole row or card is. Every `ItemRef` ends with a GitHub button (`GithubButton`, Phosphor `GithubLogoIcon`, label "Open repo#number on GitHub") that opens the item on GitHub in a new tab. It is a sibling of the item link, never inside it, and sets `relative z-10` itself. Its visible size is small; an invisible hit area makes it 32 px on desktop and 44 px on touch screens without making rows taller. `github={false}` leaves it out. A row that is an item uses `stretch`, so the row is a `relative` container, and the other controls inside it (queue badge, menu, buttons, selects) sit above the link with `relative z-10`. Elements with a tooltip (`title`) or text people copy, such as dates, hints and error messages, count as controls and get `relative z-10` too. A row with no target of its own, such as a GitHub activity row (an action on an item), stretches to its item. A row that is something else, such as an agent run, keeps its own target and shows its items as `ItemRef` without `stretch`. A decision row in the Needs queue has two parts: its `ItemRef`, stretched over its own `relative` title block, and below it a separate Details button that selects the decision. Prose mentions such as `#123` in a summary stay inline: `Refs` links the number to the item page and adds a `GithubButton`. Nothing outside `web/src/ui/` builds an item link by hand; `githubItemUrl` in `web/src/lib/links.ts` is the one URL builder. Icon colours follow GitHub: open green, draft grey, merged purple, closed PR red, closed issue purple. The icon is drawn bold at 1.2× the text size. Sticky headers sit above it (`z-20`).
+- **Refs** (`app#4127`) are mono. A ref is only ever shown as part of an item (see Items below) or as a mention inside prose.
+- **Items**: every issue or PR is drawn by `ItemRef` (`web/src/ui/molecules/ItemRef.tsx`): the kind and state icon, `repo#number` in mono, then the full title. The title wraps; it is never truncated or clamped. The icon (`ItemIcon`) is a plain icon, one text line tall (`1lh`), so it sits with the text also on wrapped titles. Icon, `repo#number` and title together are one link to the item page; with `stretch` the whole row or card is. Every `ItemRef` ends with a GitHub button (`GithubButton`, Phosphor `GithubLogoIcon`, label "Open repo#number on GitHub") that opens the item on GitHub in a new tab. It is a sibling of the item link, never inside it, and sets `relative z-10` itself. Its visible size is small; an invisible hit area makes it 32 px on desktop and 44 px on touch screens without making rows taller. `github={false}` leaves it out. A row that is an item uses `stretch`, so the row is a `relative` container, and the other controls inside it (queue badge, menu, buttons, selects) sit above the link with `relative z-10`. Elements with a tooltip (`title`) or text people copy, such as dates, hints and error messages, count as controls and get `relative z-10` too. A row with no target of its own, such as a GitHub activity row (an action on an item), stretches to its item. A row that is something else, such as an agent run, keeps its own target and shows its items as `ItemRef` without `stretch`. Prose mentions such as `#123` in a summary stay inline: `Refs` links the number to the item page and adds a `GithubButton`. Nothing outside `web/src/ui/` builds an item link by hand; `githubItemUrl` in `web/src/lib/links.ts` is the one URL builder. Icon colours follow GitHub: open green, draft grey, merged purple, closed PR red, closed issue purple. The icon is drawn bold at 1.2× the text size. Sticky headers sit above it (`z-20`).
 - **Filter chips** are 28 px outlined chips with counts; active chips take an accent tint.
-- **Items rows** show the item as `ItemRef` and, below it, a Details button with classification, security, stage and age. Details opens the row's read-only details inline: classifier reasoning, classification, queue place, the latest three events oldest first, links and metadata, in columns where they fit and stacked on phones.
+- **Items rows** show the item as `ItemRef`, its facts and its state sentence (section 4, Items).
 - **Tabs** are segmented text buttons with count pills.
 - **Lists** are rows with hairlines, no cards. The selected row gets an accent tint and a 2 px accent bar.
 - **Disclosures** are chevron rows with a sentence-case title and a count pill.
@@ -61,10 +60,11 @@ Not taken: Archivo display headings, uppercase letter-spaced mono labels, regist
 
 Shared components in `web/src/ui/` are grouped by size:
 
-- `atoms/`: one element, no data fetching, no app domain types, styled only with tokens. ActionTag, Avatar, Badge, Button, Card, Chip, EmptyState, ErrorLine, GithubButton, Heading, Input, ItemIcon, Kbd, Logo, Pending, PriorityBadge, Select, Textarea, TextLink, Th, TimeAgo, Tooltip.
-- `molecules/`: a few atoms doing one job, props only (no queries, no routing except `Link`). Block, CheckRow, ConfirmButton, Dialog, DisclosurePanel, ExpandableText, FilterOption, FilterSection, ItemRef, LabelledSelect, Markdown, OpusWorking, OverflowMenu, Pager, QueueBadge, RadioRow, RateBar, RepoFilter, RepoSelect, SearchField, Segmented, Stat, StepDraft.
-- `ActionTag` is a muted pill (Phosphor icon and a word) for one GitHub write. It is never interactive: no border emphasis, no hover. `RadioRow` and `CheckRow` are the rows of a pick-one and a tick list (title, optional tag, content under the title, `CheckRow` also an action at the right edge). The item page's decision answer (`modules/item/ChoiceGroup.tsx`) shows each core action as a bordered card (an accordion that behaves as a radio group: `role=radio`, `aria-checked`, `aria-expanded`); the open card holds the parameters, the extras as `CheckRow`s, the note and the card's own button. Each card has a "GitHub" line (`ActionTag` pills) and an "AutoCraft" line (plain text, from the server's `ChoiceCore.autocraft`). `RadioRow` serves the plain answer of decisions without choices.
-- `organisms/`: a self-contained block with layout and behaviour (sorting, the phone switch). It may take domain-shaped props and never fetches. BrowseLayout, ItemPreview, Page, PreapprovalRow, Swimlane.
+- `atoms/`: one element, no data fetching, no app domain types, styled only with tokens. Avatar, Badge, BadgeButton, Button, ButtonLink, Chip, CiMark, EmptyState, ErrorLine, GithubButton, Heading, Input, ItemIcon, Kbd, LabelPill, Logo, MainCiBadge, Pending, ResizeHandle, Select, SizeChip, Switch, TextButton, TextLink, Textarea, Th, TimeAgo, Tooltip.
+- `molecules/`: a few atoms doing one job, props only (no queries, no routing except `Link`). BarList, Block, CheckRow, CodeBlock, ConfirmButton, Dialog, DisclosureButton, DisclosurePanel, Facts, ItemRef, LineDiff, Markdown, MessageSample, Pager, RadioRow, RepoOnOff, RepoSelect, RowList, SearchField, Section, Segmented, Stat, StepFlow, Tabs.
+- `BadgeButton` is a badge that opens something, such as the item header's duplicates marker. `ButtonLink` is a button that reads as a link; `TextButton` is an underlined text button inside a line of text. `LabelPill`, `SizeChip` and `CiMark` draw a GitHub label, a size and a CI state the same way on every page. `RadioRow` and `CheckRow` are the rows of a pick-one and a tick list (title, optional tag, content under the title, `CheckRow` also an action at the right edge).
+- `organisms/`: a self-contained block with layout and behaviour. It may take domain-shaped props and never fetches. ChannelMock, CommentThreadMock, HealthMenu, Page, SideDock, TutorialStep. `Page` gives every page its title and width (a narrow variant for reading pages); `SideDock` is the resizable, closable dock beside a main column that turns into tabs when narrow.
+- `ChannelMock` and `CommentThreadMock` draw a chat channel and an issue thread in our own neutral look, for help pages; they are figures with a caption and hold no controls. `TutorialStep` is one numbered step with an optional Done / Not done yet mark and its links into Help.
 - `ui/` itself holds helpers that are not components (`cn.ts`, `markdownHtml.ts`).
 - `modules/<m>/`: anything bound to one feature's data or wording. Pages compose the folders above and own their queries.
 
@@ -74,144 +74,119 @@ Rules:
 - Buttons, inputs, selects, textareas, links, pills, cards, table header cells and empty states are not styled by hand outside `ui/`. A class string of more than about six utilities that appears twice becomes a component.
 - Phone touch heights (44 px, `max-md:h-11`) are built into the atoms. Callers do not append them.
 - Names: the component name is the file name, with one exported component per file. Controlled inputs take `{value, onChange}`; `tone` sets colour, `size` is `sm | md | lg`, `label` is accessible text. Status label and tone maps live in `lib/status.ts`, not in components.
-- Items are always drawn with `ItemRef` (or `ItemIcon` plus text on the item page) (see Items above).
+- Items are always drawn with `ItemRef` (or `ItemIcon` plus text in the header of the item page and of the Items page's item panel) (see Items above).
 - Check `ui/` before writing a component. New shared components are added to the lists above with their folder.
-- Hooks shared by modules (`useWrite`, `useUrlState`) live in `web/src/lib/hooks.ts`.
+- Hooks shared by modules (`useWrite`, `useUrlState`) live in `web/src/lib/hooks.ts`. Every page that sends a request to AutoCraft uses `useRequest` (`web/src/lib/useRequest.ts`): one call, one result per item, and the event key of what was said.
 
 ## 4. Layout model
 
-- **Shell**: sidebar, 44 px top bar (breadcrumb, global search, live counters, role badge, theme toggle, user menu), workspace.
-- **Sidebar** (220 px, collapses to 52 px with `[`): ArtCraft logo, Pipeline flow (the home page, see dashboard-spec.md), Decisions and Progress, then Insight (Contributors, Classifiers, Cost) and Operator (Repos, Access). A backlog meter at the bottom shows the percentage done and the done split.
+- **Shell**: sidebar, 44 px top bar (global search, the default branches' CI dots, the live connection dot, the health menu, the user menu with theme and shortcuts), workspace. Under the top bar, maintainers and operators with setup left see the setup bar (dashboard-spec.md, Help).
+- **Sidebar** (220 px, collapses to 52 px with `[`): ArtCraft logo, the project picker, then Home, Landing queue, Overview, Items, Work queue, Agents and Stats, Runner (operators and maintainers), the Reference group (Prompts, Environments, Downloads, Audit log), the Admin group (Repos for everyone, the other pages for operators) and Help. A page the reader cannot open is left out, and so is a group with no page left.
 - **Workspace**: each view is a row of panels in a `PanelGroup`. Panels are resizable; panels marked `collapsible` fold to a narrow strip with a vertical label. Layouts are saved per user and view (`autocraft:<login>:layout:<view>` in localStorage; the storage adapter is two calls the server can implement later).
-- **Phones** (< 768 px): one column. A view either supplies its own phone component (Decisions) or its panels stack top to bottom, skipping those marked `hideOnPhone`. The bottom tab bar holds the primary entries (Now, Next, Needs you, Items). A hamburger button left of the logo opens the sidebar as a left drawer: the same rail component (groups, icons, permission filtering, active state), scrolling on its own, with a scrim; it closes on scrim tap, Escape, close button and route change, traps focus and locks body scroll. Search opens full screen.
+- **Phones** (< 768 px): one column. A view either supplies its own phone component (Work queue) or its panels stack top to bottom, skipping those marked `hideOnPhone`. The bottom tab bar holds the first four main entries (Home, Landing queue as "Landing", Overview, Items). A hamburger button left of the logo opens the sidebar as a left drawer: the same rail component (groups, icons, permission filtering, active state), scrolling on its own, with a scrim; it closes on scrim tap, Escape, close button and route change, traps focus and locks body scroll. Search opens full screen.
 
 ### Project scope
 
-- The sidebar and the phone drawer hold the project picker, with each project's open-decision count.
-- A single `repo` in a list URL wins over the saved pick; a URL with several repositories picks no project. Item, decision and settings pages are not scoped.
+- The sidebar and the phone drawer hold the project picker.
+- A single `repo` in a list URL wins over the saved pick; a URL with several repositories picks no project. Item and settings pages are not scoped.
 - Picking a project replaces the list URL; it adds no history entry. While a project is picked, lists hide their own repository control.
 
 ### Items
 
-- `/items` is one browser. The toolbar has search on its own row, then State, Type, Classification, Repository, Area, Type label and Flag. The toolbar's own width sets its columns: seven from 1258 px, three from 488 px, otherwise two.
-- Area lists the areas of the one repository shown, plus Any area and No area (`area=none`); with no repository or several it offers only those two. Area applies with or without a phase. Group (under More filters, list mode only) set to By area (`group=area`) puts each area's rows under a heading with its count, areas by name and No area last; rows show their area.
-- On phones (< 861 px) search, State and Type stay in the first row. A Filters button opens the other controls inline; while it is shut, a line lists the filters it holds.
-- Phase is picked below the desktop toolbar or in the phone Filters panel; Home's phase tiles link to `/items?phase=…`. With a phase set, State, Classification, Type label and Flag read "By phase" and are disabled, and Clear phase returns to the regular list. Phase and classification filters never combine.
-- Each applied filter shows as a control value or a removable chip, and Reset clears them all. A URL value the endpoint does not take is listed as not applied. A field with several values shows them all (`Settled + Classifiers disagree`).
-- A control change adds one history entry; typing in search or author replaces the current one.
-- `open=repo#number` opens a row's details; filter and paging changes close them. `peek` links open the same row, and `/items/filters` redirects to `/items`.
+- `/items` is one page with two panes: the list, and the item named by `open=` beside it. With nothing open, the list is centred at most 896 px wide. With an item open, the list takes 34 % of the content (22 to 60 %) and the item pane the rest; the divider between them is a focusable separator ("Resize the item list") that the pointer, arrow keys, Home and End move. The widths are kept per viewer (`layoutStorage(login)`, localStorage).
+- Phones (< 768 px) show the list or the item, never both: a row opens the item's full page, and an `open=` link shows the item with a back link to the list.
+- The page never scrolls. The list pane scrolls its rows under a sticky search block; the command bar sits under the rows while rows are ticked. The item pane's header stays put and its body scrolls.
+- The search block: the title, the search box with qualifiers and the Filters button on one row (the button shows only its icon in a narrow pane), then the quick views. The Filters panel is closed by default; each filter is a select over one qualifier with its label above it, and the empty option is "Any". The active filters show as removable chips; qualifiers the server did not apply are listed as not applied, in warning text. The query is the URL (`?q=is:open+label:bug`). Grammar and views: dashboard-spec.md, Items.
+- Rows: a checkbox (staff), the item link (`ItemRef` without its GitHub button; it covers the row), the row facts, and the state sentence. The open row has an accent edge and `aria-current`.
+- Wide rows (list pane 520 px and wider): one wrapping line of facts: "Asks you" or "No Task Runner", the state badge with its icon and step ("Working · Review"), priority, Duplicate, size (`S`, `M`, `L`, `XL`), CI, comments, Discord mentions, the linked item and the labels as pills; then the state sentence. A right column holds the GitHub button over the author, a team icon for authors on the team, and the time.
+- Narrow rows (phones, and a list pane under 520 px): one strip that never wraps with the state (icon and a short word), priority, size, CI, comments, linked item and Discord mentions, each in a fixed-width slot so they line up from row to row (a missing value takes no slot); the state sentence on one line; then "Asks you" or "No Task Runner", Duplicate and labels up to two pieces with "+n", and the author, team icon and time at the right. The GitHub button leaves the row; the item header has it.
+- Every fact has an accessible name ("Priority P1", "Size S", "CI passed", "6 comments", "Closes #12029", "On the team"); a short state word carries the full state for screen readers.
 
-### Needs you
+| URL | Shows |
+|---|---|
+| `/items?q=…` | The list |
+| `/items?q=…&open=app/12031` | The list and the item beside it (`open=app%2312031` also works) |
+| `/items/app/12031` | The item's full page |
+| `…&tab=github` | The item's GitHub tab |
 
-- Three tabs: Decisions, Feedback and Stopped, each with its count.
-- The Decisions queue card has a View select (Waiting, Answered, Backlog, Snoozed, With opinions) and a Filters button. Filters opens an inline scope panel: Repo, Kind, Waiting at least, All questions and Clear scope. A scope value that a select cannot show is a removable chip. View and scope changes add a history entry. Decisions have no text search.
-- Each row has its item link and GitHub button (or the batch link for a batch decision), then a Details button with kind, claim, answer and age. Details selects the row. Arrow keys, Home/End and `j`/`k` move between rows, `p` opens the preview and `o` the item page.
-- The selected decision (`decision=<id>`) opens beside the queue on wide screens, and below it on narrow ones with an "All decisions" button. The panel is read-only: Review and answer opens the item page, which claims the decision and holds the answer form. Evidence, Discussion and Item timeline (the item's latest four events) load when opened. Escape or All decisions closes the panel, and Back reopens it.
-- The Decision tools band above the list holds Preview, Review and answer, queue facts and Undo, and on desktop the batch answer.
+| Key | In the list |
+|---|---|
+| `j` / `k`, ↓ / ↑, Home / End | Move focus between the rows' links. With an item open, the focused row opens after 250 ms, replacing the history entry |
+| Enter | Opens the focused row, pushing a history entry |
+| `x` | Ticks the focused row |
+| `o` | Full page of the open item |
+| Esc, in the item pane outside a text box | Closes the item; focus returns to its row |
+
+### Home
+
+- One Task Runner line first, linking to the Runner page ("0 Task Runners connected · Set up a Task Runner"), then Needs your answer, Notes to you, Waiting longer than expected, Repositories and Running now (dashboard-spec.md, Home). Each item row is its `ItemRef` with the state line under it.
+- The Home entry in the sidebar counts the reader's open questions and unread notes.
 - Editable fields use 16 px text on phones, so the page does not zoom on focus.
-
-### Item page
-
-- The AutoCraft side shows the open question with its answer form and any held or disputed answers, then the History (open by default) and the composer. Model-call and tool details load when opened.
-- The GitHub side sits beside the AutoCraft side from 1024 px and below it from 768 px. Phones show one side at a time with an AutoCraft/GitHub switch; viewers start on GitHub.
-- A link to `#decision-…`, `#hist-…` or `#gh-…` opens the side and the section that hold the target, then scrolls to it.
 
 ## 5. Extensibility
 
-One file lists the feature modules: `web/src/registry/index.ts`. The shell builds nav, routes, panel layouts, permission checks and the shortcut sheet from their declarations. Adding a feature means adding a module there; the shell does not change.
+One file lists the feature modules: `web/src/registry/index.ts`. The shell builds routes, panel layouts, permission checks and the shortcut sheet from their declarations; the rail's entries are listed in `web/src/shell/AppShell.tsx` and shown only when the reader may open their route.
 
 ```ts
 interface FeatureModule {
   id: string;
-  permission: "viewer" | "operator" | `write:${string}`;
-  nav?: { label; icon; to; group: "work" | "insight" | "operator"; order; phoneTab?; useBadge? };
-  routes: { path; view: { id; title; panels: PanelDef[]; phone?; toolbar? }; permission? }[];
+  permission: "viewer" | "staff" | "operator" | `write:${string}`;
+  routes: { path; view: { id; title; panels: PanelDef[]; phone? }; permission?; scoped? }[];
   commands?: { id; keys; label; group }[];   // listed in the "?" sheet
-  slots?: { slot: string; order; component }[]; // fill a named place in another view
-  prefetch?: (api) => void;
 }
 ```
 
 - **Panels** declare `defaultSize`, `minSize`, `maxSize`, `collapsible`, `startCollapsed`, `hideOnPhone`. Panels of one view share state through the URL (selection, filters) or a small view-local store.
-- **Slots** let a module add to another module's screen without editing it. The item page renders the `item.side` slot under its own side panel (for example, a future "audit entries" or "cost for this item" block).
+- `scoped` marks a list page the project picker narrows.
 - **Data hooks**: `useQuery(key, api => …)` over the typed `Api` interface (`web/src/api/client.ts`). It refetches after any write. `createHttpApi()` (`web/src/api/http.ts`) implements it over the server's JSON API; `createMockApi()` implements it over deterministic fixtures for the mockup build (`VITE_MOCK=1`).
 - **Keyboard**: views register the keys they handle (`useShortcutHelp`), so the `?` sheet lists exactly what works on the current screen.
 
 ## 6. Screens
 
-### Decisions inbox
+### Item status and chat
 
-Desktop, three panels: queue (28 %), decision (45 %), discussion (27 %, collapsible).
+- The state line says what AutoCraft does now and on whose Task Runner, what the item waits for and what ends the wait, or the open question's recommendation. The facts line under it says who approved the merge ("Approved for merge by mira").
+- A recommendation is AutoCraft's message in the chat: the findings and changes as a numbered list, then one plain sentence of what AutoCraft does next and whether it then merges or comes back. `drop 2` removes a part by number or by words of its title.
+- The composer takes the same text as every other surface (`yes`, `fix 1 and 2, then merge`, `hold`). Text that is not fully understood runs nothing; AutoCraft replies with what it read. Every accepted answer gets one confirmation line.
+- Weight shows as a word next to the item when it is not normal.
 
-- **Toolbar**: tabs Waiting / Feedback / Answered with count pills; kind chips with counts; repo picker (multi-select); age picker; "My repos". All filters live in the URL.
-- **Queue**: count and one-line summary first ("38 decisions · 20 scope · 8 duplicate … · oldest 3d"), then rows grouped by kind (sticky group headers), then repo, oldest first. A row has three lines: the item title and age (amber from 2 days); the first sentence of the AI summary; the ref, batch size, recommendation, comment count (accent when one of them is yours) and the avatar of whoever is viewing it. Checkboxes select rows for a batch pick.
-- **Decision** leads with the item, not the question:
-  1. kind pill, ref, age, "kiri-n is viewing · 3m", comment count; the item title (17 px semibold);
-  2. **AI summary** (3–6 sentences: what it does, why, what is risky or unclear, how it relates to the reference app), with the model and age;
-  3. **Description**: the issue or PR body as GitHub-flavoured Markdown, clamped to about 25 lines (15 on phones) with "Show all";
-  4. **Key facts** as a key-value list;
-  5. disclosures: Items (batch, with per-item overrides), Context, Comment posted on GitHub, Classifiers, Related.
-- **Decision bar**, pinned to the bottom of the decision panel: the question, one line saying what a pick means for this reader, the options in a 2 × 2 grid with the recommendation starred and the number of people who picked it on each, and a note field.
-- **Feedback** panel: one list, oldest first, of everything people wrote (avatar, login, age, the text). An entry with a pick also shows the option it suggests and a GitHub permission badge `write` / `no write`, with "Use this answer" for operators on picks by people with write access and "Retract" on your own pick. Below the list, one Feedback box: text and an optional option, at least one of them, sent with the Send button or Ctrl Enter. Feedback is never sent to the pipeline.
-- **Recommendation**: when a decision has a recommendation and the model gave a reason, one sentence stands above the options in the Workflow box: "Recommended: <option> — <reason>". The recommended option also carries a "Recommended" pill. With no reason there is no sentence.
-- **Duplicate groups** have their own kind, "Duplicates", with its own chip and group header. The item page opens with the group: one card per member, each an `ItemRef` with its role (Keep, Close, Stays open), then the summary. A member's card lists "Does better", "Worth carrying over" and "Adds" as bullets, each point whole; empty lists do not show.
-- **Risks**: a Merge? or Close? decision lists the review's risks as bullets under the summary.
-- **Answering**: the queue explicitly opens the complete native item form. Answers use its prepared choices, extra actions, public text and confirmation; the queue does not submit inline answers or register number/note shortcuts. A small notice, "Answered: <option> <repo#number>" with Undo, shows for about 8 seconds or until the next answer, then goes away. Undo shows only while the decision is undoable (the pipeline has not applied or posted it); `u` undoes the notice's answer. On the Answered tab a row keeps its Undo while the decision is undoable. When the server refuses an Undo, its message shows briefly and the notice goes away.
+Description rendering is for untrusted input: raw HTML is dropped, only `http(s)`, `mailto`, relative and anchor links survive, links open in a new tab with `rel="noopener noreferrer nofollow"`, and only GitHub-hosted images load inline. The CSP allows only same-origin images, so the renderer sends images on the hosts the server allows through the image proxy; others show as a link.
 
-Description rendering is for untrusted input: raw HTML is dropped, only `http(s)`, `mailto`, relative and anchor links survive, links open in a new tab with `rel="noopener noreferrer nofollow"`, and only GitHub-hosted images load inline. The CSP allows only same-origin images, so the renderer sends images on the hosts the server's image proxy serves (`GET /img`, see the README) through it: lazy-loaded, at most the column's width and 480 px tall, and a click opens the original on GitHub in a new tab. Every other image, and one the proxy refuses, becomes a chip with its alt text that opens the image in a new tab on click.
+### Who may answer
 
-Phone: one decision per screen. A header strip with the count, summary and a Filter button (filters in a bottom sheet). The page scrolls through title, summary, description, facts, the question with full-width options, feedback (list and box) and the disclosures. A bottom bar holds previous / next, the position ("15 of 38"), the question in one line, a Feedback button that jumps to the box and a button that jumps to the options.
+| Reader | May |
+|---|---|
+| Operator or maintainer with write access on the repo | start, answer, approve the merge, hold and resume any item of that repo; the name is kept with the action |
+| Operator | also the instance settings (access, accounts, global pipeline switch, limits, prompts) |
+| Viewer | read only |
 
-### Answers and feedback (spec: Trust boundary)
-
-| Reader | A pick means | Also sees |
-|---|---|---|
-| Operator with GitHub write on the repo | the answer; it is actionable | "Use this answer" on every comment that picks an option: answers with that option and credits the person |
-| Maintainer, or operator without write on the repo | feedback that may pick an option: shown to everyone with their permission badge and counted in the tally, never acted on | their own pick highlighted, "Retract mine", a note field that saves with Enter |
-
-Operators and maintainers can send feedback, with or without picking an option (rate-limited and audited on the server); viewers are read-only. The top bar shows the reader's role badge (Operator / Maintainer / Viewer), and the line above the options says in words what a pick does. Answered decisions say "by ochre-fox, using kiri-n's answer" when an operator used someone's pick. The mock API enforces the same rules the server will (`decisionAccess` in `web/src/registry/permissions.ts`); in the mock, the user menu has "Mock data: view as" and URLs accept `?as=operator|maintainer|viewer`.
+The top bar shows the reader's role badge (Operator / Maintainer / Viewer).
 
 ### Item detail
 
-Two panels: the item (68 %) and a collapsible side panel (32 %).
+One item pane (`ItemPane`), the same beside the Items list (split) and on the item's full page (`/items/:repo/:number`); the full page gives it the content width.
 
-- Header as on GitHub: title with `#number`, a state pill (Open / Merged / Closed), author with avatar, age and repo. The header shows the item's `ItemIcon` with `repo#number`, and a "See in GitHub" button (GitHub icon and text, new tab, 44 px high on phones) among the header actions beside the menu: Backlog for whoever settles on the repo, and for operators Fast track, Hold merge and the releases the item allows.
-- Properties as a key-value list: author with whitelist tier badge and merged / closed-unmerged counts; size (+/−, file count, S/M/L/XL); checks; mergeable; labels; updated.
-- Classifier verdicts as a table, one column per classifier (type, want, reference, topics, reason). Values that disagree with the majority get an amber highlight; the heading says "2 of 3 agree on type". On phones, one block per classifier.
-- Timeline with an icon per stage in plain words ("Waiting for a decision", "Merged by the pipeline"), actor and age; the current stage is highlighted.
-- Files changed as a table with mono paths, +/− and a proportional bar.
-- The description below the properties, rendered like the decision's.
-- Side: decisions about the item (status, recommendation or answer, pick tally), linked and duplicate items, CI checks, then the `item.side` slot.
+- Header, which never scrolls: the item's `ItemRef` (kind and state icon, `repo#number`, title) as the heading, then the GitHub button; in a split Full page (`o`) and Close (Esc), on the full page Show list, which returns to the list with its last search and this item beside it. On phones a back link to the list replaces them. Under it the `StateLine`: the label as a `Badge` (tone per label: Working accent, Waiting and Waiting for author warn, Needs answer bad, Merged merged, the rest neutral) and the one state sentence, marked when the wait is past its bound, then "n duplicates" when the duplicate check paired the item with others: it opens the Duplicates dialog (a bottom sheet on phones), one `ItemRef` row per duplicate, the one kept as the main item first and marked. Then one line of facts, hidden on phones: approved for merge by, weight when not normal, an issue's implementation PR or the issue a PR fixes, and the head.
+- Body: the chat beside a dock with the GitHub and Events tabs (`SideDock`) while the pane is 760 px wide or wider; under that, and on phones, Chat, GitHub and Events are tabs and the composer shows only on Chat. The dock is resizable and closable (the header's "GitHub and Events" reopens it); its view, its width per view and whether it is open are kept per viewer. `tab=github|events` opens that tab or dock view, `event=<id>` opens Events at that entry. The page never scrolls: the chat log, the GitHub view and the Events view each scroll themselves, and the header and composer stay put.
+- Chat (`ItemChat`), from `GET /api/v2/items/:repo/:n/events`: people's messages with their surface and time and AutoCraft's confirmation under each; AutoCraft's replies; one work row per task (title, model, Task Runner, time, cost; it opens Events at the task); GitHub activity folded into one line per stretch (it opens the GitHub tab); the open question at the place it was asked, marked Open, with the current plan above it ("AutoCraft asks", the numbered parts marking the one that blocks the merge, "A yes runs"); a message sent after it shows below it. Bookkeeping stays in Events. The log (`role="log"`) opens at the bottom and follows new entries while the reader is there; scrolled up, a New messages button shows. Show earlier messages reads the page before.
+- Composer, for readers who may act: one box ("Message AutoCraft", or "Answer: yes, or say what to do instead" while a question is open) that sends `POST /api/v2/request`. The message shows in the log at once ("Sending"); a failed send is marked "Not sent" and the text returns to the box. Under the box, "Runs: …" names what a plain command runs, read by the server's parser (`src/commands/parse.ts`), and a message that starts with @logins is "A note to …", which runs nothing. On a planned issue's open plan question, free text that is no command shows "Changes the plan: a new revision with your words": the server reads it as a plan change with no Task Runner, but a Task Runner writes the revision, so with none free the status says it waits. The item read's `talk` says whether a model can read the reader's text now: with no Task Runner a status row links to Task Runner setup, and free text still sends: AutoCraft reads it without a Task Runner when it can, and otherwise proposes a command and runs nothing; with runners busy, free text waits its turn. A message a model reads shows "Waiting for a Task Runner" until its reply arrives under it. A person's message whose work still waits for a Task Runner (its task queued, or its request waiting behind other work) carries a small Withdraw action for its sender and for operators (`POST /api/v2/items/<repo>/<n>/withdraw`); a withdrawn message shows "Withdrawn by <login>" under it, and a refusal (a Task Runner took the work first) shows its reason there. Readers without `talk` (viewers) get no composer.
+- Events (`ItemEvents`): every entry oldest first with day dividers, filtered All, People, AutoCraft or GitHub, bookkeeping folded behind "Show n bookkeeping events", the item's cost in the header and on each row that spent. A task unfolds its runs (try, Task Runner, model, turns, time, cost); the failure text, a running try's latest progress line under "running" (followed live only while a try of the item runs) and "Transcript of try N" (the run's transcript page, live while the try runs) show only when the read carries them (staff).
+- GitHub tab (`GithubTab`): the item's text and conversation as the mirror has them, and a pull request's CI summary.
+- While the item read loads, the header shows the ref and the body placeholder lines; an item the reader cannot read shows "app#12031 is not tracked by AutoCraft, or you cannot see it." with Retry.
+- Every line is plain words from `view()`: the page draws no state of its own.
 
-### Item timeline icons
+### Stats
 
-One icon per meaning (Phosphor, regular weight), chosen by `timelineIcon` in `web/src/ui/molecules/timelineIcon.ts`; each icon has an `aria-label` naming its kind. Events AutoCraft produced (pipeline steps, planner, model calls, its checks, its GitHub writes) draw the icon in the accent ink colour; people's events stay neutral. The events read oldest first.
-
-| Meaning | Icon |
-| --- | --- |
-| GitHub event by a person (opened, pushed, comment, merge) | `GithubLogo` |
-| Model call, grouped calls | `Sparkle` |
-| Review verdict (Opus, pre-merge, post-merge) | `MagnifyingGlass` |
-| Verification | `ShieldCheck` |
-| Build, test or lint check, sandbox task | `Wrench` |
-| Push by AutoCraft (fix-up, conflict merge, CI fix) | `GitCommit` |
-| Merge by AutoCraft | `GitMerge` |
-| Comment or review posted by AutoCraft | `ChatText` |
-| Label change | `Tag` |
-| Assigned, unassigned | `UserPlus`, `UserMinus` |
-| Planner state change | `Signpost` |
-| Job, other step action | `Gear` |
-| Decision asked, answered | `Question`, `CheckCircle` |
-| Conversation turn | `ChatsCircle` |
-
-### Progress
-
-- Title with run start, day and repo count.
-- Four stat cards: open now (and at run start), done since start (share done by the pipeline), throughput per hour (24 h total), decisions waiting (answered today, links to the inbox).
-- Funnel for open items: open → classified → reviewed as bars, then a stacked "routed" bar (taken, held, to close, in a batch, waiting for a decision) with a legend and counts.
-- Done since run start: stacked bar (merged by pipeline, closed by pipeline, closed by others) and a small table with counts and shares.
+- Title with the tracking start and repo count, and a link to Downloads.
+- Last 7 or 30 days (period chips): four stat cards (PRs merged, with how many by AutoCraft; PRs reviewed; issues implemented; the backlog change, with the open count now) and merged per day as stacked columns, by AutoCraft and by others, with a legend of totals.
+- Three stat cards: open now (and when tracking began), done by AutoCraft (merged and closed), closed by others.
+- Open items as one stacked bar by label (Working, Needs answer, Waiting, Waiting for author, On hold, Backlog, Not started) with a legend and counts.
+- Done since tracking began: stacked bar (merged by AutoCraft, closed by AutoCraft, closed by others) and a small table with counts and shares.
 - Throughput: 24 hourly columns in one hue with a dashed average line and a hover readout, drawn at the container's pixel width so labels stay at type size.
-- By repo: table with sortable headers (repo, open, classified / reviewed, done, waiting) plus routed mix and a 7-day open-items sparkline. Repo names link to the inbox filtered to that repo. On phones, one compact row per repo.
+- By repo: a table with sortable headers. Repo names link to Items filtered to that repo. On phones, one compact row per repo.
+- Work of the last 7 days: one row per task kind with how its tasks ended.
+- Inference cost (operators and maintainers): period chips, three stat cards, stacked daily spend columns by step or by model (chips, step first) with a legend of totals, bars of cost per call and of tokens in and out by step, and tabs for the table by model, step or repo; phones keep calls and spend and drop the token columns.
+- Details, a folded panel: one small column chart of model calls per step, and the same totals as a table.
 
 Charts are hand-written SVG and HTML (no chart library): every bar has a 2 px surface gap, series are identified by legend and direct labels, never colour alone, and hover shows exact values.
 
@@ -219,18 +194,12 @@ Charts are hand-written SVG and HTML (no chart library): every bar has a 2 px su
 
 | Key | Action |
 |---|---|
-| `/` or `Ctrl K` | Search (`repo#123`, `#123`, title or author; arrows and Enter) |
+| `/` or `Ctrl K` | Search (`repo#123`, `#123`, title or author; arrows and Enter); `Alt M` in the box searches by meaning |
 | `?` | Shortcut sheet for the current screen |
 | `[` | Collapse or expand the sidebar |
-| `g d`, `g p` | Go to decisions, progress |
-| `j` / `k`, arrows, Home / End | Move through the queue, replacing the current selection history entry |
-| Enter / Space or a row’s Details button | Deliberately activate a decision, pushing a history entry |
-| Close / Escape | Close the selected decision, pushing a history entry |
-| `x` | Check the row for a batch answer; `Esc` clears |
-| `u` | Undo the last answer |
-| `o` | Open the item page |
-| `g a` | Toggle the Answered tab |
-| `Ctrl Enter` | Send feedback |
+| `g h`, `g i`, `g q`, `g m`, `g s` | Go to Home, Items, Work queue, Landing queue, Stats |
+| `j` / `k`, `x`, `o`, Esc | On Items: next and previous row, tick the row, full page of the open item, close the item (section 4, Items) |
+| `Ctrl Enter` | Send the message or command box |
 
 Keys are ignored while typing, except `Esc` and `Ctrl Enter`.
 
@@ -238,13 +207,11 @@ Keys are ignored while typing, except `Esc` and `Ctrl Enter`.
 
 - Contrast: body text ≥ 4.5:1 on both themes; amber, red and green have separate light-theme steps for that reason. Chart marks ≥ 3:1 against the surface.
 - Focus: a 2 px accent-ink outline on every focusable element; all actions reachable by keyboard; Radix handles focus in menus and dialogs.
-- Semantics: the queue is a `listbox` with `aria-selected`; tabs, radio groups and toggles carry their ARIA roles and states; option buttons declare `aria-keyshortcuts`; each chart has an `aria-label` and its numbers appear as text beside it.
-- State is never colour alone: comments carry a text permission badge and the reader's own pick has a check mark, disagreeing verdicts have a marker and amber text, chart series have legends.
+- Semantics: the item chat is a `log`; tabs, radio groups and toggles carry their ARIA roles and states; each chart has an `aria-label` and its numbers appear as text beside it.
+- State is never colour alone: disagreeing verdicts have a marker and amber text, chart series have legends.
 - Phones: targets ≥ 44 px (option buttons 52 px), no horizontal page scroll at 360–390 px.
 - `prefers-reduced-motion` collapses all durations.
 
 ## 9. Open points
 
-- Claim indicator: the mock records a claim when a decision opens; the server needs a short-lived claim table and a "being looked at" expiry (proposed: 10 minutes).
-- Feedback needs the `decision_opinions` and `decision_comments` tables (storing picks and notes) and the summary columns now in `dashboard-spec.md`; the pipeline must write `summary` when it asks a decision.
 - Layout persistence is localStorage only; a `PUT /api/me/layout/:key` endpoint would make layouts follow the user.

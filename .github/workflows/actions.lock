@@ -3,7 +3,8 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
-    '.github/workflows/docker-publish.yml': []
+    '.github/workflows/docker-publish.yml':
+        - 'actions/checkout@v7.0.1'
     '.github/workflows/lockfile.yml':
         - 'actions/checkout@v7.0.1'
         - 'step-security/harden-runner@v2.22.4'

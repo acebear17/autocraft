@@ -3,7 +3,9 @@ import { mayRunMock } from "./adminMock";
 import type { Api } from "../client";
 import type { Job, JobDetail, PipelineOverview, PipelineState, PipelineStep, StageLimit, User } from "../types";
 import { NOW, REPOS } from "./fixtures";
-import { outside, releaseAuthorHeld, resumeSurge } from "./outsideMock";
+import { pausedBreakers } from "./maintainMock";
+import { mayFlipMock } from "./repoSwitchMock";
+import { heldAuthors, outside, releaseAuthor, resumeSurge } from "./outsideMock";
 
 const wait = <T>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const iso = (minAgo: number) => new Date(NOW - minAgo * 60_000).toISOString();
@@ -25,55 +27,60 @@ const STEPS: Omit<PipelineStep, "lastJob">[] = [
   {
     name: "embed", title: "Embed items", stage: 1, requires: "operator", unavailable: null,
     description: "Computes local sentence embeddings of new and changed items for similar items and semantic search. Runs on this machine; no model quota.",
-    params: [{ name: "scope", label: "Items", kind: "enum", options: ["changed", "all"], default: "changed", required: false }],
+    params: [{ name: "all", label: "Every item", kind: "enum", options: ["no", "yes"], default: "no", help: "yes embeds all items again, not only new and changed ones", required: false }, { name: "threads", label: "Threads", kind: "int", min: 1, max: 8, default: 4, required: false }],
   },
   {
-    name: "labels-apply", title: "Apply labels on GitHub", stage: 4, requires: "operator",
-    unavailable: "Not available yet: the labels command is not in this build.",
-    description: "Puts the settled type label and flags onto the open items of one repo on GitHub. Refused unless the operator has approved labelling for that repo.",
-    params: [{ name: "repo", label: "Repo", kind: "repo", options: REPOS, required: true }],
+    name: "labels-apply", title: "Apply labels on GitHub", stage: 4, requires: "operator", unavailable: null,
+    description: "Puts the settled type label and flags of the current classification run, and the priority label of rated pull requests, onto the open items of one repo on GitHub, in a repo approved for labelling.",
+    params: [{ name: "repo", label: "Repo", kind: "repo", options: REPOS, required: true }, { name: "limit", label: "At most", kind: "int", min: 1, max: 5000, default: 500, help: "items to label in this job", required: false }],
   },
   {
-    name: "fixup", title: "Fix up take-fix pull requests", stage: 6, requires: "operator", unavailable: null,
-    description: "For take-fix pull requests we may push to, Sonnet turns the review's fix list into a diff that is checked and applied on top of the reviewed head, pushed to the contributor's branch and noted with one short comment. The new head is reviewed again.",
-    params: [{ name: "repo", label: "Repo", kind: "repo", options: REPOS, required: true }, { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 5, required: false, help: "pull requests to fix up in this job" }],
+    name: "task", title: "Run an item task", stage: 6, requires: "operator", unavailable: null,
+    description: "Runs one task of the item core: binds it to the Task Runner that may take it (the approver's or starter's first, then one whose user opted in for the repo and the task) and runs one try in the item's session, in a workspace pod, through the gate for any push. Its end goes back to the item. A try its job left unfinished ends as an infrastructure failure and is retried after a backoff.",
+    params: [{ name: "repo", label: "Repo", kind: "repo", options: REPOS, required: true }, { name: "number", label: "Item", kind: "int", min: 1, max: 1000000000, required: true, help: "the item the task works" }, { name: "task", label: "Task", kind: "int", min: 1, max: 1000000000000, required: true, help: "the task's id" }, { name: "lane", label: "Lane", kind: "enum", options: ["approved"], default: "approved", help: "approved: one job per item, beside the repo's other items", required: false }],
   },
   {
-    name: "verify", title: "Plan verification of taken pull requests", stage: 6, requires: "operator", unavailable: null,
-    description: "Sonnet decides per taken pull request of one repo whether CI is enough, or which crates and tests a build machine should run, or (bug fixes) a regression test that fails before the change. Queues the build tasks; reads GitHub, writes nothing to it.",
-    params: [{ name: "repo", label: "Repo", kind: "repo", options: REPOS, required: true }, { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 10, required: false, help: "PRs to plan in this job" }],
-  },
-  {
-    name: "verify-collect", title: "Collect verification results", stage: 6, requires: "operator", unavailable: null,
-    description: "Reads the finished build tasks of each pending verification and sets passed, failed or error from their exit codes. For a failure, Haiku summarises the log; the failure becomes a hold.",
+    name: "merge", title: "Run merge passes and CI reads", stage: 6, requires: "operator", unavailable: null,
+    description: "Reads the CI of pull requests with a goal whose read is due, then runs a merge pass for each repo with a merge queue or a batch in flight, or whose queue a PR entered or left: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. Sends no other write. A job stops starting merge passes at half its deadline and leaves the rest to the next one.",
     params: [],
   },
   {
-    name: "act", title: "Comment and close", stage: 6, requires: "operator", unavailable: null,
-    description: "Posts one short comment and closes the items an operator answered Out of scope or Close. Skips an item that already closed or whose PR head moved. Calls no model.",
-    params: [{ name: "repo", label: "Repo", kind: "repo", options: REPOS, required: true }, { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 20, required: false, help: "items to act on in this job" }],
+    name: "effects", title: "Send item writes", stage: 6, requires: "operator", unavailable: null,
+    description: "Sends the item core's writes that are due (comments, status comments, merge checks, run approvals and reruns, closes, follow-up issues), each once, retried after 1, 5 and 15 minutes. A job stops starting writes at half its deadline and leaves the rest to the next one.",
+    params: [],
+  },
+  {
+    name: "status", title: "Queue status comments and merge checks", stage: 6, requires: "operator", unavailable: null,
+    description: "After merge passes or writes, queues the status comment of each item whose row changed since the last pass and whose line differs from the posted one, and the merge check of each item in a repo where a row changed. The effects step writes them. Calls no model and writes nothing to GitHub itself.",
+    params: [],
+  },
+  {
+    name: "sweep", title: "Sweep the item core", stage: 6, requires: "operator", unavailable: null,
+    description: "Every 10 minutes runs the item core's reducer for every item that is working, waiting or asking, and checks its invariants. A state the sweep changes is a missed event and is logged with its wait kind. Calls no model and writes nothing to GitHub.",
+    params: [],
   },
 ];
 
 const job = (id: number, step: string, state: Job["state"], startMin: number | null, minutes: number, extra: Partial<Job> = {}): Job => ({
   id, step, params: {}, requestedBy: "ochre-fox", requestedAt: iso((startMin ?? 0) + 1), state,
-  startedAt: startMin === null ? null : iso(startMin), endedAt: state === "running" || state === "queued" ? null : iso((startMin ?? 0) - minutes),
+  startedAt: startMin === null ? null : iso(startMin), endedAt: state === "running" || state === "queued" || state === "waiting" ? null : iso((startMin ?? 0) - minutes),
   progress: null, summary: null, error: null, cancelRequested: false, usage: null,
-  models: step.startsWith("classify") ? ["jev", "haiku"] : step === "opus-review" ? ["opus"] : step === "decide" ? ["opus"] : [], accounts: state === "queued" ? [] : step === "opus-review" || step === "decide" || step.startsWith("classify") ? ["Account B"] : [], waiting: null, ...extra,
+  models: step.startsWith("classify") ? ["jev", "haiku"] : step === "task" ? ["opus"] : [], waiting: null, ...extra,
 });
 
 const pr = (repo: string, number: number, title: string) => ({ repo, number, kind: "pr" as const, state: "open" as const, title });
 const JOB_ITEMS: Record<number, JobDetail["items"]> = {
-  49: [{ ...pr("designcraft", 65, "Replace the fixed page grid with snap guides"), outcome: "asked Merge?", decision: "merge:designcraft:65:3f9a2c1" }],
+  49: [{ ...pr("designcraft", 65, "Replace the fixed page grid with snap guides"), outcome: "merged" }],
   50: ["Fix overset detection for locked frames", "Add snap guides to the ruler", "Crash when ungrouping nested frames", "Export drops the bleed box", "Guides ignore locked layers", "Undo skips the last move", "Text frame loses its style on paste"].map((t, i) => ({
-    ...pr("designcraft", 1484 + i * 3, t), outcome: i % 3 === 2 ? "labelled bugfix, needs-review" : "labelled bugfix", decision: null })),
+    ...pr("designcraft", 1484 + i * 3, t), outcome: i % 3 === 2 ? "labelled bugfix, needs-review" : "labelled bugfix", })),
 };
 
 function seed(): Job[] {
   return [
-    job(49, "merge-ask", "done", 3, 1, { summary: "Asked Merge? on 1 PR" }),
+    job(49, "effects", "done", 3, 1, { requestedBy: "pipeline", summary: "Sent 2 writes; merged 1 pull request" }),
     job(50, "labels-apply", "done", 6, 1, { params: { repo: "designcraft" }, summary: "designcraft: labelled 7 items" }),
-    job(51, "opus-review", "queued", null, 0, { params: { repo: "photocraft", limit: 5 }, waiting: "No Task Runner takes photocraft" }),
+    job(52, "task", "waiting", null, 0, { params: { repo: "photocraft", number: 12031, task: 4, lane: "approved" }, requestedBy: "core", waiting: "Parked until the model call is taken (call 1840)" }),
+    job(51, "task", "queued", null, 0, { params: { repo: "photocraft", number: 12040, task: 3, lane: "approved" }, requestedBy: "pipeline", waiting: "No Task Runner takes photocraft" }),
     job(48, "classify-new", "queued", null, 0, { params: { limit: 200 }, requestedBy: "pipeline" }),
     job(47, "classify-new", "running", 9, 0, { params: { limit: 200 }, requestedBy: "pipeline", progress: "Jev: 120 of 164 items", usage: { calls: 120, input: 98_400, output: 6_100, costUsd: null } }),
     job(46, "embed", "done", 25, 2, { params: { scope: "changed" }, requestedBy: "pipeline", summary: "embedded new and changed items" }),
@@ -100,31 +107,17 @@ export const mockSwitch = { draining: MOCK_DRAIN };
 export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pipeline"> {
   const jobs = seed();
   const steps = structuredClone(STEPS);
-  let next = 52;
-  const judgement = { judgementModel: "opus", judgementModels: ["opus", "sonnet"] };
   const flag = { enabled: !MOCK_DRAIN, draining: MOCK_DRAIN, changedBy: "ochre-fox" as string | null, changedAt: iso(300) as string | null };
   const limits: StageLimit[] = [
-    ["classify-new", "Classify new and changed items", 2000, 412], ["embed", "Embed items", null, 0], ["decide", "Ask decisions", 100, 100],
-    ["checks", "Refresh CI and merge state", null, 38], ["opus-review", "Review pull requests", 40, 14], ["labels-apply", "Apply labels on GitHub", null, 0], ["merge", "Merge queued pull requests", 10, 2],
-    ["verify", "Plan verification of taken pull requests", 40, 12], ["fixup", "Fix up take-fix pull requests", 10, 3], ["act", "Comment and close", 20, 20],
+    ["embed", "Embed items", null, 0], ["classify-new", "Classify new and changed items", 2000, 412], ["prioritize", "Prioritize open items", null, 88],
+    ["dupes", "Find duplicates", null, 40], ["dupes-compare", "Compare duplicate groups", 200, 200], ["labels-apply", "Apply labels on GitHub", null, 0],
   ].map(([step, title, perDay, usedToday]) => ({
     step: step as string, title: title as string, perDay: perDay as number | null, usedToday: usedToday as number,
     pausedReason: perDay !== null && (usedToday as number) >= (perDay as number) ? `daily limit of ${perDay} items reached` : null,
   }));
-  const wide = "3 of the last 10 fixup pushes broke a required check, in 2 repos (designcraft, photocraft)";
-  Object.assign(limits.find((l) => l.step === "fixup")!, { pausedReason: `tripped: ${wide}; an operator resumes it` });
-  limits.find((l) => l.step === "fixup")!.trips = [
-    { key: "fixup", repo: null, reason: wide, since: iso(30), canResume: true },
-    { key: "fixup:designcraft", repo: "designcraft", reason: "2 of the last 10 fixup pushes in designcraft broke a required check", since: iso(140), canResume: true },
-    { key: "fixup:photocraft", repo: "photocraft", reason: "2 of the last 7 fixup pushes in photocraft broke a required check", since: iso(35), canResume: false },
-  ];
-  limits.find((l) => l.step === "merge")!.trips = [
-    { key: "merge:deckcraft", repo: "deckcraft", reason: "main CI of deckcraft is red after our merge of #2031", since: iso(80), canResume: true },
-  ];
-  const pilot: string[] = [];
-  const state = (): PipelineState => ({ ...judgement, ...flag, heartbeat: iso(0), limits, pilot: [...pilot], outside: { ...outside } });
+  const state = (): PipelineState => ({ ...flag, heartbeat: iso(0), limits, outside: { ...outside } });
   const requireOperator = () => {
-    if (me.role !== "operator") throw new Error("only operators run or cancel pipeline steps and change the pipeline switch and limits");
+    if (me.role !== "operator") throw new Error("only operators cancel pipeline steps and change the pipeline switch and limits");
   };
   const overview = (): PipelineOverview => {
     const withLast = steps.map((s) => ({ ...s, lastJob: jobs.find((j) => j.step === s.name) ?? null }));
@@ -138,14 +131,14 @@ export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pi
       return { n, name, mode, steps: names, state } as PipelineOverview["stages"][number];
     };
     return {
-      stages: [stage(1, "Mirror", true), stage(2, "Classify"), stage(3, "Decide"), stage(4, "Label"), stage(5, "Review"), stage(6, "Integrate"), stage(7, "Fix issues")],
+      stages: [stage(1, "Mirror", true), stage(2, "Classify"), stage(3, "Duplicates and conversations"), stage(4, "Label"), stage(5, "Review"), stage(6, "Integrate"), stage(7, "Fix issues")],
       steps: withLast,
       runner: { lastSeen: iso(0), alive: true },
       sync: {
         lastFinishedAt: iso(1),
         runs: Array.from({ length: 6 }, (_, i) => ({ startedAt: iso(i + 1.2), endedAt: iso(i + 1), mode: i === 4 ? "per-repo" : "search", items: [3, 0, 7, 1, 412, 2][i]!, error: null })),
       },
-      counts: { queued: jobs.filter((j) => j.state === "queued").length, running: jobs.filter((j) => j.state === "running").length },
+      counts: { queued: jobs.filter((j) => j.state === "queued").length, running: jobs.filter((j) => j.state === "running").length, waiting: jobs.filter((j) => j.state === "waiting").length },
     };
   };
   const find = (id: number) => {
@@ -162,18 +155,8 @@ export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pi
       },
       job: (id) => {
         const j = find(id);
-        const d: JobDetail = { ...j, items: JOB_ITEMS[j.id] ?? [], log: j.id === 47 ? LOG : j.startedAt ? `${j.startedAt} job ${j.id}: ${j.step}\n${j.summary ?? j.error ?? ""}` : "", logTruncated: false, canCancel: me.role === "operator" || (!!j.params.repo && mayRunMock(me, String(j.params.repo))) };
+        const d: JobDetail = { ...j, items: JOB_ITEMS[j.id] ?? [], log: j.id === 47 ? LOG : j.startedAt ? `${j.startedAt} job ${j.id}: ${j.step}\n${j.summary ?? j.error ?? ""}` : "", logTruncated: false, db: null, canCancel: me.role === "operator" || (!!j.params.repo && mayRunMock(me, String(j.params.repo))) };
         return wait(d);
-      },
-      async run(step, params) {
-        requireOperator();
-        const s = steps.find((x) => x.name === step);
-        if (!s) throw new Error("no such step");
-        if (s.unavailable) throw new Error(s.unavailable);
-        const j = job(next++, step, "queued", null, 0, { params, requestedBy: me.login, requestedAt: new Date(NOW).toISOString() });
-        jobs.unshift(j);
-        changed();
-        return wait(j, 30);
       },
       async cancel(id) {
         requireOperator();
@@ -189,21 +172,6 @@ export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pi
         requireOperator();
         mockSwitch.draining = false;
         Object.assign(flag, { enabled, draining: false, changedBy: me.login, changedAt: new Date(NOW).toISOString() });
-        changed();
-        return wait(state(), 30);
-      },
-      async setJudgementModel(model) {
-        requireOperator();
-        if (!judgement.judgementModels.includes(model)) throw new Error(`not a judgement model: ${model}`);
-        judgement.judgementModel = model;
-        changed();
-        return wait(state(), 30);
-      },
-      async setPilot(items) {
-        requireOperator();
-        const bad = items.find((x) => !/^[A-Za-z0-9._-]+#[1-9][0-9]*$/.test(x));
-        if (bad) throw new Error(`not a repo#number reference: ${bad}`);
-        pilot.splice(0, pilot.length, ...items);
         changed();
         return wait(state(), 30);
       },
@@ -224,21 +192,31 @@ export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pi
         changed();
         return { ok: true as const };
       },
+      async heldAuthors() {
+        requireOperator();
+        return wait(heldAuthors(), 30);
+      },
+      async releaseAuthor(author) {
+        requireOperator();
+        const released = releaseAuthor(author);
+        changed();
+        return wait({ released }, 30);
+      },
       async setOutsideLimits(input) {
         requireOperator();
         Object.assign(outside, input);
         changed();
         return wait({ ...outside }, 30);
       },
-      async releaseOutsideAuthor(author) {
-        requireOperator();
-        releaseAuthorHeld(author);
-        changed();
-      },
       async resumeTrip(stage) {
+        if (stage.startsWith("merge:")) {
+          if (!mayFlipMock(me, stage.slice("merge:".length))) throw new Error("only an operator, or a maintainer of its repo for a merge breaker, resumes the breaker");
+          pausedBreakers.delete(stage);
+          changed();
+          return wait(state(), 30);
+        }
         requireOperator();
         if (stage === "outside-surge") resumeSurge();
-        for (const l of limits) if (l.trips) { if (l.step === stage) l.pausedReason = null; l.trips = l.trips.filter((t) => t.key !== stage); if (!l.trips.length) delete l.trips; }
         changed();
         return wait(state(), 30);
       },

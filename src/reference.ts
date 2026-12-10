@@ -3,13 +3,15 @@
 // `autocraft-server reference import`; nothing in it is ever quoted, cited or posted.
 import { execFileSync } from "node:child_process";
 import { chmodSync, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { join } from "node:path";
 import { audit } from "./dash/audit.ts";
 import { dataDir } from "./db.ts";
 import { isTracked } from "./repos.ts";
-import { buildReferenceIndex, referenceSearch } from "./reference-search.ts";
+import { buildReferenceIndex, referenceSearch, shinglesPath } from "./data/external/index.ts";
+import { buildShingleFile } from "./reference-shingles.ts";
 import { isInstructionPath } from "./sandbox/instruction-paths.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
@@ -24,8 +26,22 @@ const EXTENSION = /\.(txt|md|pdf|png|jpe?g|gif|webp|svg)$/;
 
 export const referenceRoot = (): string => join(dataDir(), "reference");
 
-/** The host folder to mount for a repo, or undefined when none was imported. */
-export function referenceDir(repo: string): string | undefined {
+/**
+ * The host folder to mount for a repo, or undefined when none was imported. Asynchronous: the reference root is on a shared
+ * volume, where one slow stat must not hold the runner's event loop.
+ */
+export async function referenceDir(repo: string): Promise<string | undefined> {
+  if (!REPO_NAME.test(repo)) return undefined;
+  const dir = join(referenceRoot(), repo);
+  try {
+    return (await stat(dir)).isDirectory() ? dir : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** referenceDir for the one-shot `reference` commands, which run outside the runner. */
+export function referenceDirSync(repo: string): string | undefined {
   if (!REPO_NAME.test(repo)) return undefined;
   const dir = join(referenceRoot(), repo);
   try {
@@ -112,7 +128,7 @@ export function listReferences(): { repo: string; files: number; bytes: number }
   if (!existsSync(root)) return [];
   const rows: { repo: string; files: number; bytes: number }[] = [];
   for (const repo of readdirSync(root).sort()) {
-    const dir = referenceDir(repo);
+    const dir = referenceDirSync(repo);
     if (!dir) continue;
     let files = 0, bytes = 0;
     const walk = (d: string): void => {
@@ -150,10 +166,10 @@ export const commands = {
         if (sub === "list") {
           for (const r of listReferences()) console.log(`${r.repo.padEnd(28)} ${String(r.files).padStart(6)} files ${String(r.bytes).padStart(10)} bytes`);
         } else if (sub === "index" && rest.length === 1) {
-          if (!referenceDir(rest[0]!)) throw new ReferenceError(`${rest[0]} has no reference documentation`);
+          if (!referenceDirSync(rest[0]!)) throw new ReferenceError(`${rest[0]} has no reference documentation`);
           console.log(await buildReferenceIndex(rest[0]!) ? "search index built" : "search index is current");
         } else if (sub === "search" && rest.length >= 2) {
-          if (!referenceDir(rest[0]!)) throw new ReferenceError(`${rest[0]} has no reference documentation`);
+          if (!referenceDirSync(rest[0]!)) throw new ReferenceError(`${rest[0]} has no reference documentation`);
           await buildReferenceIndex(rest[0]!, {}, "stat");
           for (const p of await referenceSearch(rest[0]!, rest.slice(1).join(" "), 5)) console.log(`#${p.id} ${p.title} (${p.page})\n${p.text}\n`);
         } else if (sub === "import" && rest[0] && rest.every((a, i) => i === 0 || a === "--replace")) {
@@ -163,6 +179,13 @@ export const commands = {
             await saveStdin(file);
             const r = await importReference(await openDb(), "cli", rest[0], file, rest.includes("--replace"));
             console.log(`imported ${r.files} files (${r.bytes} bytes) for ${rest[0]}`);
+            // The lint rebuilds a missing or stale hash file itself, so a failure here must not keep the search index from being built.
+            try {
+              const s = buildShingleFile(referenceDirSync(rest[0])!, shinglesPath(rest[0]));
+              console.log(`quote check hashes built: ${s.shingles} shingles of ${s.pages} pages`);
+            } catch (e) {
+              console.error(`quote check hashes not built: ${(e as Error).message}`);
+            }
             await buildReferenceIndex(rest[0], {}, "force");
             console.log("search index built");
           } finally {

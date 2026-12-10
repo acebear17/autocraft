@@ -4,7 +4,7 @@
 // in mirrored text of tracked repos (the `repos` lookup, see image-index.ts);
 // redirects are followed by hand and re-checked; the bot's token goes only to
 // github.com. Upstream fetches are limited to a few at a time, 5 MB each.
-import { ownerOf } from "../../owners.ts";
+import { knownOwner } from "../../owners.ts";
 import { readEnv } from "../../github/read.ts";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -35,6 +35,8 @@ const SOURCES: { host: string; path: RegExp; token?: boolean }[] = [
   { host: "raw.githubusercontent.com", path: /^\/storytold\/./ },
   { host: "avatars.githubusercontent.com", path: /^\/./ },
 ];
+/** Text every served URL contains: the index reads only bodies that contain one of these. */
+export const IMAGE_TEXT_MARKS = ["githubusercontent.com", "user-attachments"];
 // GitHub redirects public attachments to this bucket; it is never requested directly.
 const REDIRECT_ONLY: { host: string; path: RegExp }[] = [
   { host: "github-production-user-asset-6210df.s3.amazonaws.com", path: /^\/./ },
@@ -163,7 +165,7 @@ export class ImageProxy {
 
   async #getToken(href: string): Promise<string | null> {
     const repo = (await this.#repos(href))[0];
-    const owner = repo ? ownerOf(repo) : undefined;
+    const owner = repo ? knownOwner(repo) ?? undefined : undefined;
     const key = owner ?? "";
     let t = this.#tokens.get(key);
     if (!t || Date.now() - t.at > TOKEN_TTL_MS) {

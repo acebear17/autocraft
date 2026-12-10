@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { TaskStep } from "./types.ts";
-import { WORKSPACE_BUILD_TARGETS, WORKSPACE_TEST_TARGETS } from "./rust-targets.ts";
+import { CLIPPY_COMMAND, WORKSPACE_BUILD_TARGETS, WORKSPACE_TEST_TARGETS } from "./rust-targets.ts";
 import type { TaskStep as PlanStep } from "../../web/src/api/types.ts";
 
 export type RustPlanOptions = {
@@ -35,7 +35,8 @@ export function fetchScript(commands: string[]): string {
     'if [ -z "$tc" ]; then echo "no active rust toolchain in the image; refusing to run cargo with a toolchain chosen by the repository" >&2; exit 1; fi',
     "cd /src",
     "rm -f .cargo/config .cargo/config.toml",
-    ...commands.map((c, i) => (i === commands.length - 1 ? `exec ${env} ${c}` : `${env} ${c} || exit 1`)),
+    // A command that fails ends the step with its own exit status (cargo's 101, not a generic 1), so the step's result names it.
+    ...commands.map((c, i) => (i === commands.length - 1 ? `exec ${env} ${c}` : `${env} ${c} || exit $?`)),
   ].join("\n");
 }
 
@@ -79,10 +80,40 @@ export const WARM_BUILD_SCRIPT = [
   `exec cargo build --locked ${WORKSPACE_BUILD_TARGETS.join(" ")}`,
 ].join("\n");
 
-/** The plan of a warm producer task: fetch the dependencies (through the crate mirror when the environment has one), then build. */
+/** Longest the warm clippy runs, under its own `timeout` (below the step's cap, so the step itself is not killed). */
+const WARM_CLIPPY_MAX_SEC = 3300;
+/** What the warm clippy leaves of the pod's time for the publish and the gc. */
+const WARM_CLIPPY_RESERVE_SEC = 1200;
+/** Clippy's least useful run: with less time left than this the step is skipped. */
+const WARM_CLIPPY_MIN_SEC = 60;
+
+/**
+ * The warm producer's clippy: the lint task's invocation (CLIPPY_COMMAND) with `--keep-going`, which changes no unit's
+ * fingerprint but lets cargo build the units after one that fails (a lint error on the default branch). It runs under its
+ * own `timeout`, the shorter of WARM_CLIPPY_MAX_SEC and the pod's time left (AUTOCRAFT_POD_ENDS_AT, set by the pod's spec) less
+ * WARM_CLIPPY_RESERVE_SEC, and the step always exits 0: a finding, a failure or its timeout must not fail the warm build,
+ * which would drop the publish. The step's log has the exit status and, on failure, the tail of clippy's stderr.
+ */
+export const WARM_CLIPPY_SCRIPT = [
+  `max=${WARM_CLIPPY_MAX_SEC}`,
+  'if [ -n "${AUTOCRAFT_POD_ENDS_AT:-}" ]; then left=$((AUTOCRAFT_POD_ENDS_AT - $(date +%s) - ' + WARM_CLIPPY_RESERVE_SEC + ')); if [ "$left" -lt "$max" ]; then max=$left; fi; fi',
+  `if [ "$max" -lt ${WARM_CLIPPY_MIN_SEC} ]; then echo "warm clippy: skipped, the pod has too little time left before the publish"; exit 0; fi`,
+  `timeout -k 10 "$max" ${CLIPPY_COMMAND.replace(" -- ", " --keep-going -- ")} > /dev/null 2> /tmp/warm-clippy.err; s=$?`,
+  'echo "warm clippy: exit $s (limit $max s)"',
+  'if [ "$s" -ne 0 ]; then tail -n 40 /tmp/warm-clippy.err; fi',
+  "exit 0",
+].join("\n");
+
+/**
+ * The plan of a warm producer task: fetch the dependencies (through the crate mirror when the environment has one), build,
+ * then run the lint task's clippy (WARM_CLIPPY_SCRIPT) in the same pod and target, so the published target holds clippy's
+ * check units and a warm start's first clippy in a build pod rebuilds only what changed. It is bounded and never fails the
+ * step, so the publish follows whatever clippy does.
+ */
 export function warmPlan(o: { mirror: boolean }): PlanStep[] {
   return [
     { name: "fetch deps", cmd: ["sh", "-c", FETCH_SCRIPT], network: o.mirror ? "mirror" : "fetch", timeoutSec: 900 },
     { name: "warm build", cmd: ["sh", "-c", WARM_BUILD_SCRIPT], network: "none", timeoutSec: 7200 },
+    { name: "warm clippy", cmd: ["sh", "-c", WARM_CLIPPY_SCRIPT], network: "none", timeoutSec: 3600 },
   ];
 }

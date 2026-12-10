@@ -1,4 +1,4 @@
-// The load rig: a scratch dashboard (user-local mode, fresh data directory), a fault-injection proxy, a ledger the fake
+// The load rig: a scratch dashboard (fresh data directory), a fault-injection proxy, a ledger the fake
 // harnesses report to, N Task Runners (worker/autocraft.mjs with the fake harness), and a driver that queues calls the way a
 // job process does. No external services: helpers run with scripts/loadtest/preload.mjs, which answers the plan-usage
 // endpoint itself and blocks every other non-loopback request.
@@ -26,14 +26,26 @@ export const pct = (xs, p) => { if (!xs.length) return null; const s = [...xs].s
 // The mix of calls: prompt, tier, share, and the fake harness's delay in seconds before time compression (Opus-like 60-300 s,
 // Haiku-like 5-20 s). `gating` calls are the ones the plan wants answered within a minute at p95.
 export const MIX = [
-  { id: "review.opus", tier: "top", share: 0.22, secs: [60, 300], model: "opus" },
-  { id: "premerge.opus", tier: "top", share: 0.06, secs: [60, 200], model: "opus" },
-  { id: "referee.sonnet", tier: "mid", share: 0.12, secs: [20, 90], model: "sonnet" },
+  { id: "task.review.full", tier: "top", share: 0.16, secs: [60, 300], model: "opus" },
+  { id: "task.review.final", tier: "top", share: 0.06, secs: [60, 200], model: "opus" },
+  { id: "task.fix", tier: "top", share: 0.06, secs: [60, 300], model: "opus" },
+  { id: "item.session", tier: "mid", share: 0.12, secs: [20, 90], model: "sonnet" },
   { id: "classify.haiku", tier: "small", share: 0.25, secs: [5, 20], model: "haiku" },
   { id: "priority.haiku", tier: "small", share: 0.10, secs: [5, 20], model: "haiku" },
   { id: "dupes.haiku", tier: "small", share: 0.05, secs: [5, 20], model: "haiku" },
   { id: "lint.reference.haiku", tier: "small", share: 0.20, secs: [2, 8], model: "haiku", gating: true },
 ];
+
+/**
+ * Stores a runner credential's Max calls at once (remote_helpers.max_calls) on the rig's synchronous handle, as saveRunnerMaxCalls
+ * (src/data/runners/helpers.ts) does: a credential with no status row gets one with no status (reported_at 0), and one that has
+ * reported keeps its status; only max_calls changes.
+ */
+export function setRunnerMaxCalls(db, tokenId, login, max) {
+  db.prepare(`INSERT INTO main.remote_helpers (token_id, login, readiness, harness, models, reserve, reported_at, max_calls)
+    VALUES (?, ?, 'paused', 'claude', '{}', '{"fiveHour":20,"weekly":20}', 0, ?)
+    ON CONFLICT(token_id) DO UPDATE SET max_calls = excluded.max_calls`).run(tokenId, login, max);
+}
 
 export class Rig {
   /**
@@ -69,11 +81,11 @@ export class Rig {
       src.close();
     }
     // The ledger: what the fake harnesses report.
-    this.ledgerServer = createServer(async (req, res) => {
+    this.ledgerServer = createServer((req, res) => void (async () => {
       const chunks = []; for await (const c of req) chunks.push(c);
       try { const m = JSON.parse(Buffer.concat(chunks).toString()); const l = this.ledger.get(m.nonce) ?? []; l.push(m); this.ledger.set(m.nonce, l); } catch { /* ignore */ }
       res.writeHead(200).end("ok");
-    });
+    })());
     await new Promise((r) => this.ledgerServer.listen(this.ledgerPort, "127.0.0.1", r));
     this.proxyLog = join(this.dir, "proxy.jsonl");
     writeFileSync(this.proxyLog, "");
@@ -126,7 +138,6 @@ export class Rig {
     this.db = (await import(join(ROOT, "src/db.ts"))).connect(this.dbPath);
     const mode = await import(join(ROOT, "src/remote/mode.ts"));
     const tokens = await import(join(ROOT, "src/dash/mcp/tokens.ts"));
-    mode.setInferenceMode(this.db, "user-local", "rig");
     this.repos = Array.from({ length: this.o.repos }, (_, i) => `rigrepo${i + 1}`);
     this.users = [];
     const now = new Date().toISOString();
@@ -169,6 +180,8 @@ export class Rig {
       PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: cfg, XDG_CACHE_HOME: cache, AUTOCRAFT_RUNNER_CLAUDE_BIN: harness, ...this.scaleEnv(),
       NODE_OPTIONS: `--import=${join(here, "preload.mjs")}`,
     };
+    // Each helper's runner credential gets the scenario's Max calls at once, so its slots are `parallel`.
+    setRunnerMaxCalls(this.db, u.tokenId, u.login, parallel);
     const h = { i, login: u.login, tokenId: u.tokenId, dir: hd, failing, parallel, env, proc: null, log: join(hd, "helper.log"), stopped: false, restarts: 0 };
     this.helpers[i] = h;
     this.spawnHelper(h);
@@ -177,7 +190,7 @@ export class Rig {
   spawnHelper(h) {
     const out = createWriteStream(h.log, { flags: "a" });
     // Its own process group, so SIGSTOP and SIGKILL reach the harnesses and sandboxes below it as a laptop sleep or a crash would.
-    h.proc = spawn(process.execPath, [join(ROOT, "worker/autocraft.mjs"), "work", "--parallel", String(h.parallel)], { cwd: ROOT, env: h.env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    h.proc = spawn(process.execPath, [join(ROOT, "worker/autocraft.mjs"), "work"], { cwd: ROOT, env: h.env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     h.proc.stdout.pipe(out); h.proc.stderr.pipe(out);
     h.proc.on("exit", () => out.end());
     h.pid = h.proc.pid;
@@ -224,7 +237,7 @@ export class Rig {
   /** Queues `n` calls of the mix at once (a queued backlog) and keeps the calls alive like a job process: seen_at and lease expiry. */
   /** Queues `n` calls of the mix; with `rampMs`, spread evenly over that long (jobs queue their calls as they go), else at once. */
   async enqueueMix(n, { followUps = 0.1, rampMs = 0 } = {}) {
-    const pick = () => { let r = Math.random(); for (const k of MIX) { if ((r -= k.share) <= 0) return k; } return MIX[3]; };
+    const pick = () => { let r = Math.random(); for (const k of MIX) { if ((r -= k.share) <= 0) return k; } return MIX.find((m) => m.id === "classify.haiku"); };
     const kinds = Array.from({ length: n }, pick);
     this.startJobEmulator();
     const t0 = Date.now();
@@ -236,7 +249,7 @@ export class Rig {
   }
   startJobEmulator() {
     if (this.jobTimer) return;
-    this.jobTimer = setInterval(async () => {
+    this.jobTimer = setInterval(() => void (async () => {
       try {
         const now = Date.now();
         // What each polling caller does every 3 s (src/remote/calls.ts pollCall): touch seen_at, end lost leases.
@@ -244,7 +257,7 @@ export class Rig {
         this.cache.calls.expireLeases(this.db, now);
         await this.collectDone();
       } catch (e) { this.note(`job emulator: ${e.message}`); }
-    }, Math.max(250, this.sc(3000)));
+    })(), Math.max(250, this.sc(3000)));
   }
   /** Queues a follow-up for every finished call that kept its session. */
   async collectDone() {
@@ -277,15 +290,15 @@ export class Rig {
       const queued = this.db.prepare("SELECT COUNT(*) AS n FROM main.remote_calls WHERE state = 'queued'").get().n;
       const leased = new Map(this.db.prepare("SELECT token_id AS t, COUNT(*) AS n FROM main.remote_calls WHERE state = 'leased' GROUP BY token_id").all().map((r) => [Number(r.t), Number(r.n)]));
       const st = new Map(this.db.prepare("SELECT token_id AS t, readiness, reason, last_error, reported_at AS at FROM main.remote_helpers").all().map((r) => [Number(r.t), r]));
-      // Cool-off is per login (src/remote/cooloff.ts).
-      const cool = new Map(this.db.prepare("SELECT login, until FROM main.remote_cooloffs").all().map((r) => [String(r.login).toLowerCase(), r.until === null ? 0 : Number(r.until)]));
+      // Cool-off is per Task Runner credential (src/remote/cooloff.ts).
+      const cool = new Map(this.db.prepare("SELECT token_id, until FROM main.remote_runner_cooloffs").all().map((r) => [Number(r.token_id), r.until === null ? 0 : Number(r.until)]));
       const idle = [];
       for (const h of this.helpers) {
         if (!h) continue;
         const s = st.get(h.tokenId);
         const holds = (leased.get(h.tokenId) ?? 0) > 0;
         const down = h.proc.exitCode !== null || h.frozen;
-        const why = down ? "helper not running (shown as offline)" : (cool.get(h.login.toLowerCase()) ?? 0) > now ? "cooled off" : s && s.readiness !== "ready" ? `${s.readiness}: ${s.reason ?? ""}` : s?.last_error ? "last error shown" : null;
+        const why = down ? "helper not running (shown as offline)" : (cool.get(h.tokenId) ?? 0) > now ? "cooled off" : s && s.readiness !== "ready" ? `${s.readiness}: ${s.reason ?? ""}` : s?.last_error ? "last error shown" : null;
         h.idleFor = !holds && queued > 0 && !down ? (h.idleFor ?? now) : null;
         // Idle for over 90 s with calls waiting, ready, no reason shown: nobody can tell why it does nothing.
         if (h.idleFor && now - h.idleFor > this.sc(90_000) && !why) idle.push(h.i + 1);

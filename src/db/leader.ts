@@ -5,28 +5,36 @@
 // process always leads.
 //
 // Fencing. Taking the lease moves the role's epoch in a write transaction, and the winner fences its writes to that
-// epoch (src/db/fence.ts). Writes run one at a time under the writer lock, and each fenced write checks the epoch after
-// taking it, so a write of the old leader either committed before the new epoch or fails.
+// epoch (src/db/fence.ts). Each fenced write checks the epoch under the role's fence lock held shared, and the takeover
+// holds it exclusive (and the writer lock and the write gate) while it moves the epoch, so a write of the old leader either committed before
+// the new epoch or fails.
 //
-// The lease connection. The leader renews on a connection of its own, outside the pools and the writer lock, so neither
-// busy pools nor a long write transaction delay a renewal. A renewal names the epoch: none renews a lease another copy
-// has taken, and one that changes no row means the epoch moved (`lost` aborts). When the connection fails, the next
-// renewal opens another; an expired lease that no other copy took is simply renewed again.
+// The lease connection. The leader renews in a worker thread on a connection of its own (src/db/lease-thread.ts),
+// outside the pools, the writer lock and the main event loop, so neither busy pools, a long write transaction nor a
+// stalled event loop delays a renewal. A renewal names the epoch: none renews a lease another copy has taken, and one
+// that changes no row means the epoch moved (`lost` aborts). When the connection fails, the next renewal opens another;
+// an expired lease that no other copy took is simply renewed again.
 //
 // Replicas (AUTOCRAFT_RUNNER_REPLICAS). With two or more, `lost` also aborts when no renewal has succeeded for LOSS_MS
-// by the wall clock (an event-loop stall counts). LOSS_MS is below LEASE_MS, so a leader cut off from the database, or
-// frozen and thawed, has stopped before its lease expires and a standby can win. With one, no standby waits to take
-// over, so a slow or failed renewal never stops the leader: it keeps renewing. A copy that does win meanwhile (the new
-// pod of a deploy) moves the epoch, and the old leader stops at its next renewal or fenced write.
+// (a stall of the whole process counts), or when the main event loop has not run for STALL_MS. LOSS_MS is below
+// LEASE_MS, so a leader cut off from the database, or frozen and thawed, has stopped before its lease expires and a
+// standby can win; a main thread too stalled to stop its work in that time is killed by the thread. A stall of the
+// event loop alone, shorter than STALL_MS, loses nothing: the lease is renewed meanwhile, so no standby can lead while
+// the stalled leader still might act. With one replica no standby waits to take over, so a slow or failed renewal never
+// stops the leader: it keeps renewing. A copy that does win meanwhile (the new pod of a deploy) moves the epoch, and the
+// old leader stops at its next renewal or fenced write.
 import { hostname } from "node:os";
+import { Worker } from "node:worker_threads";
 import type * as Pg from "pg";
 import type { Compilable } from "kysely";
 import { envVar } from "../env.ts";
 import type { Db } from "./index.ts";
 import { dbTarget, isPgUrl, loadPg } from "./open.ts";
 import { pgConnectionString, SERVER_KEEPALIVE, setSession, within } from "./postgres.ts";
-import { isFenced, type LeaderRole } from "./fence.ts";
+import { isFenced, takeoverLockSql, type LeaderRole } from "./fence.ts";
+import { queryDb, type QueryDb } from "./query-db.ts";
 import { sql } from "./sql.ts";
+import { lossAck, mainTick, nowMs, type LeaseThreadData, type LeaseThreadMessage } from "./lease-thread.ts";
 
 /**
  * Exit code of a process that lost its lease: an ordinary failure (not a signal), so its supervisor restarts it
@@ -42,6 +50,13 @@ export const CHECK_MS = 2_000;
 export const LEASE_MS = 10_000;
 /** Longest time without a successful renewal before the leader of two or more replicas gives up: below LEASE_MS. */
 export const LOSS_MS = 8_000;
+/**
+ * Longest stall of the leader's event loop before it gives its lease up, with two or more replicas: renewals run in a thread
+ * of their own (src/db/lease-thread.ts), so a stall below it loses nothing, and a leader hung longer makes way for a standby.
+ */
+export const STALL_MS = 30_000;
+/** Longest wait at a release for the lease thread to finish a renewal in flight and exit. */
+const RELEASE_WAIT_MS = 2_000;
 /** Longest wait for a query on the lease connection. */
 const QUERY_MS = 3_000;
 /** Leader and standbys write their status row this often (health checks read it). */
@@ -96,6 +111,10 @@ export type ElectOptions = {
   replicas?: number;
   /** Runs after each status write of the leader; a fenced error from it aborts `lost`, other errors are logged. */
   onBeat?: () => Promise<void>;
+  /** Longest stall of this process's event loop before a leader with a standby gives its lease up. Default STALL_MS. */
+  stallMs?: number;
+  /** Whether the lease thread kills the process when its event loop cannot take a loss in (default true; tests turn it off). */
+  killOnStall?: boolean;
 };
 
 const iso = (ms = Date.now()): string => new Date(ms).toISOString();
@@ -111,7 +130,7 @@ const pause = (ms: number, signal?: AbortSignal): Promise<void> => new Promise((
   signal?.addEventListener("abort", done, { once: true });
 });
 
-async function putSetting(db: Db, key: string, value: string): Promise<void> {
+async function putSetting(db: QueryDb, key: string, value: string): Promise<void> {
   await db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(key, value);
 }
 
@@ -121,7 +140,7 @@ const serverMs = (plus = 0) => sql<number>`CAST(EXTRACT(EPOCH FROM clock_timesta
 type LeaseConn = { client: Pg.Client; info: ConnInfo; run: <O>(q: Compilable<O>) => Promise<O[]> };
 
 /** The lease connection: errors and its end go to `onLost`, so a dropped connection never crashes the process. */
-async function leaseClient(pg: typeof Pg.default, db: Db, url: string, role: LeaderRole, log: (l: string) => void, onLost: (c: Pg.Client, why: string) => void): Promise<LeaseConn> {
+async function leaseClient(pg: typeof Pg.default, db: QueryDb, url: string, role: LeaderRole, log: (l: string) => void, onLost: (c: Pg.Client, why: string) => void): Promise<LeaseConn> {
   const c = new pg.Client({
     connectionString: pgConnectionString(url), application_name: `autocraft-leader-${role}`, keepAlive: true, keepAliveInitialDelayMillis: 5_000,
     connectionTimeoutMillis: CONNECT_MS,
@@ -149,10 +168,30 @@ async function leaseClient(pg: typeof Pg.default, db: Db, url: string, role: Lea
 }
 
 /**
+ * Takes the lease of `role` for `holder` when it has expired (or there is none) and returns the new epoch, else
+ * undefined. A global write (WriteOptions.global): it holds the writer lock, the write gate and the role's fence lock
+ * exclusive, so every fenced write of the earlier holder has ended before the epoch moves, and a serializable write that
+ * waited for it reads the new epoch (src/db/write-mode.ts).
+ */
+export async function takeLease(handle: Db, role: LeaderRole, holder: string, leaseMs: number) {
+  const db = queryDb(handle);
+  const k = db.k;
+  const leases = "leader_leases" as const;
+  return await handle.write(async () => {
+    await db.get(k.selectNoFrom(sql.raw(takeoverLockSql(role)).as("locked")));
+    return await db.get(k.insertInto(leases).values({ role, holder, epoch: serverMs(), expires_ms: serverMs(leaseMs) })
+      .onConflict((oc) => oc.column("role").doUpdateSet((eb) => ({ holder, epoch: sql<number>`GREATEST(${eb.ref(`${leases}.epoch`)} + 1, ${serverMs()})`, expires_ms: serverMs(leaseMs) }))
+        .where(`${leases}.expires_ms`, "<", serverMs()))
+      .returning("epoch"));
+  }, { global: true });
+}
+
+/**
  * Waits until this copy leads `role`, then resolves its lease; null when `signal` aborted first. The caller fences its
  * process to `lease.epoch` (setFence) before it starts work and stops at once when `lease.lost` aborts.
  */
-export async function elect(db: Db, role: LeaderRole, o: ElectOptions = {}): Promise<Lease | null> {
+export async function elect(handle: Db, role: LeaderRole, o: ElectOptions = {}): Promise<Lease | null> {
+  const db = queryDb(handle);
   const holder = o.holder ?? `${hostname()}:${process.pid}`;
   const log = o.log ?? ((l: string) => console.log(l));
   const url = o.url ?? dbTarget();
@@ -161,6 +200,7 @@ export async function elect(db: Db, role: LeaderRole, o: ElectOptions = {}): Pro
   }
   const pg = await loadPg();
   const retryMs = o.retryMs ?? RETRY_MS, checkMs = o.checkMs ?? CHECK_MS, leaseMs = o.leaseMs ?? LEASE_MS, lossMs = o.lossMs ?? LOSS_MS, beatMs = o.beatMs ?? BEAT_MS;
+  const stallMs = o.stallMs ?? STALL_MS;
   const replicas = o.replicas ?? runnerReplicas();
   const watchdog = replicas >= 2;
   const standbyRow = `${standbyPrefix(role)}${holder}`;
@@ -172,7 +212,7 @@ export async function elect(db: Db, role: LeaderRole, o: ElectOptions = {}): Pro
   const k = db.k;
   const leases = "leader_leases" as const;
 
-  // Standby: read the lease until it has expired (or there is none), then take it under the writer lock.
+  // Standby: read the lease until it has expired (or there is none), then take it (takeLease).
   onLost = (c, why) => {
     if (conn?.client !== c) return;
     conn = null;
@@ -180,7 +220,7 @@ export async function elect(db: Db, role: LeaderRole, o: ElectOptions = {}): Pro
     void c.end().catch(() => undefined);
   };
   let epoch = 0;
-  /** performance.now() when the winning statement was sent: the lease runs LEASE_MS from no earlier than that. */
+  /** nowMs() when the winning statement was sent: the lease runs LEASE_MS from no earlier than that. */
   let wonAt = 0;
   for (;;) {
     if (o.signal?.aborted) {
@@ -195,11 +235,8 @@ export async function elect(db: Db, role: LeaderRole, o: ElectOptions = {}): Pro
         // The epoch moves in a write transaction, so every write of an earlier holder committed before it or is fenced. It
         // is at least the server's clock in ms, so it stays above every earlier epoch even when the row was lost or
         // replaced (a database copy) or an earlier version counted epochs elsewhere.
-        const sent = performance.now();
-        const won = await db.get(k.insertInto(leases).values({ role, holder, epoch: serverMs(), expires_ms: serverMs(leaseMs) })
-          .onConflict((oc) => oc.column("role").doUpdateSet((eb) => ({ holder, epoch: sql<number>`GREATEST(${eb.ref(`${leases}.epoch`)} + 1, ${serverMs()})`, expires_ms: serverMs(leaseMs) }))
-            .where(`${leases}.expires_ms`, "<", serverMs()))
-          .returning("epoch"));
+        const sent = nowMs();
+        const won = await takeLease(handle, role, holder, leaseMs);
         if (won) {
           epoch = Number(won.epoch);
           wonAt = sent;
@@ -229,65 +266,50 @@ export async function elect(db: Db, role: LeaderRole, o: ElectOptions = {}): Pro
     await pause(retryMs, o.signal);
   }
 
-  let current: LeaseConn | null = conn;
+  // Renewals run in a thread of their own (src/db/lease-thread.ts), so a busy event loop here cannot lose the lease. The
+  // standby's connection is not needed any more.
+  let connInfo: ConnInfo | null = conn?.info ?? null;
+  onLost = () => {};
+  void conn?.client.end().catch(() => undefined);
   const ac = new AbortController();
   let released = false;
-  /**
-   * performance.now() when the last successful renewal (or the takeover) was sent: monotonic, and it still counts
-   * event-loop stalls. A late answer cannot stretch the watchdog past the lease, which runs from no earlier than that.
-   */
-  let lastOk = wonAt;
-  let check: NodeJS.Timeout | undefined, watch: NodeJS.Timeout | undefined, beat: NodeJS.Timeout | undefined;
-  const stopTimers = () => { clearInterval(check); clearInterval(watch); clearInterval(beat); };
-  const drop = (c: LeaseConn | null): void => {
-    if (c && current === c) current = null;
-    void c?.client.end().catch(() => undefined);
+  const shared = new SharedArrayBuffer(16);
+  const tick = mainTick(shared);
+  tick[0] = nowMs();
+  // The thread reads this tick: a main thread that does not run for stallMs gives the lease up.
+  const ticker = setInterval(() => void (tick[0] = nowMs()), Math.min(250, checkMs));
+  const thread = new Worker(new URL("./lease-thread.ts", import.meta.url), {
+    workerData: {
+      leaseThread: true, url, role, holder, epoch, checkMs, leaseMs, lossMs, stallMs, queryMs: QUERY_MS, connectMs: CONNECT_MS, watchdog,
+      // The lease runs from no earlier than when the takeover was sent.
+      lastOk: wonAt, shared, kill: o.killOnStall ?? true,
+    } satisfies LeaseThreadData & { leaseThread: true },
+  });
+  let beat: NodeJS.Timeout | undefined;
+  const stopTimers = () => {
+    clearInterval(beat);
+    clearInterval(ticker);
+    thread.postMessage({ stop: true });
   };
   const lose = (why: string): void => {
+    Atomics.store(lossAck(shared), 0, 1);
     if (released || ac.signal.aborted) return;
     stopTimers();
     log(`leader: lost the ${role} lease (${why})`);
     ac.abort(new Error(why));
-    drop(current);
   };
+  thread.on("message", (m: LeaseThreadMessage) => {
+    if ("lost" in m) lose(m.lost);
+    else if ("conn" in m) connInfo = m.conn;
+    else log(m.log);
+  });
+  thread.on("error", (e: Error) => lose(`the lease thread failed: ${e.message}`));
+  const threadExited = new Promise<void>((resolve) => thread.once("exit", () => resolve()));
+  thread.on("exit", (code) => { if (!released) lose(`the lease thread exited (${code})`); });
+  thread.unref();
+  ticker.unref();
   const since = iso();
-  const status = (at: string): string => JSON.stringify({ holder, epoch, since, at, replicas, conn: current?.info ?? null } satisfies LeaderStatus);
-  const renewal = () => k.updateTable(leases).set({ expires_ms: serverMs(leaseMs) })
-    .where("role", "=", role).where("holder", "=", holder).where("epoch", "=", epoch).returning("epoch");
-
-  onLost = (c, why) => {
-    if (c !== current?.client) return;
-    log(`leader: the ${role} lease connection failed (${why}); renewing on a new one`);
-    drop(current);
-  };
-
-  /** The renewal that has not answered yet: a hung one must not stack up further renewals. */
-  let renewing = false;
-  check = setInterval(() => {
-    if (renewing || released || ac.signal.aborted) return;
-    renewing = true;
-    const sent = performance.now();
-    void (async () => {
-      let c: LeaseConn | null = current;
-      try {
-        c = current ??= await within(open(), QUERY_MS + CONNECT_MS, "the lease connection");
-        const rows = await c.run(renewal());
-        if (!rows.length) return lose("another copy took the lease");
-        lastOk = Math.max(lastOk, sent);
-      } catch (e) {
-        if (c === current) drop(c);
-        if (!watchdog) log(`leader: the ${role} lease was not renewed: ${(e as Error).message}`);
-      } finally {
-        renewing = false;
-      }
-    })();
-  }, checkMs);
-  // After a stall of the event loop this fires late and sees the whole gap.
-  watch = setInterval(() => {
-    const gap = performance.now() - lastOk;
-    if (gap <= lossMs || !watchdog) return;
-    lose(`no successful renewal of the lease for ${Math.round(gap / 1000)} s`);
-  }, Math.min(250, checkMs));
+  const status = (at: string): string => JSON.stringify({ holder, epoch, since, at, replicas, conn: connInfo } satisfies LeaderStatus);
   beat = setInterval(() => {
     // Fenced like every write of this process: a refusal means another copy has taken over.
     void (async () => {
@@ -299,8 +321,6 @@ export async function elect(db: Db, role: LeaderRole, o: ElectOptions = {}): Pro
       else log(`leader: status of the ${role} not written: ${(e as Error).message}`);
     });
   }, beatMs);
-  check.unref();
-  watch.unref();
   beat.unref();
 
   // After the timers, and not awaited: a slow write must not hold up the renewals.
@@ -319,19 +339,23 @@ export async function elect(db: Db, role: LeaderRole, o: ElectOptions = {}): Pro
       if (released) return;
       released = true;
       stopTimers();
-      // Ends the lease now, so a standby takes it at its next read.
+      Atomics.store(lossAck(shared), 0, 1);
+      // Ends the lease now, so a standby takes it at its next read: after the thread has exited, so that a renewal it had in
+      // flight does not commit after this and keep the lease alive.
       if (!ac.signal.aborted) {
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([threadExited, new Promise<void>((r) => { timer = setTimeout(r, RELEASE_WAIT_MS); })]);
+        clearTimeout(timer);
         await db.run(k.updateTable(leases).set({ expires_ms: 0 }).where("role", "=", role).where("holder", "=", holder).where("epoch", "=", epoch))
           .catch((e: unknown) => log(`leader: the ${role} lease was not given up (${(e as Error).message}); it expires on its own`));
       }
-      drop(current);
       log(`leader: released the ${role} lease`);
     },
   };
 }
 
 /** Removes the rows of standbys that stopped writing them. */
-async function pruneStandbys(db: Db, role: LeaderRole): Promise<void> {
+async function pruneStandbys(db: QueryDb, role: LeaderRole): Promise<void> {
   const rows = await db.prepare("SELECT key, value FROM settings WHERE key LIKE ?").all(`${standbyPrefix(role)}%`) as { key: string; value: string }[];
   for (const r of rows) {
     let at = NaN;
@@ -346,7 +370,8 @@ async function pruneStandbys(db: Db, role: LeaderRole): Promise<void> {
  * copy was ever elected (SQLite).
  */
 export async function leaderStatus(db: Db, role: LeaderRole, freshMs: number, nowMs = Date.now()): Promise<{ leader: LeaderStatus | null; standbys: number; unwatched: boolean } | null> {
-  const rows = await db.all(db.k.selectFrom("settings").select(["key", "value"]).where("key", "like", `${leaderKey(role)}%`));
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("settings").select(["key", "value"]).where("key", "like", `${leaderKey(role)}%`));
   const lead = rows.find((r) => r.key === leaderKey(role));
   if (!lead) return null;
   const parse = <T>(v: string | null): T | null => { try { return v ? JSON.parse(v) as T : null; } catch { return null; } };

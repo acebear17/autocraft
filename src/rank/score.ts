@@ -18,7 +18,7 @@ export const RANK_ORDER = {
   sizes: SIZES,
   /** Level used when the item has not been rated. */
   defaultLevel: "P2" as Level,
-  /** Size used when none is known: an issue before Fix triage, a PR without line counts. */
+  /** Size used when none is known: an issue with no plan, a PR without line counts. */
   defaultSize: "M" as Size,
   /** Changed lines up to which a PR is S, M and L; above the last it is XL. */
   sizeLines: [50, 300, 1000] as const,
@@ -35,7 +35,8 @@ export type RankInput = {
   security: boolean;
   /** Size and where it came from. */
   size: Size | null;
-  sizeSource: "lines" | "triage" | "default";
+  /** `plan`: an issue's newest plan estimated it. */
+  sizeSource: "lines" | "triage" | "plan" | "default";
 };
 
 export type RankBreakdown = {

@@ -168,6 +168,10 @@ test("git serves allowlisted repos to a real client and 404s the rest", { skip: 
   // Async: the mirror runs in this process, so a synchronous child would block it.
   await promisify(execFile)("git", ["-c", `http.curloptResolve=github.com:${mirror.port}:127.0.0.1`, "clone", "--quiet", `https://github.com:${mirror.port}/storytold/craft-libs`, dest], { env });
   assert.equal(readFileSync(join(dest, "lib.rs"), "utf8"), "// craft-libs\n");
+  const commitsOnly = join(root, "clone-blobless");
+  await promisify(execFile)("git", ["-c", `http.curloptResolve=github.com:${mirror.port}:127.0.0.1`, "clone", "--quiet", "--no-checkout", "--filter=blob:none", `https://github.com:${mirror.port}/storytold/craft-libs`, commitsOnly], { env });
+  const objects = execFileSync("git", ["-C", commitsOnly, "rev-list", "--objects", "--missing=print", "HEAD"], { env, encoding: "utf8" });
+  assert.ok(objects.split("\n").some((l) => l.startsWith("?")), "a blob:none fetch gets the commits without their files");
   assert.ok(existsSync(join(dataDir, "git", "storytold", "craft-libs.git")));
 
   assert.equal((await get("github.com", "/storytold/other/info/refs?service=git-upload-pack")).status, 404);

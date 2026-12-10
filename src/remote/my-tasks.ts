@@ -2,14 +2,18 @@
 // in `user_settings` under `skip_tasks` as a JSON list of the tasks the user unticked, so no row means every task, and a task
 // added later starts ticked. Picks ("Run on my Task Runner") and follow-ups of the user's own sessions do not go by it, as with
 // My repos (my-repos.ts).
-import { audit } from "../dash/audit.ts";
-import { CLAUDE_PROMPTS } from "../prompts/index.ts";
+import { runnerChanged } from "./core-events.ts";
+import { CLAUDE_PROMPTS, type ClaudePromptId } from "../prompts/index.ts";
+import type { TaskKind } from "../task/contract.ts";
 import { STAGES, stageOfStep } from "../stages/registry.ts";
 import type { Db } from "../db/index.ts";
-import { excluded } from "../db/kx.ts";
+import { loadUserSettings, saveUserSettings } from "../data/runners/index.ts";
 
 export const SKIP_TASKS_KEY = "skip_tasks";
-/** The task of a call whose step belongs to no stage that makes model calls (security scans, Discord, and a step not known). */
+/**
+ * The task of a call whose step belongs to no stage that makes model calls (security scans, Discord, and a step not known), and
+ * of the item core's steps, whose calls are bound to the task's runner (src/runner/core-route.ts) and go by no choice.
+ */
 export const OTHER_TASK = "other";
 
 /** `about`: the first sentence of the stage's description; `models`: the Claude models its calls ask for, largest first. */
@@ -18,19 +22,38 @@ export type TaskChoice = { id: string; title: string; about: string; models: str
 const CLAUDE_MODELS = ["opus", "sonnet", "haiku"] as const;
 const firstSentence = (text: string): string => /^.*?\.(?=\s|$)/.exec(text)?.[0] ?? text;
 
-/** What a task's first description sentence leaves out of the steps it covers. */
-const ALSO: Record<string, string> = {
-  merge: "It also covers the Opus review of a PR's head commit before the PR goes into a batch or a pre-approved merge is handed to the queue.",
-};
+/**
+ * The item core's choices, one per kind of work (design 3.1: runners opt in for the repo and the task kind), in place of its one
+ * stage. Their ids are those of the stages that did the same work before the core, so a choice a user made then still holds.
+ * A person's own `do` task and the harness's `update` have no choice: the first runs on their own runner, the second on none.
+ */
+const CORE_CHOICES: readonly (Omit<TaskChoice, "models"> & { prompts: readonly ClaudePromptId[] })[] = [
+  { id: "review", title: "Review", about: "Reviews a pull request at its head, or an issue, in the item's workspace session; a bug's review is its investigation. An approved pull request's review before the merge and the check of AutoCraft's own fix-ups are reviews too.", prompts: ["task.review.full", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.fix-check", "task.review.issue", "task.investigate"] },
+  { id: "fixup", title: "Fix-up", about: "Fixes review findings, red CI and merge conflicts on a pull request's branch.", prompts: ["task.fix", "task.ci-fix", "task.conflict"] },
+  { id: "fix", title: "Implement", about: "Plans and implements an issue and opens its pull request.", prompts: ["task.plan", "task.implement"] },
+  { id: "postmerge", title: "Post-merge review", about: "Reviews what a merge landed beyond the head its review before the merge read (a conflict resolution, AutoCraft's CI fix of the merge car), or a merged pull request no review covered.", prompts: ["task.review.post-merge"] },
+];
 
-/** The tasks a user can tick, in pipeline order: each stage that makes model calls, then Other. */
+/** The choice a core task of `kind` and `scope` falls under; null for a kind no choice covers (`do`, `update`). */
+export function taskChoiceOf(kind: TaskKind, scope: string | null): string | null {
+  switch (kind) {
+    case "review": return scope === "post-merge" ? "postmerge" : "review";
+    case "fix": case "ci-fix": case "conflict": return "fixup";
+    case "implement": case "plan": return "fix";
+    case "do": case "update": return null;
+  }
+}
+
+/**
+ * The tasks a user can tick, in pipeline order: each stage that is on and makes model calls (the item core's as CORE_CHOICES),
+ * then Other.
+ */
 export const TASK_CHOICES: readonly TaskChoice[] = [
-  ...[...STAGES].filter((s) => s.promptIds.length > 0).sort((a, b) => a.order - b.order).map((s) => ({
-    id: s.id, title: s.title, about: [firstSentence(s.description), ALSO[s.id]].filter(Boolean).join(" "),
-    models: CLAUDE_MODELS.filter((m) => s.models.some((x) => x.model === m)),
-  })),
+  ...[...STAGES].filter((s) => s.promptIds.length > 0 && s.off === undefined).sort((a, b) => a.order - b.order).flatMap((s): TaskChoice[] => s.id === "core"
+    ? CORE_CHOICES.map(({ prompts, ...c }) => ({ ...c, models: CLAUDE_MODELS.filter((m) => prompts.some((id) => (CLAUDE_PROMPTS[id].models as readonly string[]).includes(m))) }))
+    : [{ id: s.id, title: s.title, about: firstSentence(s.description), models: CLAUDE_MODELS.filter((m) => s.models.some((x) => x.model === m)) }]),
   {
-    id: OTHER_TASK, title: "Other", about: "Calls of steps outside the stages above: the security scan's checks and private fixes, Discord mentions, searches and issue drafts, and any call whose step is not known.",
+    id: OTHER_TASK, title: "Other", about: "Calls of steps outside the stages above: the security scan's checks and private fixes, Discord mentions, searches and issue drafts, the self-evaluation's investigations, and any call whose step is not known.",
     models: CLAUDE_MODELS.filter((m) => Object.values(CLAUDE_PROMPTS).some((p) => /^(security|discord)\./.test(p.id) && (p.models as readonly string[]).includes(m))),
   },
 ];
@@ -44,8 +67,11 @@ export function taskOfStep(step: string): string {
 
 /** The tasks the user unticked; empty when they take every task. Ids no longer offered are dropped. */
 export async function userSkips(db: Db, login: string): Promise<Set<string>> {
-  return skipsOf((await db.get(db.k.selectFrom("main.user_settings").select("value").where("login", "=", login).where("key", "=", SKIP_TASKS_KEY)))?.value);
+  return skipsIn((await loadUserSettings(db, [login])).get(login.toLowerCase())!.skipTasks);
 }
+
+/** The offered tasks among stored skipped ids. */
+export const skipsIn = (ids: readonly string[]): Set<string> => new Set(ids.filter((x) => TASK_IDS.has(x)));
 
 /** The unticked tasks of a stored `skip_tasks` value (undefined: no row). */
 export function skipsOf(value: string | undefined): Set<string> {
@@ -74,13 +100,8 @@ export function parseTasks(raw: unknown): string[] {
 
 /** Stores the ticked tasks as the unticked rest (every task ticked removes the row); a change is audited. */
 export async function setUserTasks(db: Db, login: string, tasks: readonly string[]): Promise<string[]> {
-  const was = await userTasks(db, login);
   const on = new Set(tasks);
-  const skip = TASK_CHOICES.map((t) => t.id).filter((id) => !on.has(id));
-  if (!skip.length) await db.run(db.k.deleteFrom("main.user_settings").where("login", "=", login).where("key", "=", SKIP_TASKS_KEY));
-  else await db.run(db.k.insertInto("main.user_settings").values({ login, key: SKIP_TASKS_KEY, value: JSON.stringify(skip), updated_at: new Date().toISOString() })
-    .onConflict((oc) => oc.columns(["login", "key"]).doUpdateSet(excluded(["value", "updated_at"]))));
-  const now = await userTasks(db, login);
-  if (was.join("\n") !== now.join("\n")) await audit(db, login, "my-tasks", login, { tasks: now, was });
-  return now;
+  const skip = skipsIn((await saveUserSettings(db, login, { skipTasks: TASK_CHOICES.map((t) => t.id).filter((id) => !on.has(id)) }, login)).skipTasks);
+  await runnerChanged(db, login);
+  return TASK_CHOICES.map((t) => t.id).filter((id) => !skip.has(id));
 }

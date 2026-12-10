@@ -1,13 +1,11 @@
 import type { FeatureModule } from "../../registry/types";
 import { lazyView } from "../../registry/lazyView";
-import { PulseIcon } from "@phosphor-icons/react";
+import { t } from "../../../../src/i18n/index.ts";
 
-const Overview = lazyView(() => import("./views"), "Overview");
+const StatsView = lazyView(() => import("./stats"), "StatsView");
 
-export const progressModule: FeatureModule = {
-  id: "progress",
+export const statsModule: FeatureModule = {
+  id: "stats",
   permission: "viewer",
-  nav: { label: "Progress", icon: PulseIcon, to: "/progress" },
-  commands: [{ id: "go-progress", keys: "g p", label: "Go to progress", group: "Go to" }],
-  routes: [{ path: "progress", view: { id: "progress", title: "Progress", panels: [{ id: "overview", title: "Overview", component: Overview, defaultSize: 100 }] } }],
+  routes: [{ path: "stats", scoped: true, view: { id: "stats", title: t("Stats"), phone: StatsView, panels: [{ id: "main", title: t("Stats"), component: StatsView, defaultSize: 100 }] } }],
 };

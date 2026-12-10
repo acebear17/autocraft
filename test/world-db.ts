@@ -1,43 +1,49 @@
 // The shared database builder for journeys: a temp database filled through the same writes sync and the stages make, a fake
-// GitHub that answers live reads and records writes, and a model runner with canned replies.
+// GitHub that answers live reads and records writes.
 //
-//   const w = world().repo().pr(1).review(1).verified(1).premerge(1, "clean");
+//   const w = world().repo().pr(1);
 //   w.gh.writes            // what reached GitHub: { kind, number, head?, ... }
 //   w.gh.live(1, { head }) // GitHub's own state of the PR, apart from the database
-//   w.models((input) => reply | undefined)
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
-import { syncAccounts } from "../src/agents/accounts.ts";
-import { setRunner } from "../src/classify/run.ts";
-import { loadPlanSet, type PlanSet } from "../src/core/plan-set.ts";
-import { diffCacheDir, recordDiffFacts } from "../src/review/diff.ts";
-import { ask } from "../src/decisions.ts";
-import type { ActDeps } from "../src/act/index.ts";
-import { setCommentApproval } from "../src/act/approval.ts";
-import { setFixIssueApproval } from "../src/implement/approval.ts";
-import { setPushApproval } from "../src/fixup/approval.ts";
-import { setMergeApproval } from "../src/merge/approval.ts";
-import { setCiApproval } from "../src/merge/ci-approval.ts";
-import { MERGE_OPTIONS, mergeDecisionId, HEAD_FACT } from "../src/core/rules.ts";
-import type { BatchDeps } from "../src/merge/batch.ts";
-import type { CommandResult, MergeDeps } from "../src/merge/index.ts";
+import { acting } from "./acting.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 import type { Querier } from "../src/mirror.ts";
-import { savePremerge } from "../src/premerge/store.ts";
-import type { PremergeFinding } from "../src/premerge/types.ts";
 import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
-import type { Db } from "../src/db/index.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 export const T0 = "2026-01-01T00:00:00Z";
 export const T1 = "2026-01-02T00:00:00Z";
+/** Before T0: a workflow started then has seen nothing the stages wrote. */
 export const OPERATOR = "op";
 /** The one CI check of every PR. */
 export const CHECK = "gate / test";
 
 /** What reached GitHub. `head` is the head the write was for, where the write names one. */
 export type Write = { kind: "merge" | "assign" | "comment" | "close" | "pr" | "push"; number: number; head?: string; detail?: string };
-type Live = { head: string; state: string; mergeable: string; ci: string; authors: string[]; assignees: string[] };
+type Live = { head: string; state: string; draft?: boolean; mergeable: string; /** GitHub's merge state status, when the test sets one. */ mergeState?: string; /** "none": no check reports at the head. */ ci: string; authors: string[]; assignees: string[] };
+
+/**
+ * Runs `passes` in turn, up to `most` rounds, until each has run and written nothing since the last write: a pass reads the
+ * database and the clock, so it would decide the same again. It does not wait for the permission reads advancePreapprovals starts and
+ * leaves running (refreshSettlers): without an injected `permission` there is no app token and they write nothing; a test that injects
+ * one waits for its answer itself.
+ */
+export async function untilQuiet(db: Db, passes: (() => Promise<unknown>)[], most: number): Promise<void> {
+  let wrote = false;
+  const stop = db.observe((e) => { wrote ||= e.kind === "write-lock" || /\binsert\b|\breplace\s+into\b|\bupdate\b|\bdelete\s+from\b/i.test(e.sql); });
+  try {
+    for (let i = 0, quiet = 0; i < most * passes.length && quiet < passes.length; i++) {
+      wrote = false;
+      await passes[i % passes.length]!();
+      quiet = wrote ? 0 : quiet + 1;
+    }
+  } finally {
+    stop();
+  }
+}
 
 mkdirSync(SCRATCH, { recursive: true });
 export const tmpdir = (name: string): string => mkdtempSync(join(SCRATCH, `${name}-`));
@@ -46,12 +52,14 @@ export const tmpdir = (name: string): string => mkdtempSync(join(SCRATCH, `${nam
 export type PrOpts = { author?: string; authorId?: number | null; lines?: number; label?: string; head?: string; mergeable?: string; ci?: "success" | "failure" | "pending"; canModify?: boolean; flags?: string[] };
 /** The GitHub account of the allowed author "regular". */
 export const REGULAR_ID = 7;
-export type ReviewOpts = { verdict?: "take" | "take-fix" | "hold" | "close"; head?: string; sure?: boolean; fixes?: { file: string; change: string }[]; reason?: string };
 export type IssueOpts = { label?: string; flags?: string[]; title?: string; body?: string; impact?: string };
 
 export async function world() {
-  const db: Db = await connectDb(join(tmpdir("world"), "t.db"));
-  const restore: (() => void)[] = [];
+  const file = join(tmpdir("world"), "t.db");
+  const db: Db = await connectDb(file);
+  // The world's repo "app" is known under its owner from the start; repo() tracks it.
+  await putRepos(db, { name: "app", visibility: "public", default_branch: "main" });
+  process.env.AUTOCRAFT_ARTIFACT_DIR = tmpdir("artifacts");
   const live = new Map<number, Live>();
   const writes: Write[] = [];
   const headOf = async (n: number): Promise<string> => (await db.prepare("SELECT head_oid FROM items WHERE repo = 'app' AND number = ?").get(n))?.head_oid as string;
@@ -88,81 +96,37 @@ export async function world() {
         const l = live.get(x)!;
         const done = l.ci !== "pending";
         return [`pr${x}`, {
-          number: x, state: l.state, isDraft: false, headRefOid: l.head, mergeable: l.mergeable, maintainerCanModify: true,
-          commits: { nodes: [{ commit: { oid: l.head, statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: CHECK, status: done ? "COMPLETED" : "IN_PROGRESS", conclusion: done ? l.ci.toUpperCase() : null }] } } } }] },
+          number: x, state: l.state, isDraft: l.draft ?? false, headRefOid: l.head, mergeable: l.mergeable, mergeStateStatus: l.mergeState ?? null, maintainerCanModify: true,
+          commits: { nodes: [{ commit: { oid: l.head, statusCheckRollup: { contexts: { nodes: l.ci === "none" ? [] : [{ __typename: "CheckRun", name: CHECK, status: done ? "COMPLETED" : "IN_PROGRESS", conclusion: done ? l.ci.toUpperCase() : null }] } } } }] },
         }];
       })) };
     },
   });
-  const runMergeCommand = async (_cmd: string, args: string[]): Promise<CommandResult> => {
-    const head = args[args.indexOf("--head") + 1];
-    writes.push({ kind: "merge", number: Number(args[1]), ...(head && args.includes("--head") ? { head } : {}), detail: args.find((a) => a === "--squash" || a === "--merge") });
-    return { code: 0, stdout: "merged", stderr: "" };
-  };
-
   const w = {
     db,
+    /** The SQLite path the database was opened on (on Postgres, the suite maps it to the same database). */
+    file,
     gh: {
       writes,
       writesOf: (kind: Write["kind"]) => writes.filter((x) => x.kind === kind),
       querier,
       /** GitHub's own state of a PR (its head, mergeable state, CI), which the database learns only from a fetch. */
       live: (n: number, patch: Partial<Live> = {}) => { Object.assign(live.get(n)!, patch); return w; },
-      mergeDeps: (): MergeDeps => ({ querier, run: runMergeCommand, now: () => new Date(T1), mergeCommand: "safe-merge" }),
-      actDeps: (): ActDeps => ({ querier, now: () => new Date(T1) }),
-      /** Deps of the batch stage over a fake git: a batch branch is "pushed", its PR is #900 and merges with the merge command. */
-      batchDeps: (o: { ci?: () => string } = {}): BatchDeps => {
-        const MAIN = "a".repeat(40);
-        let commits = 0, tip = "none";
-        live.set(900, { head: "none", state: "OPEN", mergeable: "MERGEABLE", ci: "success", authors: ["bot"], assignees: [] });
-        const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
-        return {
-          querier, root: tmpdir("batch"), mergeCommand: "safe-merge", now: () => new Date(T1), mainHead: async () => MAIN,
-          run: async (cmd, args) => {
-            const r = await runMergeCommand(cmd, args);
-            if (r.code === 0 && args[1] === "900") live.get(900)!.state = "MERGED";
-            return r;
-          },
-          exec: async (cmd, args, opts) => {
-            const a = [...args];
-            if (cmd === "git") {
-              while (a[0] === "-c") a.splice(0, 2);
-              if (a[0] === "rev-parse" && a[1] === "--git-dir") return ok(".\n");
-              if (a[0] === "fetch") return ok();
-              if (a[0] === "rev-parse") return ok((a[1] === "refs/batch/main" ? MAIN : await headOf(Number(a[1]!.split("pr-")[1]))) + "\n");
-              if (a[0] === "merge-tree") return ok(`tree-${a.at(-1)}\n`);
-              if (a[0] === "commit-tree") { tip = `${"b".repeat(39)}${++commits}`; live.get(900)!.head = tip; return ok(`${tip}\n`); }
-              if (a[0] === "diff") return ok("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
-              if (a[0] === "push") { writes.push({ kind: "push", number: 900, head: tip }); return ok(); }
-            }
-            if (cmd === "gh") {
-              if (a[0] === "api" && a[1] === "user") return ok(JSON.stringify({ login: "bot", id: 7, node_id: "N7" }));
-              if (a[0] === "api") return ok("storytold/app\n");
-              if (a[0] === "pr" && a[1] === "list") return ok("");
-              if (a[0] === "pr" && a[1] === "create") { writes.push({ kind: "pr", number: 900, head: tip, detail: opts?.input }); return ok("https://github.com/storytold/app/pull/900\n"); }
-              if (a[0] === "pr" && a[1] === "close") return ok();
-            }
-            throw new Error(`unexpected ${cmd} ${a.join(" ")}`);
-          },
-        };
-      },
     },
 
     // ---- tracked repo, operators, switch ----
-    /** The tracked repo "app" with the pipeline on for it, an operator, and the repo approvals (all on unless named in `off`). */
-    async repo(off: ("merge" | "push" | "comment" | "ci" | "fixissue")[] = []) {
-      await db.prepare("INSERT OR IGNORE INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('app', ?, ?, 1)").run(OPERATOR, T0);
-      await db.prepare("UPDATE tracked_repos SET pipeline = 1 WHERE name = 'app'").run();
-      await db.prepare("INSERT OR IGNORE INTO repos (name, visibility, default_branch) VALUES ('app', 'public', 'main')").run();
+    /** The tracked repo "app" with its switch `on` (on unless false), an operator, and the global pipeline switch on. */
+    async repo(on = true) {
+      await db.prepare("INSERT OR IGNORE INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('app', ?, ?, 0)").run(OPERATOR, T0);
       await db.prepare("INSERT OR IGNORE INTO access (login, role) VALUES (?, 'operator')").run(OPERATOR);
       await db.prepare("INSERT OR IGNORE INTO whitelist_overrides (login, status, by, at, github_id) VALUES ('regular', 'allow', ?, ?, ?)").run(OPERATOR, T0, REGULAR_ID);
-      const on = (k: string) => !off.includes(k as never);
-      await setMergeApproval(db, OPERATOR, "app", on("merge"));
-      await setPushApproval(db, OPERATOR, "app", on("push"));
-      await setCommentApproval(db, OPERATOR, "app", on("comment"));
-      await setCiApproval(db, OPERATOR, "app", on("ci"));
-      await setFixIssueApproval(db, OPERATOR, "app", on("fixissue"));
+      await setRepoSwitches(db, [{ repo: "app", on }], OPERATOR);
       return await w.pipeline(true);
+    },
+    /** The app identity, and the people who may act on the repo: write permission on it, read just now. */
+    async acting(...logins: string[]) {
+      await acting(db, logins.length ? logins : [OPERATOR]);
+      return w;
     },
     /** The global pipeline switch. */
     async pipeline(on: boolean) {
@@ -184,13 +148,6 @@ export async function world() {
       live.set(n, { head, state: "OPEN", mergeable: o.mergeable ?? "MERGEABLE", ci: o.ci ?? "success", authors: [o.author ?? "regular"], assignees: [] });
       return w;
     },
-    /** Sync saw a push: the PR has a new head, with green checks at it. */
-    async synced(n: number, head: string) {
-      await db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = ?").run(head, n);
-      await db.prepare("UPDATE pr_checks SET head_oid = ?, overall = 'success', mergeable = 'MERGEABLE', fetched_at = ? WHERE repo = 'app' AND number = ?").run(head, T1, n);
-      live.get(n)!.head = head;
-      return w;
-    },
     /** An open issue with its classification. */
     async issue(n: number, o: IssueOpts = {}) {
       await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, author, created_at, updated_at) VALUES ('app', ?, 'issue', 'OPEN', ?, ?, 'someone', ?, ?)")
@@ -202,72 +159,9 @@ export async function world() {
       return w;
     },
 
-    // ---- what the stages write ----
-    /** The Opus review of the PR (at its head by default). */
-    async review(n: number, o: ReviewOpts = {}) {
-      const verdict = o.verdict ?? "take";
-      const fixes = o.fixes ?? (verdict === "take-fix" ? [{ file: "src/lib.rs", change: "rename a to b" }] : []);
-      await db.prepare(`INSERT INTO opus_reviews (repo, number, head_oid, run_id, at, model, verdict, reason, fixes, sure, mode) VALUES ('app', ?, ?, 'rv', ?, 'm', ?, ?, ?, ?, 'full')`)
-        .run(n, o.head ?? await headOf(n), T0, verdict, o.reason ?? "looks right", fixes.length ? JSON.stringify(fixes) : null, o.sure === false ? 0 : 1);
-      return w;
-    },
-    /** The verification result at the head. */
-    async verified(n: number, state = "passed") {
-      await db.prepare("INSERT INTO verifications (repo, number, head_sha, kind, reason, state, created_at) VALUES ('app', ?, ?, 'tests', 'r', ?, ?)").run(n, await headOf(n), state, T0);
-      return w;
-    },
-    /** The pre-merge review at the head: clean, or with one defect (a fix when `fixable`). */
-    async premerge(n: number, kind: "clean" | "defect", fixable = true) {
-      const findings: PremergeFinding[] = kind === "clean" ? [] : [{ severity: "defect", file: "src/lib.rs", line: 3, title: "off by one", scenario: "an empty list panics", ...(fixable ? { fix: { file: "src/lib.rs", change: "check the bound" } } : {}) }];
-      await savePremerge(db, { repo: "app", number: n, head: await headOf(n), at: T0, runId: "pm", model: "test", findings, searched: "" });
-      // The real pre-merge review caches the diff it read; the merge rule reads it from there.
-      mkdirSync(join(diffCacheDir(), "app"), { recursive: true });
-      writeFileSync(join(diffCacheDir(), "app", `${n}-${await headOf(n)}.diff`), "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-x\n+y\n");
-      await recordDiffFacts(db, "app", n, await headOf(n));
-      return w;
-    },
-    /** The operator's answer to the PR's Merge? question at its head (asks it first when nobody did). */
-    async answer(n: number, key: "merge" | "hold" | "close") {
-      const id = mergeDecisionId("app", n, await headOf(n));
-      await ask(db, [{
-        id, kind: "merge", repo: "app", number: n, question: "Merge this PR?", facts: [`${HEAD_FACT}${await headOf(n)}`],
-        options: Object.values(MERGE_OPTIONS).map((x) => ({ ...x })), asked_by: "merge", asked_at: T0,
-      }]);
-      await db.prepare("UPDATE decisions SET answer = ?, answered_by = ?, answered_at = ? WHERE id = ?").run(key, OPERATOR, T1, id);
-      return w;
-    },
-    /** An operator's answer to a decision asked earlier (by id). */
-    async answerDecision(id: string, key: string) {
-      await db.prepare("UPDATE decisions SET answer = ?, answered_by = ?, answered_at = ? WHERE id = ?").run(key, OPERATOR, T1, id);
-      return w;
-    },
-
-    // ---- models ----
-    /** Installs a model runner: it gets each prompt's text and returns the reply text, or undefined for "no reply". One enabled Claude account is set up. */
-    async models(reply: (input: string) => string | undefined) {
-      const dir = tmpdir("box");
-      mkdirSync(join(dir, "usage"));
-      writeFileSync(join(dir, "accounts.json"), JSON.stringify([{ id: "t", configDir: join(dir, "config-t") }]));
-      process.env.AUTOCRAFT_ACCOUNTS = join(dir, "accounts.json");
-      process.env.AUTOCRAFT_USAGE_DIR = join(dir, "usage");
-      await syncAccounts(db);
-      await db.prepare("UPDATE claude_accounts SET enabled = 1 WHERE id = 't'").run();
-      restore.push(setRunner(async (_cmd, _args, input) => {
-        const text = reply(input);
-        return text === undefined
-          ? { code: 1, stdout: "", stderr: "no reply" }
-          : { code: 0, stdout: JSON.stringify({ type: "result", result: text, usage: { input_tokens: 100, output_tokens: 10 } }), stderr: "" };
-      }));
-      return w;
-    },
-
     // ---- reading back ----
-    /** The planner's pass: every PR and item decided once. */
-    async plan(): Promise<PlanSet> { return await loadPlanSet(db); },
-    /** The Plan of one PR. */
-    async prPlan(n: number) { return (await loadPlanSet(db)).prs.find((p) => p.facts.number === n)!.plan; },
     rows: async (sql: string, ...args: (string | number)[]) => (await db.prepare(sql).all(...args) as Record<string, unknown>[]).map((r) => ({ ...r })),
-    close() { for (const r of restore.splice(0)) r(); },
+    close() {},
   };
   return w;
 }

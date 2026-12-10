@@ -9,18 +9,19 @@ import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Job, JobDetail, JobList, PipelineOverview } from "../web/src/api/types.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", import.meta.url));
 
 const { addLogin } = await import("../src/access.ts");
 const { connect } = await import("../src/db.ts");
-const { scopeToTracked } = await import("../src/repos.ts");
+const { scopeToTracked, trackRepo } = await import("../src/repos.ts");
 const { apiRoutes } = await import("../src/dash/api/index.ts");
 const { loadConfig } = await import("../src/dash/server/config.ts");
 const { startServer } = await import("../src/dash/server/index.ts");
 const { FakeProvider } = await import("../src/dash/server/provider.ts");
 const { FAKE_TOKEN } = await import("./runner-steps.ts");
+const { stagesInOrder } = await import("../src/stages/registry.ts");
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "pipeline-test-"));
@@ -36,6 +37,7 @@ before(async () => {
   await addLogin(db, "cli", "boss", "operator", null);
   await addLogin(db, "cli", "viewer1", "viewer", null);
   await addLogin(db, "cli", "maint", "maintainer", null);
+  await trackRepo(db, "cli", "storytold/photocraft");
   await scopeToTracked(db);
   const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: dbFile, AUTOCRAFT_DEV_PERMS: permsFile });
   const s = await startServer({ config, db, provider: new FakeProvider(permsFile), routes: apiRoutes() });
@@ -97,7 +99,7 @@ describe("pipeline api", () => {
       const c = await signedIn(login);
       const o = await c.get<PipelineOverview>("/api/pipeline");
       assert.ok(o.steps.some((s) => s.name === "test-echo"));
-      assert.equal(o.stages.length, 7);
+      assert.equal(o.stages.length, stagesInOrder().length, "every registered stage is listed");
       const listed = (await c.get<JobList>("/api/pipeline/jobs")).jobs.find((j) => j.id === job.id);
       assert.ok(listed);
       const d = await c.get<JobDetail>(`/api/pipeline/jobs/${job.id}`);

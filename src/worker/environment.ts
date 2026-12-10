@@ -1,5 +1,5 @@
-// A task's build environment: the repo's CI gate (gate.ts) turned into a derived image, read-only
-// checkouts of craft-fonts and craft-i18n, and env vars for every step. All network use here is
+// A task's build environment: the repo's CI gate (gate.ts) turned into a derived image, the gate's
+// read-only extra checkouts (ext-checkouts.ts), and env vars for every step. All network use here is
 // by the worker itself (trusted code, host network), before any step of the repo runs:
 // the image build runs apt only, with a package list taken from the base commit's CI file.
 import { createHash, randomBytes } from "node:crypto";
@@ -7,11 +7,11 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkerConfig } from "./config.ts";
-import { isCommitId, resolveGate, resolveI18nRev, type GateEnv } from "./gate.ts";
+import { checkoutRefs, checkoutsLine, isCommitId, resolveGate, type GateEnv } from "./gate.ts";
+import type { CheckoutRef, GateConfig } from "./ext-checkouts.ts";
 import { downloadAndExtract } from "./tarball.ts";
-import { slugOf } from "../owners.ts";
 
-/** The largest craft-fonts or craft-i18n archive a build pod or a workspace session takes in. */
+/** The largest extra checkout archive a build pod or a workspace session takes in. */
 export const EXT_ARCHIVE_MAX_BYTES = 1024 ** 3;
 
 export type SandboxInfo = {
@@ -19,8 +19,8 @@ export type SandboxInfo = {
   image: string;
   baseImage: string;
   packages: string[];
-  craftFontsRef: string | null;
-  craftI18nRev: string | null;
+  /** Every configured checkout with the commit the steps got (null: none). */
+  checkouts: { repo: string; ref: string | null }[];
 };
 
 export type ExtraMount = { source: string; target: string };
@@ -86,13 +86,8 @@ export async function ensureImage(cfg: WorkerConfig, toolchain: string, baseImag
   return tag;
 }
 
-/** Directory with the files of `<owner>/<repo>` at `ref`, fetched once per commit and kept in the worker's work dir. */
-export function ensureCheckout(cfg: WorkerConfig, repo: "craft-fonts" | "craft-i18n", ref: string, fetchImpl?: typeof fetch): Promise<string> {
-  return fetchCheckout(cfg.workDir, repo, ref, fetchImpl);
-}
-
 /** `<workDir>/ext/<repo>/<ref>` with the files of the repo at `ref`, fetched once per commit. */
-export async function fetchCheckout(workDir: string, repo: "craft-fonts" | "craft-i18n", ref: string, fetchImpl?: typeof fetch): Promise<string> {
+export async function fetchCheckout(workDir: string, repo: string, ref: string, slugOf: (repo: string) => string, fetchImpl?: typeof fetch): Promise<string> {
   if (!isCommitId(ref)) throw new Error(`${repo} ref is not a full commit id`);
   const dir = join(workDir, "ext", repo, ref);
   if (existsSync(join(dir, ".complete"))) return dir;
@@ -117,7 +112,10 @@ export async function fetchCheckout(workDir: string, repo: "craft-fonts" | "craf
 /** Software Vulkan/GL drivers for tasks that render a UI (requires.display): the derived image adds them, other images keep their tags. */
 export const DISPLAY_PACKAGES = ["mesa-vulkan-drivers", "libvulkan1", "libgl1-mesa-dri", "libegl1"];
 
-export type PrepareOptions = { fetchImpl?: typeof fetch; log: (s: string) => void; note?: (s: string) => void };
+/** `slugOf`: `owner/name` of a repo, from the owners the server sent with the task (owners.ts slugIn); `gate`: the gate configuration it sent. */
+export type PrepareOptions = { slugOf: (repo: string) => string; gate: GateConfig; fetchImpl?: typeof fetch; log: (s: string) => void; note?: (s: string) => void };
+
+const reported = (refs: CheckoutRef[]): SandboxInfo["checkouts"] => refs.map((c) => ({ repo: c.repo, ref: c.ref }));
 
 /**
  * The environment of a task: the task's base commit (a default-branch commit the runner names, never
@@ -125,14 +123,14 @@ export type PrepareOptions = { fetchImpl?: typeof fetch; log: (s: string) => voi
  * call the suite's gate, runs in the stock image. Throws on any failure, so
  * a task never runs in a weaker environment than CI without saying so.
  */
-export async function prepareEnvironment(cfg: WorkerConfig, task: { repo: string; baseSha: string | null; headSha: string; display?: boolean }, toolchain: string, baseImage: string, srcDir: string, o: PrepareOptions): Promise<PreparedEnv> {
+export async function prepareEnvironment(cfg: WorkerConfig, task: { repo: string; baseSha: string | null; headSha: string; display?: boolean }, toolchain: string, baseImage: string, _srcDir: string, o: PrepareOptions): Promise<PreparedEnv> {
   const toolImage = componentsFor(toolchain).length ? await ensureImage(cfg, toolchain, baseImage, [], (s) => o.log(`${s}\n`)) : baseImage;
   const display = task.display === true;
-  const stock: PreparedEnv = { image: toolImage, env: {}, mounts: [], info: { image: toolImage, baseImage, packages: [], craftFontsRef: null, craftI18nRev: null } };
+  const stock: PreparedEnv = { image: toolImage, env: {}, mounts: [], info: { image: toolImage, baseImage, packages: [], checkouts: reported(checkoutRefs(null, o.gate.checkouts)) } };
   const base = task.baseSha;
-  const gate = base ? await resolveGate(task.repo, base, o.fetchImpl) : null;
+  const gate = base ? await resolveGate(task.repo, base, o.slugOf, o.gate, o.fetchImpl) : null;
   if (!base || !gate) {
-    const why = base ? "no CI gate for this repo at the base commit" : "no base commit for this task";
+    const why = !base ? "no base commit for this task" : o.gate.workflow === null ? "no gate workflow is configured" : "no CI gate for this repo at the base commit";
     if (!display) {
       o.log(`${why}; using the stock image\n`);
       return stock;
@@ -144,33 +142,31 @@ export async function prepareEnvironment(cfg: WorkerConfig, task: { repo: string
   const packages = display ? [...new Set([...gate.packages, ...DISPLAY_PACKAGES])] : gate.packages;
   let image = toolImage;
   if (packages.length) image = await ensureImage(cfg, toolchain, baseImage, packages, (s) => o.log(`${s}\n`));
-  const { env, mounts, craftI18nRev: rev } = await gateInputs(cfg.workDir, task.repo, base, gate, o);
+  const { env, mounts } = await gateInputs(cfg.workDir, gate, o);
   if (display) env.WGPU_BACKEND = "vulkan";
-  o.log(`environment: image ${image}, gate ${gate.gateRef} (gate.yml sha256 ${gate.gateSha256?.slice(0, 16) ?? "unknown"}), craft-fonts ${gate.craftFontsRef?.slice(0, 12) ?? "none"}, craft-i18n ${rev?.slice(0, 12) ?? "none"}, gate env ${Object.keys(gate.env).join(", ") || "none"}\n`);
-  return { image, env, mounts, info: { image, baseImage, packages, craftFontsRef: gate.craftFontsRef, craftI18nRev: rev } };
+  const refs = checkoutRefs(gate, o.gate.checkouts);
+  o.log(`environment: image ${image}, gate ${gate.gateRef} (gate workflow sha256 ${gate.gateSha256?.slice(0, 16) ?? "unknown"}), ${checkoutsLine(refs)}, gate env ${Object.keys(gate.env).join(", ") || "none"}\n`);
+  return { image, env, mounts, info: { image, baseImage, packages, checkouts: reported(refs) } };
 }
 
 /**
- * The steps' env and read-only checkouts that a repo's CI gate (at the base commit) asks for: the gate's env, craft-fonts and
- * craft-i18n under `<workDir>/ext`. Shared by the container runtime and build pods.
+ * The steps' env and read-only checkouts that a repo's CI gate (at the base commit) asks for: the gate's env and each
+ * checkout with a commit under `<workDir>/ext`. Shared by the container runtime and build pods.
  */
-export async function gateInputs(workDir: string, repo: string, base: string, gate: GateEnv, o: PrepareOptions): Promise<{ env: Record<string, string>; mounts: ExtraMount[]; craftI18nRev: string | null }> {
+export async function gateInputs(workDir: string, gate: GateEnv, o: PrepareOptions): Promise<{ env: Record<string, string>; mounts: ExtraMount[] }> {
   const mounts: ExtraMount[] = [];
-  if (gate.craftFontsRef) mounts.push({ source: await fetchCheckout(workDir, "craft-fonts", gate.craftFontsRef, o.fetchImpl), target: "/craft-fonts" });
-  // The commit comes from the base commit, so a PR cannot make the host download a commit of its choosing.
-  const rev = await resolveI18nRev(repo, base, o.fetchImpl);
-  if (rev) mounts.push({ source: await fetchCheckout(workDir, "craft-i18n", rev, o.fetchImpl), target: "/craft-i18n" });
+  for (const c of gate.checkouts) if (c.ref) mounts.push({ source: await fetchCheckout(workDir, c.entry.repo, c.ref, o.slugOf, o.fetchImpl), target: c.entry.mount });
   if (gate.dropped.length) o.log(`gate env left out: ${gate.dropped.join(", ")}\n`);
-  return { env: gateStepEnv(gate, rev), mounts, craftI18nRev: rev };
+  return { env: gateStepEnv(gate), mounts };
 }
 
-/** The steps' env for a gate: its own env and the dirs of the craft-fonts and craft-i18n checkouts (mounted at fixed paths). */
-export function gateStepEnv(gate: GateEnv, i18nRev: string | null): Record<string, string> {
+/** The steps' env for a gate: its own env and, for each checkout with a commit, its dir and (when required) its required flag. */
+export function gateStepEnv(gate: GateEnv): Record<string, string> {
   const env: Record<string, string> = { ...gate.env };
-  if (gate.craftFontsRef) {
-    env.CRAFT_FONTS_DIR = "/craft-fonts";
-    if (gate.requireFonts) env.CRAFT_FONTS_REQUIRED = "1";
+  for (const c of gate.checkouts) {
+    if (!c.ref) continue;
+    env[c.entry.dirEnv] = c.entry.mount;
+    if (c.required) env[c.entry.requiredEnv] = "1";
   }
-  if (i18nRev) Object.assign(env, { CRAFT_I18N_DIR: "/craft-i18n", CRAFT_I18N_REQUIRED: "1" });
   return env;
 }

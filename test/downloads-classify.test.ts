@@ -18,6 +18,8 @@ test("package files get a platform, processor and format; signatures, checksums,
     ["photocraft-cli-0.21.0-macos-universal.zip", "macos/universal/cli"],
     ["pdfcraft-cli-0.21.0-x86_64.tar.gz", "linux/x64/cli"],
     ["photocraft-web-0.21.0.zip", "web/any/web"],
+    ["stencilcraft-0.1.0-nightly.20261130.1-windows-x86_64-nightly.zip", "windows/x64/portable"],
+    ["stencilcraft-0.1.0-nightly.20261130.1-macos-aarch64-nightly.zip", "macos/arm64/portable"],
     ["photocraft-0.1.1-rc.5-linux-x86_64.deb", "linux/x64/deb"],
     // Older releases have no operating system in the name.
     ["photocraft-0.9.0-x64.msi", "windows/x64/msi"],
