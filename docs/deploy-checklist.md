@@ -9,10 +9,21 @@ Build and push from a checkout, on any machine with Docker or Podman. No CI is i
 ```
 AUTOCRAFT_REGISTRY=registry.example.com/team/autocraft deploy/container/build-push.sh
 deploy/container/build-push.sh --no-push     # build only; local name autocraft
+deploy/container/build-push.sh --standalone --no-push     # standalone image, see below
 ```
 
 - The script refuses a working tree with uncommitted or untracked changes, tags the image with the 12-character commit id and `latest`, and pushes both tags. `DOCKER_HOST` is honoured. Extra build arguments go in `BUILD_ARGS`, for example `BUILD_ARGS="--build-arg CLAUDE_CODE_VERSION=2.1.309"`.
 - Contents: Docker Hardened Images for Node 26 on Debian 13 (the shell-less runtime variant; the build stages use the dev variant), `git`, `bubblewrap`, `sqlite3`, `curl`, `zstd`, `tini`, `bash`, `dash` (`/bin/sh`), coreutils, grep, sed, tar, gzip, findutils, `script`, `pnpm`, `gh` (pinned by checksum), the Claude CLI (pinned, auto-update off), the production dependencies and the built dashboard. It runs as uid 10001 and declares the volumes `/data` and `/config`.
+- `--standalone` builds the image for an installation outside Craft from the checkout you upgrade to, with no registry login: the public Node 26 images on Debian 13 (`docker.io/library/node`, `trixie` for the build stages and `trixie-slim` for the runtime, exact release tags set at the top of the script), the neutral dashboard (`BRANDING=neutral`), no Claude CLI (`CLAUDE_CODE_VERSION` empty), the label `org.opencontainers.image.revision` with the full commit id, and the tags `standalone-<commit>` and `standalone`. Its predecessor, whose recent dashboard assets it keeps, is the local `standalone` image when the machine has it, else none, so a first build pulls nothing from Craft's registry. The runtime tools are the same as in the default image. Without the Claude CLI the service runs no sandboxed local Claude call, so model calls need a Task Runner; `BUILD_ARGS="--build-arg CLAUDE_CODE_VERSION=2.1.309"` puts the CLI back. `--standalone` cannot be combined with `--toolchain`.
+- Startup check of a standalone image, with development sign-in, which needs no secrets file or base URL:
+
+  ```
+  id=$(docker run -d --network none -e AUTOCRAFT_DEV_AUTH=1 -e AUTOCRAFT_LISTEN=127.0.0.1:3005 autocraft:standalone)
+  docker exec "$id" curl -fsS http://127.0.0.1:3005/healthz          # ok
+  docker exec "$id" cat /app/web/dist/branding.json /app/.source-commit  # neutral, and the commit of HEAD
+  docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' autocraft:standalone
+  docker rm -f "$id"
+  ```
 - Not in the image: `jev` (set the three `AUTOCRAFT_JEV_CLOUDFLARE_*` variables to call Jev through Cloudflare Workers AI instead; without them Haiku does Jev's work) and the sandbox build workers.
 - One image serves every process. The first argument picks it: `dashboard` (default), `runner`, `sync`, `backup`, or any `autocraft` subcommand.
 

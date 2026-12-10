@@ -58,6 +58,8 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
         .where((eb) => (req.started ? startedWorkAllows(db, eb, login, "remote_calls.id", "remote_calls.fallback_login")
           : eb.or([eb.not(manualOnlyExpr(eb, eb.val(login))), eb("parent_id", "is not", null), eb("picked_by", "=", login), eb("for_login", "is not", null)])))
         .where((eb) => eb.exists(schemaEb(eb).selectFrom("main.mcp_tokens as lt").select(eb.lit(1).as("one")).where("lt.id", "=", caller.tokenId).where("lt.kind", "=", "runner").where("lt.expires_at", ">", new Date(now).toISOString())))
+        // A restricted Task Runner's lease: the call is a restricted review's, bound to the caller (src/remote/restricted.ts).
+        .$if(req.restricted === true, (b) => b.where("restricted", "=", 1).where("for_login", "=", login))
         .$if(caps.perRunner !== null, (b) => b.where((eb) => eb(leasedCountExpr(db, eb, eb.val(caller.tokenId)), "<", caps.perRunner!)))
         .$if(caps.interactive !== null, (b) => b.where((eb) => eb(interactiveCount(db, eb, login), "<", caps.interactive!)))
         .returning("attempt"));

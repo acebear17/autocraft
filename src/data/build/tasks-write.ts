@@ -5,8 +5,10 @@ import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
+import { endedTaskJob } from "../jobs/fragments.ts";
 import { lockTaskRows, removeArtifactRows } from "./artifacts.ts";
-import { taskEnded } from "./ended.ts";
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
+import { ENDED_CHANNEL, endedByWrite, taskEnded } from "./ended.ts";
 import { idsIn } from "./rows.ts";
 import { loadCancelIds, loadCloneSources, loadTasks } from "./tasks-load.ts";
 import { ARTIFACT_KEEP_MS, KEEP_MS, LOST_AFTER_MS, MAX_ATTEMPTS, MAX_LOG_BYTES, MAX_QUEUED, QueueFullError, TaskAccessError, TERMINAL } from "./types.ts";
@@ -147,6 +149,22 @@ export async function cancelTasks(db: Db, sel: { ids: number[] } | { step: strin
 }
 
 /**
+ * Cancels the queued build tasks of core task jobs that ended once their item task is over (endedTaskJob): a gate awaits its
+ * build tasks in its own job, and a lost run's tasks wait only for that task's next try (src/runner/core-steps.ts lose). Build
+ * tasks other jobs queue for later readers (the outbox's build checks) are left alone. Returns how many it cancelled. 1
+ * statement without a match.
+ */
+export async function cancelOrphanTasks(db: Db): Promise<number> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("build_tasks as t").select(["t.id", "t.job_id"]).where("t.state", "=", "queued").where("t.job_id", "is not", null)
+    .where((eb) => endedTaskJob(db, eb, "t.job_id")).orderBy("t.id"), { label: "build.cancelOrphanTasks" });
+  if (!rows.length) return 0;
+  const jobOf = new Map(rows.map((r) => [r.id, r.job_id]));
+  const out = await cancelTasks(db, { ids: rows.map((r) => r.id) }, "core", (t) => `Cancelled: job ${jobOf.get(t.id)} that queued it ended before it started.`);
+  return out.filter((o) => o.result === "cancelled").length;
+}
+
+/**
  * Compare-and-set claim of a queued task for a pod environment: the task goes to `running` in the same transaction that inserts
  * its pod run (`claimed_at` and `started_at` are equal). Null when the task was no longer queued. A warm task's `heads` replace its
  * head, base and plan; `image` is the AutoCraft image all of the run's pods use. Under the environment's domain (envDomain):
@@ -173,15 +191,18 @@ export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHa
 export async function claimTasks(db: Db, envId: string, picks: { id: number; head?: string; base?: string; plan?: unknown }[], at: string): Promise<number[]> {
   if (picks.length === 0) return [];
   const q = queryDb(db);
-  return await db.write(async () => {
-    const won = new Set((await q.all(q.k.updateTable("build_tasks").set((eb) => ({ state: "claimed", env_id: envId, attempts: eb("attempts", "+", 1), claimed_at: at, heartbeat_at: at }))
-      .where(kx.inList(db, "id", picks.map((p) => p.id), "bigint")).where("state", "=", "queued").returning("id"))).map((r) => r.id));
-    const heads = picks.filter((p) => won.has(p.id) && p.head !== undefined).map((p) => ({ id: p.id, head_sha: p.head!, base_sha: p.base ?? null, plan: JSON.stringify(p.plan) }));
-    if (heads.length) await kx.updateFrom(db, "build_tasks", ["id"], heads);
-    const plans = picks.filter((p) => won.has(p.id) && p.head === undefined && p.plan !== undefined).map((p) => ({ id: p.id, plan: JSON.stringify(p.plan) }));
-    if (plans.length) await kx.updateFrom(db, "build_tasks", ["id"], plans);
-    return picks.map((p) => p.id).filter((id) => won.has(id));
-  }, { locks: [envDomain(envId)] });
+  // One statement: each pick moves to claimed with the head, base and plan its pick chose (`mode`: 2 head, base and plan; 1 plan; 0 neither).
+  const v = kx.valuesTable(db, picks.map((p) => ({
+    id: p.id, mode: p.head !== undefined ? 2 : p.plan !== undefined ? 1 : 0, head_sha: p.head ?? null, base_sha: p.base ?? null, plan: p.plan === undefined ? null : JSON.stringify(p.plan),
+  })), { id: "bigint", mode: "bigint", head_sha: "text", base_sha: "text", plan: "text" }, "v");
+  const [out] = await q.batch([q.k.updateTable("build_tasks").from(v).set((eb: any) => ({
+    state: "claimed", env_id: envId, attempts: eb("build_tasks.attempts", "+", 1), claimed_at: at, heartbeat_at: at,
+    head_sha: eb.case().when("v.mode", "=", 2).then(eb.ref("v.head_sha")).else(eb.ref("build_tasks.head_sha")).end(),
+    base_sha: eb.case().when("v.mode", "=", 2).then(eb.ref("v.base_sha")).else(eb.ref("build_tasks.base_sha")).end(),
+    plan: eb.case().when("v.mode", ">", 0).then(eb.ref("v.plan")).else(eb.ref("build_tasks.plan")).end(),
+  })).whereRef("build_tasks.id", "=", "v.id").where("build_tasks.state", "=", "queued").returning("build_tasks.id as id")], { locks: [envDomain(envId)] });
+  const won = new Set(out!.rows.map((r) => Number((r as { id: unknown }).id)));
+  return picks.map((p) => p.id).filter((id) => won.has(id));
 }
 
 /** Fails queued tasks no environment can run, each with its own summary (cut to 300 characters); returns how many were still queued. 1 statement. */
@@ -234,13 +255,35 @@ export async function touchTasks(db: Db, envId: string, ids: number[], at: strin
 export async function finishTask(db: Db, envId: string, id: number, r: { results: TaskResult[]; summary: string | null; sandbox: SandboxEnv | null; failed: boolean }): Promise<{ state: TaskState }> {
   const q = queryDb(db);
   const ok = !r.failed && r.results.length > 0 && r.results.every((x) => x.exitCode === 0 && !x.timedOut);
-  const done = await q.get(q.k.updateTable("build_tasks").set((eb) => ({
+  const at = new Date().toISOString();
+  const update = (k: any) => k.updateTable("build_tasks").set((eb: any) => ({
     state: eb.case().when("cancel_requested_at", "is not", null).then("cancelled").else(ok ? "done" : "failed").end(),
-    ended_at: new Date().toISOString(), results: JSON.stringify(r.results), summary: r.summary, sandbox_env: r.sandbox ? JSON.stringify(r.sandbox) : null,
-  })).where("id", "=", id).where("env_id", "=", envId).where("state", "in", OPEN).returning("state"));
-  if (done) {
-    await taskEnded(db, [id]);
-    return { state: done.state as TaskState };
+    ended_at: at, results: JSON.stringify(r.results), summary: r.summary, sandbox_env: r.sandbox ? JSON.stringify(r.sandbox) : null,
+  })).where("id", "=", id).where("env_id", "=", envId).where("state", "in", OPEN);
+  if (db.dialect === "postgres") {
+    // The end and its notification in one statement. The parked jobs' wake follows as a statement of its own, after the commit: a
+    // park that held the task's row for share commits its waiting job before the end goes through, and a statement that started
+    // with the end would not see that job. A failed wake is logged; the parked job's own deadline wakes it.
+    const k = q.k as any;
+    const stmt = k.with("t", (c: any) => update(c).returning(["id", "state", "step", "number", "patch", "repo", "head_sha"]))
+      .selectFrom("t").select(["t.id", "t.state", "t.step", "t.number", "t.patch", "t.repo", "t.head_sha", ...kx.pgNotifies(ENDED_CHANNEL, [String(id)])]);
+    const [out] = await retryRows(db, () => q.batch([stmt], { rows: true }));
+    const t = out!.rows[0] as { id: unknown; state: string; step: string; number: unknown; patch: string | null; repo: string; head_sha: string } | undefined;
+    if (t) {
+      const wake = async (): Promise<void> => {
+        await wakeJobs(db, [wakeKey.build(id)]).catch((e: unknown) => console.error(`build: the jobs parked on task ${id} were not woken: ${e instanceof Error ? e.message : String(e)}`));
+      };
+      if (db.inTransaction("write")) db.afterCommit(wake);
+      else await wake();
+      await endedByWrite(db, [{ id, repo: t.repo, number: t.number === null ? null : Number(t.number), head_sha: t.head_sha, step: t.step, patch: t.patch }]);
+      return { state: t.state as TaskState };
+    }
+  } else {
+    const done = await q.get(update(q.k).returning("state")) as { state: string } | undefined;
+    if (done) {
+      await taskEnded(db, [id]);
+      return { state: done.state as TaskState };
+    }
   }
   const now = await q.get(q.k.selectFrom("build_tasks").select(["state", "env_id"]).where("id", "=", id));
   if (!now) throw new TaskAccessError(404, "no such task");

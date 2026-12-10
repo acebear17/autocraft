@@ -1,9 +1,9 @@
 // The scheduler's score: a band always beats the ones below it; in a band, urgent before high before the rest whatever the wait;
 // in a tier, a lighter task that has waited passes a fresh heavier one once its aging makes up the weight, and at equal weight
-// the cheaper task goes first; strict people-first keeps a person's work ahead of automatic work in its band.
+// the cheaper task goes first; strict people-first claims a person's work before automatic work below a red main.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_SCORE_CTX, quantize, score, taskInput, type ScoreCtx, type ScoreInput } from "../src/sched/score.ts";
+import { byClaim, DEFAULT_SCORE_CTX, quantize, score, taskInput, type ScoreCtx, type ScoreInput } from "../src/sched/score.ts";
 import { ANY_REPO, AUTO_MIN_BUILDS, estimateKey, type EstimateRow } from "../src/data/sched/index.ts";
 
 const NOW = Date.parse("2026-12-04T12:00:00Z");
@@ -52,12 +52,15 @@ test("at equal weight the cheaper task wins: fewer remaining stages, a kept work
   assert.ok(at({ level: 4 }) > at({ level: null }) && at({ level: null }) > at({ level: 0 }));
 });
 
-test("strict people-first puts a person's lighter task ahead of heavier automatic work in its band, and only there", () => {
+test("strict people-first claims a person's fresh task before automatic work that waited longer, the merge path included, but not before a red main", () => {
   const strict = { ...ctx, strict: true };
   const theirs = { person: true, weight: 2 }, automatic = { person: false, weight: 10, since: NOW - 48 * HOUR };
-  assert.ok(at(theirs, strict) > at(automatic, strict));
-  assert.ok(at(theirs, ctx) < at(automatic, ctx), "off, weight and waiting order them together");
-  assert.ok(at({ ...automatic, band: 1 }, strict) > at({ ...theirs, band: 0 }, strict), "the band still comes first");
+  const first = (a: Partial<ScoreInput>, b: Partial<ScoreInput>, c: ScoreCtx): boolean => byClaim(at(a, c), at(b, c)) < 0;
+  assert.ok(first(theirs, automatic, strict));
+  assert.ok(first(automatic, theirs, ctx), "off, weight and waiting order them together");
+  assert.ok(first(theirs, { ...automatic, band: 1, stage: "approved-push" }, strict), "a person's work goes before the automatic merge path");
+  assert.ok(first({ ...theirs, band: 1 }, theirs, strict), "among people's work the merge path still goes first");
+  assert.ok(first({ ...automatic, band: 2 }, { ...theirs, band: 1 }, strict), "a red main's work still goes first");
 });
 
 test("a task ages from the end of its retry backoff, not from its creation", () => {

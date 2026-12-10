@@ -22,6 +22,44 @@ export async function loadWatchedChannels(db: Db, channelIds: string[]): Promise
   return out;
 }
 
+/**
+ * Review channels (a channel is one when it or its parent is marked `review`), with the parent of a thread or forum post; absent
+ * otherwise. 1 statement per 10,000 ids.
+ */
+export async function loadReviewChannels(db: Db, channelIds: string[]): Promise<Map<string, { guildId: string; parentId: string | null }>> {
+  const q = queryDb(db);
+  const out = new Map<string, { guildId: string; parentId: string | null }>();
+  for (const ids of kx.chunks([...new Set(channelIds)])) {
+    const rows = await q.all(q.k.selectFrom("main.discord_channels as c").select(["c.channel_id", "c.guild_id", "c.parent_id"])
+      .where(kx.inList(db, "c.channel_id", ids))
+      .where((eb) => eb.or([
+        eb("c.review", "=", 1),
+        eb.exists(eb.selectFrom("main.discord_channels as p").select(eb.lit(1).as("one")).whereRef("p.channel_id", "=", "c.parent_id").where("p.review", "=", 1)),
+      ])), { label: "discord.loadReviewChannels" });
+    for (const r of rows) out.set(r.channel_id, { guildId: r.guild_id, parentId: r.parent_id });
+  }
+  return out;
+}
+
+/**
+ * Runner channels (a channel is one when it or its parent is marked `runner`: `/autocraft runner` commands are allowed there), with the
+ * parent of a thread or forum post; absent otherwise. 1 statement per 10,000 ids.
+ */
+export async function loadRunnerChannels(db: Db, channelIds: string[]): Promise<Map<string, { guildId: string; parentId: string | null }>> {
+  const q = queryDb(db);
+  const out = new Map<string, { guildId: string; parentId: string | null }>();
+  for (const ids of kx.chunks([...new Set(channelIds)])) {
+    const rows = await q.all(q.k.selectFrom("main.discord_channels as c").select(["c.channel_id", "c.guild_id", "c.parent_id"])
+      .where(kx.inList(db, "c.channel_id", ids))
+      .where((eb) => eb.or([
+        eb("c.runner", "=", 1),
+        eb.exists(eb.selectFrom("main.discord_channels as p").select(eb.lit(1).as("one")).whereRef("p.channel_id", "=", "c.parent_id").where("p.runner", "=", 1)),
+      ])), { label: "discord.loadRunnerChannels" });
+    for (const r of rows) out.set(r.channel_id, { guildId: r.guild_id, parentId: r.parent_id });
+  }
+  return out;
+}
+
 /** Each channel's name as the bot last reported it (null when it reported none). A channel the bot has not reported is absent. */
 export async function loadChannelNames(db: Db, channelIds: string[]): Promise<Map<string, string | null>> {
   const q = queryDb(db);
@@ -45,28 +83,28 @@ export async function loadChannelTree(db: Db, f: { parentIds?: string[]; guildId
   return rows.map((r) => r.channel_id);
 }
 
-/** Top-level channels joined to their categories, viewable or watched, in the order of the admin page. */
+/** Top-level channels joined to their categories, viewable, watched or review channels, in the order of the admin page. */
 export async function listChannelRows(db: Db): Promise<ChannelRow[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.discord_channels as c")
     .leftJoin("main.discord_categories as k", (j) => j.onRef("k.category_id", "=", "c.category_id").onRef("k.guild_id", "=", "c.guild_id"))
-    .select(["c.channel_id as channelId", "c.guild_id as guildId", "c.guild_name as guildName", "c.name", "c.watched", "c.default_repo as defaultRepo", "k.name as category"])
+    .select(["c.channel_id as channelId", "c.guild_id as guildId", "c.guild_name as guildName", "c.name", "c.watched", "c.review", "c.runner", "c.default_repo as defaultRepo", "k.name as category"])
     .where("c.parent_id", "is", null)
-    // Channels the bot cannot view stay listed only while watched, so they can be switched off.
-    .where((eb) => eb.or([eb("c.viewable", "=", 1), eb("c.watched", "=", 1)]))
+    // Channels the bot cannot view stay listed only while watched, review or runner channels, so they can be switched off.
+    .where((eb) => eb.or([eb("c.viewable", "=", 1), eb("c.watched", "=", 1), eb("c.review", "=", 1), eb("c.runner", "=", 1)]))
     .orderBy("c.guild_name", (o) => o.asc().nullsFirst()).orderBy("c.guild_id")
     .orderBy((eb) => eb("k.category_id", "is not", null)).orderBy((eb) => eb("k.position", "is", null))
     .orderBy("k.position", (o) => o.asc().nullsFirst()).orderBy("k.category_id", (o) => o.asc().nullsFirst())
     .orderBy((eb) => eb("c.position", "is", null)).orderBy("c.position", (o) => o.asc().nullsFirst()).orderBy("c.channel_id"), { label: "discord.listChannelRows" });
-  return rows.map((r) => ({ ...r, watched: Number(r.watched) === 1 }));
+  return rows.map((r) => ({ ...r, watched: Number(r.watched) === 1, review: Number(r.review) === 1, runner: Number(r.runner) === 1 }));
 }
 
 /** Channel list for the CLI. */
 export async function listChannelBriefs(db: Db): Promise<ChannelBrief[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.discord_channels").select(["channel_id", "guild_name", "name", "watched"])
+  const rows = await q.all(q.k.selectFrom("main.discord_channels").select(["channel_id", "guild_name", "name", "watched", "review", "runner"])
     .orderBy("guild_name", (o) => o.asc().nullsFirst()).orderBy("name", (o) => o.asc().nullsFirst()), { label: "discord.listChannelBriefs" });
-  return rows.map((r) => ({ channelId: r.channel_id, guildName: r.guild_name, name: r.name, watched: Number(r.watched) === 1 }));
+  return rows.map((r) => ({ channelId: r.channel_id, guildName: r.guild_name, name: r.name, watched: Number(r.watched) === 1, review: Number(r.review) === 1, runner: Number(r.runner) === 1 }));
 }
 
 /** Each channel's default repo: its own, else its parent's. A channel the bot has not reported is absent. */
@@ -105,7 +143,7 @@ export async function loadPanelMessages(db: Db, channelIds: string[]): Promise<M
 }
 
 /**
- * Upserts channels; `watched`, `default_repo` and `panel_message` are never overwritten, `name` and `guild_name` keep the old value when the
+ * Upserts channels; `watched`, `review`, `runner`, `default_repo` and `panel_message` are never overwritten, `name` and `guild_name` keep the old value when the
  * new one is null, and `viewable` changes only for rows that carry it (two statement shapes). A channel named twice takes its last report.
  */
 export async function saveChannels(db: Db, rows: ChannelReport[]): Promise<void> {
@@ -151,6 +189,18 @@ export async function setViewable(db: Db, rows: { channelId: string; viewable: b
 export async function markWatched(db: Db, channelId: string, watched: boolean): Promise<number> {
   const q = queryDb(db);
   return Number((await q.run(q.k.updateTable("main.discord_channels").set({ watched: watched ? 1 : 0 }).where("channel_id", "=", channelId))).changes);
+}
+
+/** Marks a channel as a review channel or not; 0 rows changed means an unknown channel. */
+export async function markReview(db: Db, channelId: string, review: boolean): Promise<number> {
+  const q = queryDb(db);
+  return Number((await q.run(q.k.updateTable("main.discord_channels").set({ review: review ? 1 : 0 }).where("channel_id", "=", channelId))).changes);
+}
+
+/** Allows or stops `/autocraft runner` commands in a channel; 0 rows changed means an unknown channel. */
+export async function markRunner(db: Db, channelId: string, runner: boolean): Promise<number> {
+  const q = queryDb(db);
+  return Number((await q.run(q.k.updateTable("main.discord_channels").set({ runner: runner ? 1 : 0 }).where("channel_id", "=", channelId))).changes);
 }
 
 /** Sets or clears a channel's default repo. */

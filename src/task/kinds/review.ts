@@ -11,9 +11,9 @@ import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
 import { commandsOf } from "../../commands/request.ts";
 import { issueDecision } from "../../commands/apply.ts";
 import { RECOMMENDED } from "./report.ts";
-import { t } from "../../i18n/index.ts";
+import { t, tk } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
-import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
+import { cleanLine, stripLinks } from "../review/post-format.ts";
 import { splitDiff } from "../review/diff.ts";
 import { firstNewPart, reviewPrompt } from "../review/prompts.ts";
 import { reviewBeforeRun, reviewContext, reviewContextDeps } from "../review/context.ts";
@@ -22,14 +22,17 @@ import { classifyPostMerge } from "../review/classify.ts";
 import { findingClassOf } from "../review/blocking-ask.ts";
 import { runTask } from "../session.ts";
 import { steerTracker } from "../review/steer.ts";
-import { reviewPasses } from "../review/variant.ts";
+import { RunRows } from "../run-rows.ts";
+import { carriedReview, reviewPasses } from "../review/variant.ts";
 import { investigationOf, investigationRecommendation } from "../investigate.ts";
 
 export const FINDINGS_MAX = 30;
 export const OPTIONS_MAX = 4;
 const TITLE_CHARS = 200;
-const DETAIL_CHARS = 2000;
-const TEXT_CHARS = 1500;
+/** Model prose a result keeps (a finding's detail, the summary, recommendation and question text): well above what a model writes, so the post shows it whole. */
+export const PROSE_CHARS = 20_000;
+const DETAIL_CHARS = PROSE_CHARS;
+const TEXT_CHARS = PROSE_CHARS;
 const WHY_CHARS = 300;
 
 const scopeOf = (task: Task): ReviewScope => ((REVIEW_SCOPES as readonly unknown[]).includes(task.scope) ? task.scope as ReviewScope : "full");
@@ -165,7 +168,7 @@ function commandsText(v: unknown): string | null {
  * The commands a report names, written as a maintainer would write them ("fix 3, then merge"); a list of such texts is read as
  * one. Null when the text is not plain commands, is only a yes, or is longer than the parser's own limit (COMMAND_TEXT_MAX, the
  * one a maintainer's commands have): the text is never cut, so an `implement:` or `plan:` reaches the next task whole or not at
- * all. Shortening is only for where the recommendation is shown (closingLine).
+ * all. The recommendation's text is shown whole (closingLine).
  */
 export function commandsFrom(v: unknown, repo: string): Command[] | null {
   const s = commandsText(v);
@@ -196,6 +199,34 @@ function unreadCommands(v: unknown): string {
   const s = Array.isArray(c) ? c.filter((x) => typeof x === "string").join(", ") : typeof c === "string" ? c : "";
   const one = s.replace(/\s+/g, " ").replace(/`/g, "'").trim();
   return one ? `: \`${one.length > 200 ? `${one.slice(0, 200)}…` : one}\`` : "";
+}
+
+/** The plain decisions of a scope, as a person writes them: the options of a recommendation whose commands did not read. */
+const PLAIN_DECISIONS: Record<"issue" | "full", readonly [label: string, commands: string][]> = {
+  issue: [[tk("Ask the reporter"), "ask author"], [tk("Implement it"), "implement"], [tk("Backlog it"), "backlog"], [tk("Close it"), "close"]],
+  full: [[tk("Ask the author"), "ask author"], [tk("Fix up, then merge"), "fix-up, then merge"], [tk("Close it"), "close"]],
+};
+
+/**
+ * The question a full or issue review comes back with when its recommendation has text but its commands do not read: the text and
+ * the commands as written (quoted as unreadCommands quotes them), with the scope's plain decisions as options, read with the same
+ * reader as a model's commands (commandsFrom). A yes runs nothing.
+ */
+function unreadQuestion(scope: "issue" | "full", repo: string, words: string, recommendation: unknown): NonNullable<TaskResult["question"]> {
+  const quoted = unreadCommands(recommendation);
+  const o = recommendation as Record<string, unknown> | null;
+  const given = o && typeof o === "object" ? o.commands ?? o.command : undefined;
+  // Commands given as objects, or a list with any, have nothing to quote but were still given.
+  const gave = Array.isArray(given) ? given.length > 0 : typeof given === "string" ? given.trim() !== "" : given != null;
+  const said = quoted || gave ? t("Its commands did not read as commands{commands}.", { commands: quoted }) : t("It gave no commands.");
+  const options = PLAIN_DECISIONS[scope].flatMap(([label, written]) => {
+    const commands = commandsFrom(written, repo);
+    return commands ? [{ label: t(label), commands }] : [];
+  });
+  const text = scope === "issue"
+    ? t("The issue review recommends: {text} {said} What should happen with this issue?", { text: words, said })
+    : t("The review recommends: {text} {said} What should happen with this pull request?", { text: words, said });
+  return { kind: "decision", text, recommendation: [], options, unread: words };
 }
 
 /** Commands of an issue review's recommendation that start work on the issue. */
@@ -279,7 +310,8 @@ function verdictLine(scope: ReviewScope, task: Task, r: TaskResult): string {
 }
 
 function closingLine(scope: ReviewScope, r: TaskResult, clean: (s: string, max?: number) => string): string {
-  if (r.recommendation) return t("Recommendation: {text}", { text: clean(r.recommendation.text, 600) });
+  if (r.recommendation) return t("Recommendation: {text}", { text: clean(r.recommendation.text) });
+  if (r.question?.unread) return t("Recommendation: {text}", { text: clean(r.question.unread) });
   if (scope === "delta" && r.accepted === false) return t("Recommendation: a maintainer decides whether the new commits stay.");
   if ((r.findings ?? []).some((f) => f.blocking)) return t("Recommendation: fix the blocking problems above before the merge.");
   // A pre-merge review's non-blocking findings in the PR's files are fixed in one fix-up before the merge (reduce.ts addFindings).
@@ -297,8 +329,8 @@ function classWord(c: FindingClass): string {
 }
 
 /**
- * The review as posted. The note line that names the model is added by src/github/write.ts; the text names no product and
- * ends with the recommendation. Model text is cleaned: no mentions, raw HTML, or links outside the repo's owner.
+ * The review as posted. The note line that names the model is added by src/github/write.ts; the text names no product (but the label
+ * line of a review run on its author's own Task Runner, restrictedLabel) and ends with the recommendation. Model text is cleaned: no mentions, raw HTML, or links outside the repo's owner.
  */
 export function reviewPost(task: Task, r: TaskResult): string {
   const scope = scopeOf(task);
@@ -310,26 +342,28 @@ export function reviewPost(task: Task, r: TaskResult): string {
     : r.steeredTo ? t("Reviewed at {head}, with the commits pushed up to {to}.", { head: short(task.headAtStart), to: short(r.steeredTo) })
     : t("Reviewed at {head}.", { head: short(task.headAtStart) });
   const rec = closingLine(scope, r, clean);
-  const line = (f: Finding): string => `- ${clean(`${f.class ? `[${classWord(f.class)}] ` : ""}${f.title}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}${f.detail ? `: ${f.detail}` : ""}`, 500)}`;
+  const line = (f: Finding): string => `- ${clean(`${f.class ? `[${classWord(f.class)}] ` : ""}${f.title}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}${f.detail ? `: ${f.detail}` : ""}`)}`;
   const findings = r.findings ?? [];
   const blocking = findings.filter((f) => f.blocking), later = findings.filter((f) => !f.blocking);
   const both = blocking.length > 0 && later.length > 0;
   // An investigation names where the bug goes wrong, and the test that shows it.
   const inv = r.investigation;
   const cause = inv?.rootCause ? [
-    clean(t("Root cause: {text}", { text: inv.rootCause.text }), 600),
-    ...inv.rootCause.locations.map((l) => `- ${clean(`${l.file}:${l.line}${l.evidence ? `: ${l.evidence}` : ""}`, 500)}`),
-    ...(inv.test ? ["", clean(t("Failing test: {path}", { path: inv.test.path }), 300)] : []),
+    clean(t("Root cause: {text}", { text: inv.rootCause.text })),
+    ...inv.rootCause.locations.map((l) => `- ${clean(`${l.file}:${l.line}${l.evidence ? `: ${l.evidence}` : ""}`)}`),
+    ...(inv.test ? ["", clean(t("Failing test: {path}", { path: inv.test.path }))] : []),
   ] : [];
   const lists = [...cause, ...(both ? [t("Blocking:")] : []), ...blocking.map(line), ...(both ? ["", t("Not blocking:")] : []), ...later.map(line)];
-  const kept: string[] = [];
-  let used = head.length + summary.length + foot.length + rec.length + 120;
-  for (const l of lists) {
-    if (used + l.length + 1 > REVIEW_BODY_MAX) { kept.push("- …"); break; }
-    kept.push(l);
-    used += l.length + 1;
-  }
-  return [head, summary, kept.join("\n"), foot, rec].filter(Boolean).join("\n\n");
+  // Every line is posted whole; a body over GitHub's comment limit is split into several comments (src/item/reduce.ts postReply).
+  return [restrictedLabel(task), head, summary, lists.join("\n"), foot, rec].filter(Boolean).join("\n\n");
+}
+
+/**
+ * The first line of a review that ran on its author's own restricted Task Runner (src/remote/restricted.ts): what it is, so nobody
+ * takes it for AutoCraft's own review; empty for any other.
+ */
+export function restrictedLabel(task: Pick<Task, "restricted">): string {
+  return task.restricted ? t("_Automated AutoCraft review, run on the author's own Task Runner. AutoCraft does not use it for any decision; a maintainer's review runs on AutoCraft's own Task Runners._") : "";
 }
 
 /**
@@ -338,13 +372,15 @@ export function reviewPost(task: Task, r: TaskResult): string {
  * say whether the commits are accepted, a decision without a readable question, an issue review, or a full review of an item
  * whose goal is review, that does not ask for a decision and has no recommendation whose text and commands read (one whose
  * commands are over COMMAND_TEXT_MAX says so), or an issue review whose recommendation names work beside a backlog, ask-author,
- * hold or release, fails the try. A full review's `nothing-to-do` with no finding may leave the recommendation out.
+ * hold or release, fails the try; except that such a review whose recommendation has text but commands that do not read comes
+ * back as a maintainer's question that shows both (unreadQuestion). A full review's `nothing-to-do` with no finding may leave the
+ * recommendation out.
  */
 export function reviewEnd(task: Task, report: SessionReport, input?: SessionInput): RunEnd {
   const scope = scopeOf(task);
   const repo = task.item.repo;
   const raw = report as SessionReport & Record<string, unknown>;
-  const summary = typeof report.summary === "string" ? report.summary.trim().slice(0, 4000) : "";
+  const summary = typeof report.summary === "string" ? report.summary.trim().slice(0, PROSE_CHARS) : "";
   if (report.outcome === "failed") return { ...failed(summary || "the review could not be done"), ...(report.cannot && { cannot: report.cannot }) };
   if (report.outcome === "pushed") return failed("a review reported a push");
   const ofIssue = scope === "issue" || scope === "investigate";
@@ -359,9 +395,10 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo, scope);
-    // An issue review whose recommendation does not read would come back as a question nobody needs (`review and implement`
-    // would stop at it), and a goal review's full review would come back as a plain merge no review recommended; a fresh review
-    // is tried instead. Any other goal asks no question from it, and a clean review that left it out has nothing to recommend.
+    // An issue review with no recommendation, or one without text, would come back as a question nobody needs (`review and
+    // implement` would stop at it), and a goal review's full review would come back as a plain merge no review recommended; a fresh
+    // review is tried instead. One with text whose commands do not read asks a maintainer, with the text. Any other goal asks no
+    // question from it, and a clean review that left it out has nothing to recommend.
     const clean = report.outcome === "nothing-to-do" && !findings.length && raw.recommendation == null;
     const needed = scope === "issue" || (input?.standing?.goal === "review" && !clean);
     if (!rec && needed && report.outcome !== "needs-decision") {
@@ -371,6 +408,13 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
       if (written && written.length > COMMAND_TEXT_MAX) return failed(`${what}'s recommended commands are longer than the ${COMMAND_TEXT_MAX} characters a command takes`, result);
       const read = o && typeof o === "object" ? commandsFrom(o.commands ?? o.command, repo) : null;
       if (read && (scope === "issue" ? issueDecision(read) : read).length) return failed(`${what}'s recommendation had no text`, result);
+      // Its text still says what the review recommends: a maintainer decides from it, as a fresh review would likely write the same.
+      const words = o && typeof o === "object" ? text(o.text, TEXT_CHARS) : "";
+      if (words) {
+        result.question = unreadQuestion(scope, repo, words, raw.recommendation);
+        result.reply = reviewPost(task, result);
+        return { end: "outcome", outcome: "needs-decision", result };
+      }
       return failed(`${what} gave no recommendation whose commands read${unreadCommands(raw.recommendation)}`, result);
     }
     const mixed = scope === "issue" && rec ? mixedIssueDecision(rec.commands) : null;
@@ -409,12 +453,15 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
   strip: stripReview,
   // A full review under a variant other than the baseline (setting review_variant) runs its passes first.
   passes: async (db, c) => await reviewPasses(db, c, reviewKind),
+  carryPasses: carriedReview,
   // A post-merge review's blocking findings without a class are classed before the reducer reads them. A review of a pull request
   // that someone else's push kept running is steered to the new head (src/task/review/steer.ts): its result says when it covers it.
   run: async (db, task, run, deps) => {
     if (task.scope === "post-merge" || isIssueReview(task)) return await classifyPostMerge(db, task, await runTask(db, task, run, reviewKind, deps.session));
-    const steer = steerTracker(db, task, run.id);
-    return steeredEnd(task, await runTask(db, task, run, reviewKind, { ...deps.session, turn: steer.wrap(deps.session.turn) }), await steer.steeredTo().catch(() => null));
+    // The steering reads the run's steer record through the rows the run keeps: one look for each read.
+    const rows = deps.session.rows ?? new RunRows(db, task.id, run.id);
+    const steer = steerTracker(db, task, run.id, () => rows.steerRecord());
+    return steeredEnd(task, await runTask(db, task, run, reviewKind, { ...deps.session, rows, turn: steer.wrap(deps.session.turn) }), await steer.steeredTo().catch(() => null));
   },
 };
 

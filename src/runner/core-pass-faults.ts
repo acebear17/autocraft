@@ -1,10 +1,10 @@
-// A repo's pass in the core's merge job that failed (a merge pass, the CI read), kept as a lane_state mark per pass and repo
-// until the same pass succeeds there: health lists each one (src/health-checks.ts). The other repos' passes and the rest of the
+// A repo's pass in the core's merge job that failed (a merge pass, the CI read), or a cached clone whose compaction kept failing
+// (src/github/compact.ts), kept as a lane_state mark per pass and repo until the same pass succeeds there: health lists each one (src/health-checks.ts). The other repos' passes and the rest of the
 // job go on.
 import type { Db } from "../db/index.ts";
 import { loadLaneState, removeLaneState, saveLaneState, type LaneStateRow } from "../data/jobs/index.ts";
 
-export const PASS_STEPS = { merge: "core_merge_pass", ci: "core_ci_read" } as const;
+export const PASS_STEPS = { merge: "core_merge_pass", ci: "core_ci_read", compact: "git_compact" } as const;
 export type PassKind = keyof typeof PASS_STEPS;
 export type PassFault = { pass: PassKind; repo: string; at: string; error: string };
 

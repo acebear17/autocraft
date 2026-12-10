@@ -102,6 +102,7 @@ function nextLine(w: QueueWaitShape | null, leaves: string | null, running: numb
     : w.kind === "now" ? t("leaves on the next pass")
     : w.kind === "quiet" || w.kind === "hold" ? t("waiting for more PRs")
     : w.kind === "pace" ? t("paced after the last car")
+    : w.kind === "publish" ? t("cars did not publish")
     : w.kind === "slots" ? (running === 1 ? t("every CI run in use") : t("every CI run in use ({n} cars)", { n: running }))
     : t("waiting for the cars ahead");
   return [leaves ? t("Leaves ~{time}", { time: clock(leaves) }) : null, why].filter(Boolean).join(", ");

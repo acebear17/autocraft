@@ -219,3 +219,15 @@ export async function searchComments(db: Db, search: string, opts: { repos?: str
     ref: refKey(r.repo, r.number), id: r.id, author: r.author, score: r.score, ...(opts.snippets && r.snippet ? { snippet: r.snippet } : {}),
   }));
 }
+
+/**
+ * The update time the mirror stores for an item, and the body it stores for one of its comments (null: the mirror lacks the
+ * comment); null when it lacks the item. One statement.
+ */
+export async function loadStoredComment(db: Db, ref: { repo: string; number: number }, id: string): Promise<{ updatedAt: string | null; body: string | null } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.items as i")
+    .leftJoin("main.comments as c", (j) => j.onRef("c.repo", "=", "i.repo").onRef("c.number", "=", "i.number").on("c.id", "=", id))
+    .select(["i.updated_at", "c.body"]).where("i.repo", "=", ref.repo).where("i.number", "=", ref.number));
+  return r ? { updatedAt: r.updated_at ?? null, body: r.body ?? null } : null;
+}

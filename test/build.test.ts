@@ -143,6 +143,22 @@ describe("worker API", () => {
     assert.equal(await pick([]), 0);
   });
 
+  test("in a repo that is off, the build of a task a person asked for on an item with no goal is claimed, an automatic one is not", async () => {
+    await clear();
+    const e = await env();
+    const at = "2026-01-01T00:00:00Z";
+    await db.run(db.k.insertInto("tasks").values([
+      { repo: "vault", number: 5, kind: "do", scope: "push", pushes: 1, trigger: "{}", requested_by: "maintainer", requested_via: "agent", state: "running", created_at: at },
+      { repo: "vault", number: 6, kind: "ci-fix", pushes: 1, trigger: "{}", requested_by: null, state: "running", created_at: at },
+    ]));
+    try {
+      const asked = await task({ repo: "vault", number: 5, step: "gate-lint" });
+      await task({ repo: "vault", number: 6, step: "gate-lint" });
+      const { picks } = await pickTasks(db, e.id, 2, Date.now());
+      assert.deepEqual(picks.map((p) => p.id), [asked]);
+    } finally { await db.run(db.k.deleteFrom("tasks")); }
+  });
+
   test("a car repin's lockfile task in a repo that is off is claimed only when a person started the members that moved the pins", async () => {
     await clear();
     const e = await env();

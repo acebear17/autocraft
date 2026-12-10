@@ -234,7 +234,7 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         addCommit(state, at, parents, [...(trees.get(tree) ?? [])].filter((id) => !from.has(id)));
         return ok(`${at}\n`);
       }
-      case "show": {
+      case "log": {
         // fixedDate: each parent's committer date, in seconds.
         const shas = a.filter((x) => /^[0-9a-f]{40}$/.test(x));
         return ok(shas.map((x) => String(Math.floor((state.graph.get(x)?.at ?? 0) / 1000))).join("\n") + "\n");

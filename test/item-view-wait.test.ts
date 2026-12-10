@@ -38,7 +38,7 @@ async function seed(w: World): Promise<void> {
   await run(build, "app", 4, "c4", 0, at(4));
   await run(build, "app", 3, "c3", 0, at(5));
   const caps = JSON.stringify({ os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 100, display: false, gpu: false, toolchains: [] });
-  await run("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, capabilities, created_at) VALUES ('pods', 'Pods', 'remote', 1, 2, 'k', ?, ?)", caps, at(0));
+  await run("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, capabilities, last_seen_at, created_at) VALUES ('pods', 'Pods', 'remote', 1, 2, 'k', ?, ?, ?)", caps, new Date().toISOString(), at(0));
   await run("INSERT INTO main.settings (key, value) VALUES ('build_feature:pr-builds:app', 'on')");
   // The workspace pool's claims: a freed slot re-checks them in repo and number order, so the line counts them.
   await run(waiting, 6, at(0), 5, "pod", "workspace:app", at(9), JSON.stringify({ pool: "workspace" }), at(9));

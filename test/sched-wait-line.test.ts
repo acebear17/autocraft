@@ -111,7 +111,7 @@ test("a build task's place counts only the queued tasks some environment would t
 
 test("the build room counts only environments that may run a PR build: not the warm producer, a confidential one or one holding the signing key", () => {
   const env = (o: Record<string, unknown>): EnvRecord =>
-    ({ id: "e", kind: "kubernetes", enabled: true, confidential: false, capabilities: {}, settings: {}, slots: 1, running: 0, ...o }) as unknown as EnvRecord;
+    ({ id: "e", kind: "kubernetes", enabled: true, online: true, confidential: false, capabilities: {}, settings: {}, slots: 1, running: 0, ...o }) as unknown as EnvRecord;
   const plain = env({ id: "plain", slots: 4, running: 1 });
   const confidential = env({ id: "conf", confidential: true, slots: 3, running: 3 });
   const signer = env({ id: "signer", kind: "worker", capabilities: { warmSigner: true }, slots: 2, running: 2 });
@@ -119,7 +119,8 @@ test("the build room counts only environments that may run a PR build: not the w
   const disabled = env({ id: "off", enabled: false, slots: 6, running: 0 });
   const paused = env({ id: "paused", pausedReason: "disk full", slots: 7, running: 0 });
   const unreported = env({ id: "new", capabilities: null, slots: 8, running: 0 });
-  const room = buildRoom([plain, confidential, signer, producer, disabled, paused, unreported])!;
+  const silent = env({ id: "silent", online: false, slots: 9, running: 0 });
+  const room = buildRoom([plain, confidential, signer, producer, disabled, paused, unreported, silent])!;
   assert.deepEqual(room, buildRoom([plain]), "only the environment that may run a PR build counts");
   assert.ok(room.running < room.slots, "busy slots no PR build can use do not hide free ones");
   assert.equal(buildRoom([confidential, signer]), null, "no environment that may run a PR build: no room");

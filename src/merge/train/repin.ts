@@ -202,8 +202,14 @@ export async function planRepin(git: BatchGit, car: { base: string; tip: string;
   return { targets, movers: [...moved].sort((a, b) => a - b), uncovered: [...uncovered].sort((a, b) => a - b) };
 }
 
+/**
+ * The target's crates are the names its lock command updates. A crate a [patch] entry names is left out: once setPin moves the
+ * patch's rev, the lockfile's entry no longer matches its source and `cargo update -p` refuses the name ("did not match any
+ * packages"), while the update re-resolves the patched crate on its new source anyway.
+ */
 function targetOf(reader: DepReader, upstream: string, slug: string, commit: string, pins: readonly DepPin[]): RepinTarget {
-  return { ecosystem: reader.ecosystem, upstream, slug, commit, crates: [...new Set(pins.flatMap((p) => p.crates))].sort() };
+  const patched = new Set(pins.flatMap((p) => p.patched ?? []));
+  return { ecosystem: reader.ecosystem, upstream, slug, commit, crates: [...new Set(pins.flatMap((p) => p.crates))].filter((c) => !patched.has(c)).sort() };
 }
 
 // ---- the repin commit -----------------------------------------------------------------

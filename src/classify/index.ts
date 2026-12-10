@@ -7,6 +7,7 @@ import { loadOpenNumbers } from "../data/mirror/index.ts";
 import { loadUsageByModel } from "../data/inference/index.ts";
 import { classifyRunInfo, countVerdicts, loadRunRows, runHasVerdicts, setClassifyRun } from "../data/triage/index.ts";
 import { loadItems, loadRefs, runHaiku, runJev } from "./run.ts";
+import { jevRateLimitedUntil, jevRateLimitLine } from "../agents/jev.ts";
 import { rng, shuffle } from "./sample.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
@@ -64,10 +65,15 @@ async function classify(args: string[]): Promise<void> {
   const db = await openDb();
   const items = await loadItems(db, loadRefs(need(f, "items")));
   const t0 = Date.now();
-  if (which === "jev") await runJev(db, runId, items);
+  let limited = 0;
+  if (which === "jev") limited = (await runJev(db, runId, items)).limited.length;
   else await runHaiku(db, runId, items);
   const n = await countVerdicts(db, { run: runId, classifier: which });
   console.log(`${which}: ${n}/${items.length} items classified in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+  if (limited) {
+    const until = await jevRateLimitedUntil(db);
+    console.log(`Jev rate-limited this run: ${limited} items got no answer${until === null ? "" : ` (${jevRateLimitLine(until)})`}; run the command again for them after the wait`);
+  }
 }
 
 /** Open PRs that have a reference label, plus open issues of the named repos, chosen with a fixed seed. */

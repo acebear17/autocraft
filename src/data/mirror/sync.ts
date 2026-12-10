@@ -19,7 +19,7 @@ const EMPTY_STATE: SyncState = {
   id: 1, org_high_water: null, full_sync_cursor: null, search_catchup_at: null, repos_refreshed_at: null, main_ci_polled_at: null, releases_polled_at: null,
   releases_offset: null, rate_remaining: null, rate_reset_at: null, points_last_run: null, full_points_last_run: null, author_ids_backfilled_at: null,
   author_ids_error: null, app_install_sweep_at: null, webhook_at: null, webhook_started_at: null, polled_at: null, poll_missed_at: null, poll_missed: null,
-  deliveries_checked_at: null,
+  deliveries_checked_at: null, deliveries_failed_at: null,
 };
 
 /** The one `sync_state` row; every field null before the first write. */
@@ -100,10 +100,11 @@ export const CHECK_EVENTS: readonly string[] = ["status", "check_suite"];
 /**
  * Queues re-reads. By default a ref that already has a request keeps it; with `replace` the later row of the call wins and
  * replaces the stored event and time (a webhook delivery), except that a CI event never replaces another event, so a request
- * someone waits for stays before the CI rows (loadSyncRequests), though behind those queued since. `first_at` is the request's
- * time on insert; a CI event replacing a CI row keeps the stored one (a row without one: its `requested_at`), so later CI
- * deliveries cannot restart the CI wait cap, until a read of the item removes the earlier requests (removeSyncRequests). Any other
- * replacement takes the incoming time.
+ * someone waits for stays before the CI rows (loadSyncRequests). `first_at` is the request's time on insert, and a replacement
+ * keeps the stored one (a row without one: its `requested_at`): the item keeps its place in line however often new deliveries
+ * for it arrive, and later CI deliveries cannot restart the CI wait cap, until a read of the item removes the earlier requests
+ * (removeSyncRequests, dropSyncRequestsReadBy). `requested_at` takes the incoming time, so a read sent before the latest delivery
+ * leaves the row queued.
  * One row per ref in a statement.
  */
 export async function queueSyncRequests(db: Db, rows: { repo: string; number: number; event: string; requestedAt: string }[], o: { replace?: boolean } = {}): Promise<void> {
@@ -114,22 +115,23 @@ export async function queueSyncRequests(db: Db, rows: { repo: string; number: nu
     if (o.replace || !one.has(k)) one.set(k, { repo: r.repo, number: r.number, event: r.event, requested_at: r.requestedAt, first_at: r.requestedAt });
   }
   const q = queryDb(db);
-  await retryRows(db, () => atomically(db, 2, async () => {
-    for (const part of kx.batches([...one.values()])) {
-      await q.run(q.k.insertInto("main.sync_requests").values(part)
-        .onConflict((oc) => o.replace
-          ? oc.columns(["repo", "number"]).doUpdateSet((eb) => ({
-            requested_at: eb.ref("excluded.requested_at"),
-            event: eb.case().when(eb.and([eb("main.sync_requests.event", "not in", [...CHECK_EVENTS]), eb("excluded.event", "in", [...CHECK_EVENTS])]))
-              .then(eb.ref("main.sync_requests.event")).else(eb.ref("excluded.event")).end(),
-            // CI over CI keeps the first CI time (a row from before the column: its request time); anything else starts it again.
-            first_at: eb.case().when(eb.and([eb("main.sync_requests.event", "in", [...CHECK_EVENTS]), eb("excluded.event", "in", [...CHECK_EVENTS])]))
-              .then(eb.fn.coalesce("main.sync_requests.first_at", "main.sync_requests.requested_at")).else(eb.ref("excluded.first_at")).end(),
-          }))
-          : oc.columns(["repo", "number"]).doNothing()));
-    }
-  }));
+  await retryRows(db, () => q.batch([...kx.batches([...one.values()]).map((part) => q.k.insertInto("main.sync_requests").values(part)
+    .onConflict((oc) => o.replace
+      ? oc.columns(["repo", "number"]).doUpdateSet((eb) => ({
+        requested_at: eb.ref("excluded.requested_at"),
+        event: eb.case().when(eb.and([eb("main.sync_requests.event", "not in", [...CHECK_EVENTS]), eb("excluded.event", "in", [...CHECK_EVENTS])]))
+          .then(eb.ref("main.sync_requests.event")).else(eb.ref("excluded.event")).end(),
+        // The first time stays (a row from before the column: its request time).
+        first_at: eb.fn.coalesce("main.sync_requests.first_at", "main.sync_requests.requested_at"),
+      }))
+      : oc.columns(["repo", "number"]).doNothing())), ...queuedNote(db)], { rows: true }));
 }
+
+/** The channel a queued sync request is announced on at its commit (Postgres; Db.listen): the re-read lane's readers listen on it. */
+export const SYNC_REQUESTS_CHANNEL = "sync_requests";
+
+/** The statement that announces queued requests on SYNC_REQUESTS_CHANNEL, sent with their insert; none on SQLite. */
+const queuedNote = (db: Db) => (db.dialect === "postgres" ? [queryDb(db).k.selectNoFrom((eb) => eb.fn<unknown>("pg_notify", [eb.val(SYNC_REQUESTS_CHANNEL), eb.val("")]).as("n"))] : []);
 
 /**
  * How long a CI request (CHECK_EVENTS) waits behind requests someone waits for, counted from when the item was first queued for CI
@@ -139,20 +141,28 @@ export async function queueSyncRequests(db: Db, rows: { repo: string; number: nu
 export const CI_WAIT_CAP_MS = 5 * 60_000;
 
 /**
- * Requests someone waits for and CI events (CHECK_EVENTS) first queued at least CI_WAIT_CAP_MS before `now` (default the current
- * time), oldest first (a CI event by its first CI time, `first_at`), then the newer CI events, oldest first; with `only: "person"`
- * the requests someone waits for only, never a CI event.
+ * Items the mirror does not have yet first (a newly opened issue or pull request, whatever event named it), then requests someone
+ * waits for and CI events (CHECK_EVENTS) first queued at least CI_WAIT_CAP_MS before `now` (default the current time), then the
+ * newer CI events, each oldest first by when the item was first queued (`first_at`); with `only: "person"` the requests someone
+ * waits for only, never a CI event.
  */
 export async function loadSyncRequests(db: Db, limit: number, o: { only?: "person"; now?: Date } = {}): Promise<SyncRequestRow[]> {
+  return await queryDb(db).all(syncRequestsQuery(db, limit, o));
+}
+
+/** loadSyncRequests' statement. */
+function syncRequestsQuery(db: Db, limit: number, o: { only?: "person"; now?: Date }) {
   const q = queryDb(db);
   // Stored times have no milliseconds (queueDelivery, requestReadsAfter), so the cutoff is compared as text in the same form.
   const cutoff = iso((o.now ?? new Date()).getTime() - CI_WAIT_CAP_MS);
   // A row from before `first_at` counts from its request time.
-  return await q.all(q.k.selectFrom("main.sync_requests").select(["repo", "number", "event", "requested_at", "first_at"])
-    .$if(o.only === "person", (b) => b.where("event", "not in", [...CHECK_EVENTS]))
-    .orderBy((eb) => eb.case().when(eb.and([eb("event", "in", [...CHECK_EVENTS]), eb(eb.fn.coalesce("first_at", "requested_at"), ">", cutoff)])).then(1).else(0).end())
-    .orderBy((eb) => eb.case().when("event", "in", [...CHECK_EVENTS]).then(eb.fn.coalesce("first_at", "requested_at")).else(eb.ref("requested_at")).end())
-    .orderBy("repo").orderBy("number").limit(Math.floor(limit)));
+  const since = (eb: any) => eb.fn.coalesce("s.first_at", "s.requested_at");
+  return q.k.selectFrom("main.sync_requests as s").select(["s.repo", "s.number", "s.event", "s.requested_at", "s.first_at"])
+    .$if(o.only === "person", (b) => b.where("s.event", "not in", [...CHECK_EVENTS]))
+    .orderBy((eb) => eb.case().when(eb.exists(eb.selectFrom("main.items as i").select(eb.lit(1).as("one")).whereRef("i.repo", "=", "s.repo").whereRef("i.number", "=", "s.number"))).then(1).else(0).end())
+    .orderBy((eb) => eb.case().when(eb.and([eb("s.event", "in", [...CHECK_EVENTS]), eb(since(eb), ">", cutoff)])).then(1).else(0).end())
+    .orderBy((eb) => since(eb))
+    .orderBy("s.repo").orderBy("s.number").limit(Math.floor(limit));
 }
 
 /**
@@ -163,15 +173,146 @@ export async function removeSyncRequests(db: Db, rows: { repo: string; number: n
   if (!rows.length) return;
   const q = queryDb(db);
   // Each request named with its time, so one queued again since stays: a row write.
-  const parts = kx.chunks(rows);
+  await retryRows(db, () => q.batch(kx.chunks(rows).flatMap((part) => removalOf(db, part)), { rows: true }));
+}
+
+/** removeSyncRequests' two statements for one chunk of requests. */
+function removalOf(db: Db, part: readonly { repo: string; number: number; requestedAt: string }[]) {
+  const q = queryDb(db);
+  return [
+    q.k.deleteFrom("main.sync_requests").where(kx.tupleIn(db, ["repo", "number", "requested_at"], part.map((r) => [r.repo, r.number, r.requestedAt]), ["text", "bigint", "text"])),
+    // What is left for these items was queued during the read: it must not go ahead of newer requests by a time from before it.
+    q.k.updateTable("main.sync_requests").set((eb) => ({ first_at: eb.ref("requested_at") }))
+      .where(kx.tupleIn(db, ["repo", "number"], part.map((r) => [r.repo, r.number]), ["text", "bigint"])),
+  ];
+}
+
+/**
+ * One step of a drain in one round trip: the requests `done` deleted as removeSyncRequests deletes them, then the next `limit`
+ * requests in loadSyncRequests' order. Without `done`, loadSyncRequests.
+ */
+export async function nextSyncRequests(db: Db, done: readonly { repo: string; number: number; requestedAt: string }[], limit: number, o: { only?: "person"; now?: Date } = {}): Promise<SyncRequestRow[]> {
+  if (!done.length) return await loadSyncRequests(db, limit, o);
+  const q = queryDb(db);
+  const removals = kx.chunks(done).flatMap((part) => removalOf(db, part));
+  const out = await retryRows(db, () => q.batch([...removals, syncRequestsQuery(db, limit, o)], { rows: true }));
+  return out[out.length - 1]!.rows as SyncRequestRow[];
+}
+
+/**
+ * Deletes the requests of `refs` queued before `readAt`: a read that started then (a poll's page, which stored the item with its
+ * comments) brought what they asked for. Both times are cut to whole seconds, so a request of the second the read started in
+ * stays: the read may have been sent before its delivery. A request that stays starts its CI wait at its own time (`first_at`),
+ * as in removeSyncRequests. Two statements per chunk of refs, a row write.
+ */
+export async function dropSyncRequestsReadBy(db: Db, refs: { repo: string; number: number }[], readAt: string): Promise<void> {
+  if (!refs.length) return;
+  const q = queryDb(db);
+  const parts = kx.chunks(refs);
   await retryRows(db, () => atomically(db, parts.length * 2, async () => {
     for (const part of parts) {
-      await q.run(q.k.deleteFrom("main.sync_requests").where(kx.tupleIn(db, ["repo", "number", "requested_at"], part.map((r) => [r.repo, r.number, r.requestedAt]), ["text", "bigint", "text"])));
-      // What is left for these items was queued during the read: it must not go ahead of newer requests by a time from before it.
+      const of = part.map((r) => [r.repo, r.number] as const);
+      await q.run(q.k.deleteFrom("main.sync_requests").where(kx.tupleIn(db, ["repo", "number"], of, ["text", "bigint"])).where("requested_at", "<", readAt));
       await q.run(q.k.updateTable("main.sync_requests").set((eb) => ({ first_at: eb.ref("requested_at") }))
-        .where(kx.tupleIn(db, ["repo", "number"], part.map((r) => [r.repo, r.number]), ["text", "bigint"])));
+        .where(kx.tupleIn(db, ["repo", "number"], of, ["text", "bigint"])));
     }
   }));
+}
+
+/**
+ * For each of `refs`: whether the mirror has the item, the GitHub update time it stores and whether a re-read of it is queued.
+ * One statement.
+ */
+export async function loadStoredUpdates(db: Db, refs: { repo: string; number: number }[]): Promise<Map<RefKey, StoredUpdate>> {
+  const out = new Map<RefKey, StoredUpdate>();
+  if (!refs.length) return out;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom(kx.refPairs(db, refs.map((r) => [r.repo, r.number] as const), "kk"))
+    .leftJoin("main.items as i", (j) => j.onRef("i.repo", "=", "kk.repo").onRef("i.number", "=", "kk.number"))
+    .leftJoin("main.sync_requests as s", (j) => j.onRef("s.repo", "=", "kk.repo").onRef("s.number", "=", "kk.number"))
+    .select(["kk.repo", "kk.number", "i.number as mirrored", "i.updated_at", "i.ci_state", "i.mergeable", "i.review_decision", "i.reactions_count", "i.maintainer_can_modify", "s.requested_at"]));
+  for (const r of rows) {
+    out.set(refKey(r.repo, Number(r.number)), {
+      mirrored: r.mirrored != null, updatedAt: r.updated_at ?? null, queued: r.requested_at != null,
+      volatile: { ci_state: r.ci_state ?? null, mergeable: r.mergeable ?? null, review_decision: r.review_decision ?? null },
+      reactions: r.reactions_count == null ? null : Number(r.reactions_count), maintainerCanModify: r.maintainer_can_modify == null ? null : Number(r.maintainer_can_modify),
+    });
+  }
+  return out;
+}
+
+/** The item columns GitHub changes without moving the item's update time (CI results, mergeable state, review decision). */
+export const VOLATILE_COLUMNS = ["ci_state", "mergeable", "review_decision"] as const;
+export type StoredUpdate = {
+  mirrored: boolean; updatedAt: string | null; queued: boolean; volatile: Record<(typeof VOLATILE_COLUMNS)[number], string | null>;
+  /** The stored `reactions_count` and, of a pull request read in full, `maintainer_can_modify`: columns GitHub may change without moving the update time. */
+  reactions: number | null; maintainerCanModify: number | null;
+};
+
+/**
+ * Records a read of `refs` that started at `readAt` and found each item as the mirror holds it: their read time moves forward
+ * (never back). One statement per batch of refs, a row write.
+ */
+export async function noteItemsRead(db: Db, refs: { repo: string; number: number }[], readAt: string): Promise<void> {
+  // One statement that names a key twice fails on Postgres (ON CONFLICT DO UPDATE affects a row once): one entry per ref.
+  const once = [...new Map(refs.map((r) => [refKey(r.repo, r.number), r])).values()];
+  if (!once.length) return;
+  const q = queryDb(db);
+  const parts = kx.batches(once);
+  await retryRows(db, () => atomically(db, parts.length, async () => {
+    for (const part of parts) {
+      await q.run(q.k.insertInto("main.item_reads").values(part.map((r) => ({ repo: r.repo, number: r.number, synced_at: readAt })))
+        .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => ({ synced_at: eb.ref("excluded.synced_at") }))
+          .where((eb) => eb("main.item_reads.synced_at", "<", eb.ref("excluded.synced_at")))));
+    }
+  }));
+}
+
+/**
+ * Queues a re-read (`event`, at `at`) of each of `refs` the mirror does not have and that has none queued yet. Returns the refs it
+ * queued. One read and one insert.
+ */
+export async function queueUnmirrored(db: Db, refs: { repo: string; number: number }[], event: string, at: string): Promise<RefKey[]> {
+  if (!refs.length) return [];
+  const known = await loadStoredUpdates(db, refs);
+  const missing = refs.filter((r) => { const k = known.get(refKey(r.repo, r.number)); return !k || (!k.mirrored && !k.queued); });
+  await queueSyncRequests(db, missing.map((r) => ({ repo: r.repo, number: r.number, event, requestedAt: at })));
+  return missing.map((r) => refKey(r.repo, r.number));
+}
+
+/**
+ * When the oldest of the requests a drain takes first was first queued (`first_at`, else its request time; loadSyncRequests): an item
+ * the mirror does not have yet, a request someone waits for, or a CI request first queued at least CI_WAIT_CAP_MS before `now`. Null
+ * when none is queued. With `after`, requests first queued at or before it are left out. One statement.
+ */
+export async function oldestSyncRequestAt(db: Db, now: Date, o: { after?: Date } = {}): Promise<string | null> {
+  const q = queryDb(db);
+  const cutoff = iso(now.getTime() - CI_WAIT_CAP_MS);
+  const since = (eb: any) => eb.fn.coalesce("s.first_at", "s.requested_at");
+  const row = await q.get(q.k.selectFrom("main.sync_requests as s").select((eb) => eb.fn.min<string | null>(since(eb)).as("at"))
+    .where((eb) => eb.or([
+      eb("s.event", "not in", [...CHECK_EVENTS]),
+      eb(since(eb), "<=", cutoff),
+      eb.not(eb.exists(eb.selectFrom("main.items as i").select(eb.lit(1).as("one")).whereRef("i.repo", "=", "s.repo").whereRef("i.number", "=", "s.number"))),
+    ]))
+    .$if(o.after !== undefined, (b) => b.where((eb) => eb(since(eb), ">", iso(o.after!.getTime())))));
+  return row?.at ?? null;
+}
+
+/** oldestSyncRequestAt, and whether any request is queued at all, whatever its time: a look at the re-read queue. One statement. */
+export async function syncQueue(db: Db, now: Date, o: { after?: Date } = {}): Promise<{ oldest: string | null; queued: boolean }> {
+  const q = queryDb(db);
+  const cutoff = iso(now.getTime() - CI_WAIT_CAP_MS);
+  const since = (eb: any) => eb.fn.coalesce("s.first_at", "s.requested_at");
+  const row = await q.get(q.k.selectFrom("main.sync_requests as s").select((eb) => [
+    eb.fn.min<string | null>(eb.case().when(eb.and([eb.or([
+      eb("s.event", "not in", [...CHECK_EVENTS]),
+      eb(since(eb), "<=", cutoff),
+      eb.not(eb.exists(eb.selectFrom("main.items as i").select(eb.lit(1).as("one")).whereRef("i.repo", "=", "s.repo").whereRef("i.number", "=", "s.number"))),
+    ]), ...(o.after ? [eb(since(eb), ">", iso(o.after.getTime()))] : [])])).then(since(eb)).else(null).end()).as("at"),
+    eb.fn.countAll<number>().as("n"),
+  ]));
+  return { oldest: row?.at ?? null, queued: Number(row?.n ?? 0) > 0 };
 }
 
 /** Whether any request is queued, or with `of` one for that item. */
@@ -205,14 +346,10 @@ export async function requestReadsAfter(db: Db, wants: { ref: RefKey; after: str
   if (stale.length) {
     const at = now.replace(/\.\d+Z$/, "Z");
     const rows = stale.map((ref) => ({ repo: ref.slice(0, ref.lastIndexOf("#")), number: Number(ref.slice(ref.lastIndexOf("#") + 1)), event: "issue_comment", requested_at: at }));
-    await retryRows(db, () => atomically(db, 2, async () => {
-      for (const part of kx.batches(rows)) {
-        // A queued CI row becomes a person's row, so the read someone asked for is not left behind the CI rows; its time stays.
-        await q.run(q.k.insertInto("main.sync_requests").values(part).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => ({
-          event: eb.case().when("main.sync_requests.event", "in", [...CHECK_EVENTS]).then(eb.ref("excluded.event")).else(eb.ref("main.sync_requests.event")).end(),
-        }))));
-      }
-    }));
+    // A queued CI row becomes a person's row, so the read someone asked for is not left behind the CI rows; its time stays.
+    await retryRows(db, () => q.batch([...kx.batches(rows).map((part) => q.k.insertInto("main.sync_requests").values(part).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => ({
+      event: eb.case().when("main.sync_requests.event", "in", [...CHECK_EVENTS]).then(eb.ref("excluded.event")).else(eb.ref("main.sync_requests.event")).end(),
+    })))), ...queuedNote(db)], { rows: true }));
   }
   return { stale, asked: ask };
 }

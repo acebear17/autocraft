@@ -112,12 +112,12 @@ export async function loadRunnerHealth(db: Db, now: number, th: HealthThresholds
     q.get(q.k.selectFrom("main.remote_calls").select((eb) => eb.fn.max<number | null>("leased_at").as("at"))),
     q.get(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.remote_helpers as h", "h.token_id", "t.id")
       .select((eb) => [eb.fn.countAll<number>().as("n"), eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(manualOnlyExpr(eb, "t.login")).then(1).else(0).end()), eb.lit(0)).as("manual")])
-      .where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString()).where("h.readiness", "=", "ready").where("h.reported_at", ">=", now - STATUS_FRESH_MS)),
+      .where("t.kind", "=", "runner").where("t.restricted", "=", 0).where("t.expires_at", ">", new Date(now).toISOString()).where("h.readiness", "=", "ready").where("h.reported_at", ">=", now - STATUS_FRESH_MS)),
     q.all(q.k.selectFrom("main.remote_no_taker").select(["repo", "since"]).where("since", "<=", now - th.noTakerMs).orderBy("repo")),
     loadTrackedRepos(db),
     q.all(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.access as a", "a.login", "t.login")
       .leftJoin("main.user_settings as us", (j) => j.onRef("us.login", "=", "t.login").on("us.key", "=", "interactive_slots"))
-      .select(["t.login", "us.value as slots"]).where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString()).where("a.role", "=", "operator").orderBy("t.id")),
+      .select(["t.login", "us.value as slots"]).where("t.kind", "=", "runner").where("t.restricted", "=", 0).where("t.expires_at", ">", new Date(now).toISOString()).where("a.role", "=", "operator").orderBy("t.id")),
   ]));
   const row = counts as Record<string, unknown>;
   const bucket = (name: string): { n: number; oldestMs: number | null } => ({ n: Number(row[`${name}_n`] ?? 0), oldestMs: row[`${name}_oldest`] == null ? null : Number(row[`${name}_oldest`]) });

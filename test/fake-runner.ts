@@ -32,8 +32,11 @@ export async function reportingTaskRunner(db: Db, login = "fake-runner", slots =
   return id;
 }
 
-/** Starts a runner for `login` (by default an operator, so any call fits it) and returns its handle. */
-export async function fakeTaskRunner(db: Db, answer: (call: FakeCall, beat: (progress: string) => Promise<void>) => FakeReply | Promise<FakeReply>, login = "fake-runner", role: "operator" | "maintainer" = "operator"): Promise<FakeRunner> {
+/**
+ * Starts a runner for `login` (by default an operator, so any call fits it) and returns its handle. `helperVersion`: the Task
+ * Runner version it claims with (default 1.2.0; workspace calls need WORKSPACE_HELPER or newer).
+ */
+export async function fakeTaskRunner(db: Db, answer: (call: FakeCall, beat: (progress: string) => Promise<void>) => FakeReply | Promise<FakeReply>, login = "fake-runner", role: "operator" | "maintainer" = "operator", o: { helperVersion?: string } = {}): Promise<FakeRunner> {
   allocation.pollMs = Math.min(allocation.pollMs, 10);
   const caller: Caller = { tokenId: await reportingTaskRunner(db, login, 4, role), login, role };
   const calls: FakeCall[] = [];
@@ -43,7 +46,7 @@ export async function fakeTaskRunner(db: Db, answer: (call: FakeCall, beat: (pro
   const loop = (async () => {
     while (!stopped) {
       try {
-        const r = await claimCall(db, caller, { requestId: `fake-claim-${login}-${String(++n).padStart(6, "0")}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1.323", tiers: MODEL_OF_TIER, sessions }, async () => true);
+        const r = await claimCall(db, caller, { requestId: `fake-claim-${login}-${String(++n).padStart(6, "0")}`, protocol: PROTOCOL_VERSION, helperVersion: o.helperVersion ?? "1.2.0", harness: "claude", harnessVersion: "2.1.323", tiers: MODEL_OF_TIER, sessions }, async () => true);
         const b = r.lease ? await bundleOf(db, r.lease.secret) : null;
         if (!r.lease || !b) { await new Promise((res) => setTimeout(res, 5)); continue; }
         calls.push(b);

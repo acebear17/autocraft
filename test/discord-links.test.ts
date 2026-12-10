@@ -39,7 +39,7 @@ describe("link codes", () => {
     assert.equal(await loginOf(db, keys, "77"), null);
     const stored = JSON.stringify([await db.all(db.k.selectFrom("discord_links").select(cols("discord_links"))), await db.all(db.k.selectFrom("discord_link_codes").select(cols("discord_link_codes")))]);
     assert.ok(!stored.includes("1234") && !stored.includes(code) && !stored.includes(second), "neither the Discord user id nor a code is stored");
-    assert.equal(await forgetLink(db, keys, "1234"), 1);
+    assert.equal((await forgetLink(db, keys, "1234")).links, 1);
     assert.equal(await loginOf(db, keys, "1234"), null);
   });
 });

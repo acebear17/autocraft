@@ -14,7 +14,8 @@
 #   AUTOCRAFT_DEPLOY_SHA       the commit to deploy (deploy/post-receive passes the pushed one;
 #                              default: the branch's commit when the hook starts)
 #   AUTOCRAFT_UNITS            systemd units restarted after the build
-#                              (default "autocraft-dashboard autocraft-runner"; empty for none).
+#                              (default "autocraft-dashboard autocraft-runner autocraft-periodic";
+#                              empty for none). A unit that is not installed is skipped with a notice.
 #                              Not restarted while the database file does not exist yet.
 #   AUTOCRAFT_RUNNER_UNIT      the unit that runs the pipeline (default autocraft-runner). It is
 #                              restarted only when the code it runs changed since its release
@@ -26,13 +27,14 @@
 #                              is updated to this commit once the worker has no running tasks
 #   AUTOCRAFT_HEALTH_URL       URL polled after the restart (default: http://$AUTOCRAFT_LISTEN/)
 #
-# Order: snapshot the database, stop the sync timer, build the new release beside
-# the running one, switch the `app` symlink, restart, start the timer. A failure
+# Order: snapshot the database, stop the sync timer if one is set, build the new release
+# beside the running one, switch the `app` symlink, restart, start the timer. A failure
 # before the switch leaves the previous release running on an unmigrated database.
 # After a failed deploy, pushing again does nothing (the branch already moved);
 # redeploy by running the bare repo's hook by hand (printed on failure).
 #
-#   AUTOCRAFT_TIMER            sync timer paused during the deploy (default autocraft-sync.timer)
+#   AUTOCRAFT_TIMER            sync timer paused during the deploy (default none: the sync runs in
+#                              autocraft-periodic, restarted with the other units)
 #   AUTOCRAFT_KEEP_RELEASES    releases kept besides the current one (default 2)
 set -euo pipefail
 
@@ -42,7 +44,7 @@ ROOT="${AUTOCRAFT_ROOT:-$(dirname "$GIT_DIR")}"
 BRANCH="${AUTOCRAFT_BRANCH:-main}"
 ENV_FILE="${AUTOCRAFT_ENV_FILE:-$ROOT/config/autocraft.env}"
 SUDO="${AUTOCRAFT_SUDO:-sudo -n}"
-TIMER="${AUTOCRAFT_TIMER-autocraft-sync.timer}"
+TIMER="${AUTOCRAFT_TIMER-}"
 SYNC_UNIT="${TIMER%.timer}.service"
 
 export HOME="${HOME:-$ROOT}"
@@ -163,7 +165,7 @@ echo "-> Switching app to ${sha:0:12}..."
 ln -sfn "releases/$sha" "$ROOT/app.new"
 mv -T "$ROOT/app.new" "$ROOT/app"
 
-units="${AUTOCRAFT_UNITS-autocraft-dashboard autocraft-runner}"
+units="${AUTOCRAFT_UNITS-autocraft-dashboard autocraft-runner autocraft-periodic}"
 if [ -n "$units" ] && [ -n "${AUTOCRAFT_DB:-}" ] && [ ! -f "$AUTOCRAFT_DB" ]; then
 	echo "-> No database at $AUTOCRAFT_DB yet; built, not restarting."
 	units=""
@@ -171,6 +173,19 @@ fi
 if [ -n "$units" ] && [ "$runner_changed" = no ]; then
 	echo "-> The runner's code is unchanged since ${runner_sha:0:12}; it keeps running that release."
 	units="$(printf '%s\n' $units | { grep -vx "$runner_unit" || true; } | tr '\n' ' ' | sed 's/ *$//')"
+fi
+if [ -n "$units" ]; then
+	# A unit this release introduces (autocraft-periodic) does not exist on an install that predates it: restarting it
+	# would fail the deploy after the switch. Skip it until the operator installs it (docs/operations.md, Upgrading).
+	present=""
+	for u in $units; do
+		if systemctl cat "$u.service" >/dev/null 2>&1; then
+			present="${present:+$present }$u"
+		else
+			echo "-> $u.service is not installed; not restarting it." >&2
+		fi
+	done
+	units="$present"
 fi
 if [ -n "$units" ]; then
 	echo "-> Restarting: $units"

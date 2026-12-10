@@ -13,7 +13,7 @@ mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mcp-tokens-")), "t.db"));
 
 const env = (canAnswer: boolean, credential: McpEnv["credential"] = "connector"): McpEnv => ({
-  db, baseUrl: null, credential, canAnswer, expensive: () => 0,
+  db, baseUrl: null, credential, canAnswer, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login: "mia", role: "maintainer", canWrite: async () => true, canRead: async () => true }) as never,
 });
 const call = (e: McpEnv, name: string, args: unknown) => handleMcp(e, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) as Promise<{ result: { isError?: boolean; content: { text: string }[] } }>;

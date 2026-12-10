@@ -12,14 +12,13 @@ import { enqueueJobs, loadLastJobPerStep, loadLiveJobs, loadSweepVersion, saveSw
 import { SWEEP_EVERY_MS } from "../item/sweep.ts";
 import { CI_READ_MS } from "../item/ci-poll.ts";
 import { ESTIMATES_EVERY_MS } from "../sched/estimates.ts";
-import { coreOn, effectsWork, itemWork, mergeWork, statusDue, taskWork } from "./core-steps.ts";
+import { coreOn, effectsWork, itemWork, MERGE_JOBS_AT_ONCE, mergeWork, statusDue, taskWork } from "./core-steps.ts";
+export { QUEUE_POLL_MS } from "./core-steps.ts";
 import { codeVersion } from "./core-health.ts";
 import { APPROVED_LANE } from "./steps.ts";
 
 /** Who the core's jobs are requested by: not the autopilot, so they run while the pipeline switch is off. */
 export const CORE_USER = "core";
-/** Least time between two merge jobs that only poll the merge queues. */
-export const QUEUE_POLL_MS = 60_000;
 /** Least time between two merge jobs that only read CI (src/item/ci-poll.ts). */
 export { CI_READ_MS };
 
@@ -38,9 +37,12 @@ export async function scheduleCore(db: Db, nowMs: number = Date.now(), version?:
   const job = (step: string, params: Record<string, unknown> = {}, repo: string | null = null) => jobs.push({ step, params, repo, by: CORE_USER });
 
   if (!has("item") && (await itemWork(db, now))) job("item");
-  if (!has("merge")) {
-    const since = ago("merge");
-    if (await mergeWork(db, now, { queues: since >= QUEUE_POLL_MS, ci: since >= CI_READ_MS })) job("merge");
+  // Merge jobs run side by side, each claiming due lanes: a further one is queued while none waits to start and fewer than
+  // MERGE_JOBS_AT_ONCE run, so lanes that come due while a slow pass runs do not wait for it. A lane is due on its own clock;
+  // only a job for the CI read alone waits CI_READ_MS after the last merge job.
+  const merges = live.filter((j) => j.step === "merge");
+  if (merges.length < MERGE_JOBS_AT_ONCE && !merges.some((j) => j.state !== "running")) {
+    if (await mergeWork(db, now, { queues: true, ci: !merges.length && ago("merge") >= CI_READ_MS })) job("merge");
   }
   if (!has("effects") && (await effectsWork(db, now))) job("effects");
   if (!has("status") && await statusDue(db, nowMs, last.get("status"))) job("status");

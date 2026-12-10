@@ -15,6 +15,21 @@ export type DiscordAttachment = { id: string; filename: string; url: string; con
 
 export type DiscordUser = { id: string; username?: string; global_name?: string | null };
 
+/** An option of a command: a subcommand group (type 2) holds subcommands (type 1), which hold the values. */
+export type InteractionOption = { name: string; type: number; value?: unknown; focused?: boolean; options?: InteractionOption[] };
+
+/**
+ * The key of an invoked command ("autocraft runner connect" for a subcommand of a group, "autocraft search" for a subcommand) and
+ * the options its handler reads.
+ */
+function invoked(i: Interaction): { key: string; sub: InteractionOption | undefined; opts: InteractionOption[] } {
+  const group = i.data?.options?.find((o) => o.type === 2);
+  const sub = (group?.options ?? i.data?.options)?.find((o) => o.type === 1);
+  const name = i.data?.name ?? "";
+  const key = group && sub ? `${name} ${group.name} ${sub.name}` : sub ? `${name} ${sub.name}` : name;
+  return { key, sub, opts: sub?.options ?? i.data?.options ?? [] };
+}
+
 export type Interaction = {
   id: string; token: string; type: number; application_id?: string; guild_id?: string; channel_id?: string;
   member?: { nick?: string | null; user?: DiscordUser; roles?: string[] }; user?: DiscordUser;
@@ -22,7 +37,7 @@ export type Interaction = {
     name?: string; type?: number; custom_id?: string; target_id?: string;
     values?: string[];
     components?: ModalComponent[];
-    options?: { name: string; type: number; value?: unknown; focused?: boolean; options?: { name: string; type: number; value?: unknown; focused?: boolean }[] }[];
+    options?: InteractionOption[];
     resolved?: { messages?: Record<string, { content?: string; message_snapshots?: { message?: { content?: string } }[] }>; attachments?: Record<string, DiscordAttachment> };
   };
 };
@@ -111,6 +126,11 @@ export class Interactions {
     this.#completers.set(key, choices);
   }
 
+  /** The keys of the registered commands (as `command` takes them) and the custom_id prefixes of the registered components. */
+  registered(): { commands: string[]; components: string[] } {
+    return { commands: [...this.#commands.keys()], components: [...this.#components.keys()] };
+  }
+
   /** Adds a handler for the buttons and submitted modals whose custom_id is `prefix` or starts with `prefix:`. */
   component(prefix: string, handler: Handler, opts: EntryOpts = {}): void {
     this.#components.set(prefix, { handler, ephemeral: opts.ephemeral ?? true, immediate: opts.immediate ?? false });
@@ -146,19 +166,17 @@ export class Interactions {
       return this.#components.get(id.split(":")[0]!);
     }
     if (i.type !== COMMAND) return undefined;
-    const sub = i.data?.options?.find((o) => o.type === 1);
+    const { key, sub } = invoked(i);
     // A subcommand with an `action` choice (autocraft account) is registered per action: "autocraft account link".
     const action = sub?.options?.find((o) => o.name === "action")?.value;
-    const key = sub ? `${i.data?.name} ${sub.name}` : (i.data?.name ?? "");
     return (typeof action === "string" ? this.#commands.get(`${key} ${action}`) : undefined) ?? this.#commands.get(key);
   }
 
   async #complete(i: Interaction): Promise<void> {
-    const sub = i.data?.options?.find((o) => o.type === 1);
-    const find = this.#completers.get(sub ? `${i.data?.name} ${sub.name}` : (i.data?.name ?? ""));
+    const { key, opts } = invoked(i);
+    const find = this.#completers.get(key);
     if (!find) return;
     try {
-      const opts = sub?.options ?? i.data?.options ?? [];
       const call = { interaction: i, userId: i.member?.user?.id ?? i.user?.id ?? null, userName: null, option: () => undefined, targetText: () => undefined, edit: async () => {}, fields: () => ({}), files: () => ({}), values: () => [], ack: async () => {}, showModal: async () => {}, reply: async () => {}, defer: async () => {},
         focused: () => { const o = opts.find((x) => x.focused); return o ? { name: o.name, value: typeof o.value === "string" ? o.value : "" } : undefined; } } as Call;
       await this.#rest.interactionCallback(i.id, i.token, 8, { choices: (await find(call)).slice(0, 25) });
@@ -185,8 +203,7 @@ export class Interactions {
         await this.#rest.interactionCallback(i.id, i.token, 5, { ephemeral: entry.ephemeral });
         answered = true;
       }
-      const sub = i.data?.options?.find((o) => o.type === 1);
-      const opts = sub?.options ?? i.data?.options ?? [];
+      const { opts } = invoked(i);
       const call: Call = {
         interaction: i,
         userId: i.member?.user?.id ?? i.user?.id ?? null,

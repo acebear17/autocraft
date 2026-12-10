@@ -9,8 +9,9 @@ import { ghCheckRun, httpStatus, type Writer } from "../github/write.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/exec.ts";
 import { rateLimited } from "../github/unsent.ts";
 import { REPO_SETTINGS, listSettings, loadTrackedRepos, saveSettings, setting, settingKey } from "../data/control/index.ts";
-import { anyOpenMergeCheck, clearMergeCheckUnseen, landedCarTips, loadMergeCheck, mergeCheckCandidates, mergeCheckDueRepos, saveMergeCheck, touchMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
-import { enqueue } from "../effects/outbox.ts";
+import { anyOpenMergeCheck, clearMergeCheckUnseen, landedCarTips, loadMergeCheck, loadMergeChecks, mergeCheckCandidates, mergeLaneHeld, mergeCheckDueRepos, saveMergeCheck, touchMergeCheck, saveMergeCheckDenied, type MergeCheckCandidate, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
+import { recordWithSettle } from "../github/write.ts";
+import { enqueue, type OutboxBatch } from "../effects/outbox.ts";
 import { pendingEffects } from "../data/effects/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
 import { loadHeldLeaseKeys } from "../data/jobs/index.ts";
@@ -166,7 +167,7 @@ const same = (row: MergeCheckRow | null, want: WantedCheck): boolean => !!row &&
  * Writes `want` over `prev`: an update of the run while it is in progress at the same commit, else a new run (a completed run is
  * not reopened). Saves the row; GitHub's refusal of the app marks the instance (health check `merge-check`).
  */
-async function send(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, action: string, prev: MergeCheckRow | null, want: WantedCheck & { repo: string; number: number }, details: Record<string, unknown>): Promise<true | { ok: false; denied: boolean; reason: string }> {
+async function send(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, action: string, prev: MergeCheckRow | null, want: WantedCheck & { repo: string; number: number }, details: Record<string, unknown>, withSettle = false): Promise<true | { ok: false; denied: boolean; reason: string }> {
   const update = prev && prev.head === want.head && prev.status === "in_progress" && prev.checkId ? prev.checkId : null;
   const r = await ghCheckRun(w, g, exec, action, {
     repo: want.repo, number: want.number, head: want.head, name: MERGE_CHECK_NAME,
@@ -179,7 +180,9 @@ async function send(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: 
     if (denied) await saveMergeCheckDenied(db, at);
     return { ok: false, denied, reason: denied ? DENIED_REASON : clip(r.stderr || r.stdout || `exit code ${r.code}`, 300) };
   }
-  await saveMergeCheck(db, { repo: want.repo, number: want.number, head: want.head, checkId: r.checkRunId, status: want.status, text: want.text, final: want.final, updatedAt: at });
+  const save = (): Promise<void> => saveMergeCheck(db, { repo: want.repo, number: want.number, head: want.head, checkId: r.checkRunId, status: want.status, text: want.text, final: want.final, updatedAt: at });
+  if (withSettle) await recordWithSettle(save);
+  else await save();
   return true;
 }
 
@@ -284,6 +287,26 @@ async function flagsOf(db: Db, e: MergeCheckEffect): Promise<{ final: boolean; p
   };
 }
 
+/**
+ * What the outbox round's merge-check writes read alike (OutboxBatch.memo), once for the round: each item's candidate row and its
+ * check as posted, in one statement. Only for an item the round sends one check of; an item with more than one reads its own
+ * before each, as each write sees the check the one before it stored. Null outside a round. The round is short (a page of due
+ * rows), and a write it sends over a row that moved meanwhile is corrected by the next queue pass, as one sent over a row that
+ * moved during the write. An in-progress write reads the check as posted afresh (writeMergeCheck): one sent over a landing's
+ * success could make the landing's push refused, which no later pass corrects.
+ */
+function roundReads(db: Db, batch: OutboxBatch | undefined, item: ItemKey): Promise<{ cands: Map<string, MergeCheckCandidate>; rows: Map<string, MergeCheckRow> }> | null {
+  if (!batch) return null;
+  const counts = new Map<string, number>();
+  for (const r of batch.rows) if (r.effect.kind === "merge-check") counts.set(itemId(r.effect.item), (counts.get(itemId(r.effect.item)) ?? 0) + 1);
+  if (counts.get(itemId(item)) !== 1) return null;
+  return batch.memo("merge-check:rows", async () => {
+    const items = [...new Map(batch.rows.filter((r) => r.effect.kind === "merge-check" && counts.get(itemId(r.effect.item)) === 1).map((r) => [itemId(r.effect.item), r.effect.item])).values()];
+    const [cands, rows] = await db.together(() => Promise.all([mergeCheckCandidates(db, [...new Set(items.map((i) => i.repo))], { items }), loadMergeChecks(db, items)]));
+    return { cands: new Map(cands.map((c) => [itemId(c.item), c])), rows };
+  });
+}
+
 /** Why a queued write is not sent over the check as posted, or null to send it. */
 function staleBy(prev: MergeCheckRow | null, e: MergeCheckEffect, queuedAt: string): string | null {
   const want = { head: e.head, status: e.status, text: e.text, final: false };
@@ -310,16 +333,19 @@ function staleBy(prev: MergeCheckRow | null, e: MergeCheckEffect, queuedAt: stri
  * item that left the queue or moved to another head, under a grant no switch holds, unless the mirror shows the PR merged or the
  * commit is the tip of a car recorded landed.
  */
-export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date } = {}): Promise<{ posted: boolean; skipped?: string }> {
+export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date; batch?: OutboxBatch } = {}): Promise<{ posted: boolean; skipped?: string }> {
   const { repo, number } = e.item;
-  const { on, dry } = await checkRepos(db);
+  const { on, dry } = await (o.batch ? o.batch.memo("merge-check:repos", () => checkRepos(db)) : checkRepos(db));
   if (dry.has(repo)) return { posted: false, skipped: "the merge queue of this repository runs dry" };
+  const shared = roundReads(db, o.batch, e.item);
   let prev: MergeCheckRow | null;
   let takesBack = false;
   if (e.status === "in_progress") {
     // The candidate is an item still approved and in the queue, or with an open check: with neither, the item left before the first write.
-    const [now] = await mergeCheckCandidates(db, [repo], { items: [e.item] });
-    prev = now?.row ?? null;
+    const [now] = shared ? [(await shared).cands.get(itemId(e.item))] : await mergeCheckCandidates(db, [repo], { items: [e.item] });
+    // The check as posted is read afresh, not from the round's read: a landing may have posted its success since, which an
+    // in_progress run written over it would take back while the landing's push needs it.
+    prev = shared ? await loadMergeCheck(db, repo, number) : now?.row ?? null;
     takesBack = !!prev && !prev.final && prev.status === "success" && prev.head === e.head;
     if (!takesBack) {
       if (!on.has(repo)) return { posted: false, skipped: "the check is off for this repository" };
@@ -329,13 +355,14 @@ export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRo
       // It may have landed since the write was queued: the success stands then.
       return { posted: false, skipped: "the commit of this success landed" };
     }
-  } else prev = await loadMergeCheck(db, repo, number);
+  } else prev = shared ? (await shared).rows.get(itemId(e.item)) ?? null : await loadMergeCheck(db, repo, number);
   const skipped = staleBy(prev, e, row.createdAt);
   if (skipped) return { posted: false, skipped };
-  // The success a landing posted on the item's head stays while a merge pass holds the repo's queue: the landing puts the check back
+  // The success a landing posted on the item's head stays while a merge pass holds the repo's queue (its merge lane, or the work
+  // lease of a pass run outside the lanes): the landing puts the check back
   // in progress itself (reopenMergeCheck) when its push does not go through, and an in_progress run written here could make a
   // ruleset that requires the check refuse that push.
-  if (prev && !prev.final && prev.status === "success" && prev.head === e.head && e.status === "in_progress" && (await loadHeldLeaseKeys(db)).has(queueLease(repo))) {
+  if (prev && !prev.final && prev.status === "success" && prev.head === e.head && e.status === "in_progress" && (await mergePassHolds(db, repo))) {
     return { posted: false, skipped: "a merge pass is landing in this repository" };
   }
   const { final, person } = await flagsOf(db, e);
@@ -343,11 +370,13 @@ export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRo
   // A status write, like the status comment: a refusal is thrown, so the outbox retries it instead of dropping the write.
   // Taking back AutoCraft's own success is cleanup instead, which no switch holds.
   const g = takesBack
-    ? await guardRepo(db, repo, "close-own", "pipeline")
-    : await guardRepo(db, repo, "status", "pipeline", undefined, { members: [{ ok: person }] });
+    ? await guardRepo(db, repo, "close-own", "pipeline", undefined, { ...(o.batch?.reads && { reads: o.batch.reads }) })
+    : await guardRepo(db, repo, "status", "pipeline", undefined, { members: [{ ok: person }], ...(o.batch?.reads && { reads: o.batch.reads }) });
   if ("refused" in g) throw new Error(g.refused);
   const w: Writer = { db, login: ACTOR, ...(o.mint ? { mint: o.mint } : {}), ...(o.now ? { now: () => o.now!().getTime() } : {}) };
-  const r = await send(db, w, g, o.exec ?? realExec, "merge-check-update", prev, { head: e.head, status: e.status, text: e.text, final, repo, number }, { run: `effect:${row.id}` });
+  // The check as posted is stored with the effect's settle (recordWithSettle); a success taken back is stored at once, as
+  // noteTakenBack reads it.
+  const r = await send(db, w, g, o.exec ?? realExec, "merge-check-update", prev, { head: e.head, status: e.status, text: e.text, final, repo, number }, { run: `effect:${row.id}` }, !takesBack);
   if (r !== true) throw new Error(r.reason);
   if (takesBack) await noteTakenBack(db, (o.now?.() ?? new Date()).toISOString(), e.item);
   return { posted: true };
@@ -375,3 +404,9 @@ export const commands = {
     },
   },
 };
+
+/** Whether a merge pass holds `repo`'s queue now: its merge lane is held, or a pass outside the lanes holds the repo's work lease. */
+async function mergePassHolds(db: Db, repo: string): Promise<boolean> {
+  const [lane, keys] = await db.together(() => Promise.all([mergeLaneHeld(db, repo, new Date().toISOString()), loadHeldLeaseKeys(db)]));
+  return lane || keys.has(queueLease(repo));
+}

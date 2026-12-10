@@ -71,8 +71,8 @@ export type PrioritizeResult = { due: number; sent: number; jev: number; haiku: 
 /** Rates one chunk: Jev (skipped for the items in `given`, answered in another request), Haiku where it is unsure, then saves. */
 async function rateChunk(db: Db, all: Due[], res: PrioritizeResult, log: (line: string) => void, given?: ReadonlyMap<string, JevImpact>): Promise<void> {
   const t = await runTiered(db, PRIORITY, all, given ? { given } : {});
-  // An item whose Haiku batch no Task Runner could take is left for a later pass, unsaved.
-  const chunk = all.filter((x) => !t.skipped.has(refOf(x)));
+  // An item whose Haiku batch no Task Runner could take, or that Jev's rate-limit wait held, is left for a later pass, unsaved and not counted as sent.
+  const chunk = all.filter((x) => !t.skipped.has(refOf(x)) && !t.held.has(refOf(x)));
   res.sent += chunk.length;
   const verdicts = new Map<string, Verdict>();
   for (const item of chunk) {

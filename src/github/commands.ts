@@ -12,15 +12,17 @@
 // most one "link your account" answer a week, and only when GitHub reports write access on the repo, so a stranger cannot make the
 // app write. Answers go through write.ts.
 import { actorOf, type AccessRow } from "../data/access/index.ts";
-import { hasSyncRequests, loadItems, loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
+import { loadItemRows } from "../data/item/index.ts";
+import { hasSyncRequests, loadItemReads, loadItems, loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
 import { sendRequest } from "./commands-request.ts";
-import { loadCommandWork, loadNudges, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
+import { loadCommandWork, loadNudges, oldestQueuedCommandAt, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
 import { guardRepo } from "./guard.ts";
 import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { exec as defaultExec, type Exec } from "./git.ts";
-import type { Querier } from "../mirror.ts";
+import { SYNC_RESERVE, backgroundWritesApplied, type Querier } from "../mirror.ts";
+import { readItemNow, type ItemReadNow } from "./item-read.ts";
 import { LOGIN } from "../access.ts";
 import { ownedBy, ownerOf, slugOf } from "../owners.ts";
 import { appPermission, type AppPermission } from "../remote/permission.ts";
@@ -36,6 +38,7 @@ import { commentLines } from "./comment-lines.ts";
 import { parseComment } from "../commands/parse.ts";
 import type { ItemRef, Parsed } from "../commands/parsed.ts";
 import type { Db } from "../db/index.ts";
+import { noteUnits } from "../db/path-meter.ts";
 
 /** A command not carried out before this long has passed is dropped (the runner was down, or GitHub could not be read). */
 const EXPIRE_MS = 3600_000;
@@ -108,6 +111,8 @@ export type CommandDeps = {
   comment?: (repo: string, id: number) => Promise<CommentNow>;
   /** Reads a PR's head and its changes since a time (default: `prSince`). Null: no such PR. Throws when GitHub cannot be read. */
   pr?: (q: Querier, repo: string, number: number, since: string) => Promise<PrNow | null>;
+  /** Reads the command's item from GitHub now and writes it to the mirror (default: `readItemNow` with `querier`, keeping SYNC_RESERVE). */
+  readNow?: (r: { repo: string; number: number }) => Promise<ItemReadNow>;
   /** The app's slug the comment is parsed again with (default: the app's). */
   slug?: string | null;
   /** Replaces the installation-token minter of the app identity (tests). */
@@ -354,7 +359,22 @@ function addressedText(body: string, names: readonly string[]): string {
 }
 
 /**
- * True while the PR has no read from GitHub since the comment: the webhook's re-read, or the poll after a failed one. A request row
+ * Whether the item has no read that started after the command arrived (requestReadsAfter's rule, without queueing a read). One
+ * read of item_reads.
+ */
+async function readBefore(db: Db, r: Row): Promise<boolean> {
+  const read = (await loadItemReads(db, [{ repo: r.repo, number: r.number }])).get(refOf(r));
+  return !read || Date.parse(read) <= Date.parse(r.requested_at);
+}
+
+/**
+ * The time from which a read counts as after the command's arrival: the next whole second. `synced_at` is cut to the second, so a
+ * read in the second the command arrived in reads as one before it.
+ */
+const readsAfterFrom = (r: Row): number => Math.floor(Date.parse(r.requested_at) / 1000) * 1000 + 1000;
+
+/**
+ * True while the PR has no read from GitHub since the comment: the command loop's own read, the webhook's re-read, or the poll after a failed one. A request row
  * that is gone proves nothing, since a failed re-read drops it too. The read must have started strictly after the comment
  * (`synced_at` is cut to the second, so one in the same instant may have started before it). A stale PR with no read queued gets
  * one, at most once a minute (tried_at), so the command does not wait for a poll that may never read it again.
@@ -367,8 +387,14 @@ async function waitsForRead(db: Db, r: Row, now: Date): Promise<boolean> {
   return true;
 }
 
-/** Whether the mirror has a copy of the command's item. */
-const inMirror = async (db: Db, r: Row): Promise<boolean> => (await loadItems(db, [{ repo: r.repo, number: r.number }], "ref")).size > 0;
+/**
+ * Whether the mirror has a copy of the command's item and the item core has applied it (its row exists): the periodic process's
+ * drain commits an item's row first and the core applies its events after, so the row alone is not yet "known" to request().
+ */
+const inMirror = async (db: Db, r: Row): Promise<boolean> => {
+  const ref = { repo: r.repo, number: r.number };
+  return (await loadItems(db, [ref], "ref")).size > 0 && (await loadItemRows(db, [ref])).size > 0;
+};
 
 /** The answer posted on GitHub for a carried-out command. */
 export function answerText(r: { login: string; state: string; result: string | null; command?: string }): string {
@@ -417,8 +443,11 @@ async function openPrsClosing(db: Db, repo: string, issue: number): Promise<numb
 }
 
 /**
- * Carries out the queued commands, oldest first, and posts their answers. Run after the webhook's re-reads, so the item is in the
- * mirror at its current head. Returns how many commands were settled.
+ * Carries out the queued commands, oldest first, and posts their answers. The runner runs it on a loop of its own, apart from the
+ * webhook's re-reads (src/runner/runner.ts commandTick; the re-reads run in the periodic process, src/sync/lanes.ts): a command pinned to its PR's head whose item has no read since the command
+ * arrived reads that one item at once (`readNow`) rather than wait for the re-read queue, then is carried out; the head it is pinned to is
+ * read separately (`prSince` in carryOutAnswer).
+ * Returns how many commands were settled.
  */
 export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> {
   const clock = deps.now ?? (() => new Date());
@@ -427,37 +456,88 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
   // bounds the rows that call GitHub in one drain. Rows never tried come first, oldest first, then retries by their last try, so due
   // retries cannot fill the limit drain after drain either.
   const rows = await loadCommandWork(db, { limit: DRAIN_ROWS, retryBefore: new Date(t0.getTime() - RETRY_MS).toISOString() });
-  const d: Drain = { settled: new Map(), closing: openPrsClosing };
-  let settled = 0, calls = 0;
   // Until core_v2 is on, queued commands are neither carried out, expired nor answered: no GitHub call or comment comes from the new code.
   const coreOn = SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name));
-  for (const r0 of rows) {
-    if (calls >= (deps.limit ?? 10)) break;
-    const now = clock();
-    let r = r0;
-    if (r.state === "queued") {
-      if (!coreOn) continue;
-      if (now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS) await expire(db, d, r, now);
-      // No GitHub call while the PR waits for a read since the comment (see waitsForRead); a command that pins no head does not
-      // wait, unless its item is not in the mirror yet (an issue opened a moment ago): then it waits only while a read of the item
-      // is still queued, which this pass makes before it carries commands out, rather than reach request() before the item is known.
-      // Once that read is done or dropped and the item is still missing (moved, other owner), the command runs and request() refuses it.
-      else if (pinned(r) ? await waitsForRead(db, r, now) : !await inMirror(db, r) && await hasSyncRequests(db, { repo: r.repo, number: r.number })) continue;
-      else {
-        calls++;
-        const out = await carryOutAnswer(db, d, r, deps, now);
-        if (out === "wait") continue;
-        if (out === "retry") {
-          // GitHub could not be read: retried after RETRY_MS; the expiry still counts from requested_at.
-          await saveCommandProgress(db, [{ commentId: Number(r.comment_id), triedAt: clock().toISOString(), retryInc: true }]);
-          continue;
+  // For the `commands` round (src/db/path-meter.ts): the oldest command still queued, from its comment, read from the table so that
+  // one left out of this drain (waiting out its retry delay, or past the row limit) counts too. None while the core is off, when no
+  // command is carried out at all.
+  const oldestLeft = async (): Promise<number | null> => {
+    if (!coreOn) return null;
+    try {
+      const at = await oldestQueuedCommandAt(db);
+      const age = at === null ? NaN : clock().getTime() - Date.parse(at);
+      return Number.isFinite(age) ? age : null;
+    } catch {
+      return null;
+    }
+  };
+  if (!rows.length) {
+    noteUnits(0, { oldest: await oldestLeft() });
+    return 0;
+  }
+  const readNow = deps.readNow ?? ((ref: { repo: string; number: number }) => readItemNow(db, deps.querier, ref, { reserve: SYNC_RESERVE, log: deps.log }));
+  const d: Drain = { settled: new Map(), closing: openPrsClosing };
+  let settled = 0, calls = 0;
+  // For the `commands` round (src/db/path-meter.ts): how long each command carried out waited since its comment, and those settled.
+  const ages: number[] = [];
+  // Recorded also when a step throws: the commands settled before it count.
+  try {
+    for (const r0 of rows) {
+      if (calls >= (deps.limit ?? 10)) break;
+      const now = clock();
+      let r = r0;
+      if (r.state === "queued") {
+        if (!coreOn) continue;
+        const expired = now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS;
+        if (expired) await expire(db, d, r, now);
+        else {
+          if (pinned(r)) {
+            // A command pinned to its PR's head needs a read of the PR since the comment. Its item is read now, once the second of
+            // its arrival has passed (a read inside it would not count, see readsAfterFrom); until then the next drain, a moment
+            // later, takes it. With the rate below the reserve the read is queued for the webhook drain instead (waitsForRead), and
+            // a read that failed is tried again only after RETRY_MS, so a broken read is not repeated on every drain.
+            if (await readBefore(db, r)) {
+              if (now.getTime() < readsAfterFrom(r)) continue;
+              const read = await readNow({ repo: r.repo, number: r.number });
+              if (read === "failed") await saveCommandProgress(db, [{ commentId: Number(r.comment_id), triedAt: clock().toISOString() }]);
+              // The read and the command's own reads count as one call slot when the command goes on; a read that leaves it waiting counts alone.
+              if (read !== "read" && await waitsForRead(db, r, now)) {
+                if (read !== "low") calls++;
+                continue;
+              }
+            }
+          } else if (!await inMirror(db, r) && await hasSyncRequests(db, { repo: r.repo, number: r.number })) {
+            // A command that pins no head does not wait for a read, unless its item is not in the mirror yet, or the item core has
+            // not applied it yet (an issue opened a moment ago; the periodic process's drain stores the row, then the core's events
+            // follow): then it waits only while a read of the item is still queued, which the webhook drain makes and removes only
+            // once its events are applied, rather than reach request() before the item is known. Once that read is done or dropped
+            // and the item is still missing (moved, other owner), the command runs and request() refuses it.
+            continue;
+          }
+          calls++;
+          // A read of this process (readNow) writes items in the background: its `items` row is stored before the item core applies
+          // the events (an `opened` creates the core row). Each command waits here, after its checks above: it then finds the core
+          // row of an item just read instead of being refused as unknown. A read of the periodic process's drain is not seen by
+          // this wait (it is per connection): the check above covers it, by the core row.
+          await backgroundWritesApplied(db);
+          const out = await carryOutAnswer(db, d, r, deps, now);
+          if (out === "wait") continue;
+          if (out === "retry") {
+            // GitHub could not be read: retried after RETRY_MS; the expiry still counts from requested_at.
+            await saveCommandProgress(db, [{ commentId: Number(r.comment_id), triedAt: clock().toISOString(), retryInc: true }]);
+            continue;
+          }
         }
-      }
-      settled++;
-      r = d.settled.get(Number(r.comment_id)) ?? r;
-      if (r.state === "queued" || r.reply !== null) continue;
-    } else calls++;
-    if ((await answer(db, d, r, deps)) === "paced") break;
+        settled++;
+        // An expired command waited out its hour: it is counted, not aged, as the comment-to-command latency leaves it out too.
+        if (!expired) ages.push(clock().getTime() - Date.parse(r0.created_at));
+        r = d.settled.get(Number(r.comment_id)) ?? r;
+        if (r.state === "queued" || r.reply !== null) continue;
+      } else calls++;
+      if ((await answer(db, d, r, deps)) === "paced") break;
+    }
+  } finally {
+    noteUnits(settled, { ages, oldest: await oldestLeft() });
   }
   return settled;
 }

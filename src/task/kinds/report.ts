@@ -149,10 +149,18 @@ export function followUpsOf(r: SessionReport): FollowUp[] | undefined {
   return list.length ? list : undefined;
 }
 
-/** A failed try; `cannot` only for a protected file the change needs, the one person-only blocker a task finds. */
-export function failedOf(r: SessionReport): FailedEnd {
+/**
+ * The report's `cannot` a failed end keeps: only a protected file the change needs, with its path or reason, the one person-only
+ * blocker a task finds. Any other rule, or one with no detail, is a plain failed try.
+ */
+export function protectedCannot(r: SessionReport): CannotBlock | undefined {
   const c = r.cannot as CannotBlock | undefined;
-  const cannot = c && c.rule === "protected-file" && str(c.detail) ? { rule: c.rule, detail: c.detail.trim() } : undefined;
+  return c && c.rule === "protected-file" && str(c.detail) ? { rule: c.rule, detail: c.detail.trim() } : undefined;
+}
+
+/** A failed try; `cannot` only for a protected file the change needs (protectedCannot). */
+export function failedOf(r: SessionReport): FailedEnd {
+  const cannot = protectedCannot(r);
   return { end: "outcome", outcome: "failed", why: r.summary.trim(), result: { summary: r.summary }, ...(cannot && { cannot }) };
 }
 

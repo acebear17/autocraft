@@ -13,10 +13,17 @@ const items = (text: string): ItemRef[] => JSON.parse(text) as ItemRef[];
 /** Summaries of calls by id. 1 statement. */
 export async function loadCalls(db: Db, ids: number[]): Promise<Map<number, CallSummary>> {
   if (!ids.length) return new Map();
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at"]).where(inList(db, "id", ids, "bigint")));
+  return callsOf(await queryDb(db).all(callsQuery(db, ids)));
+}
+
+/** The query of loadCalls, for a statement that reads it beside its own; callsOf maps its rows. */
+export const callsQuery = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("main.remote_calls")
+  .select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at"]).where(inList(db, "id", [...ids], "bigint"));
+
+/** Call summaries by id, as loadCalls gives them. Pure. */
+export function callsOf(rows: readonly Record<string, any>[]): Map<number, CallSummary> {
   return new Map(rows.map((r) => [Number(r.id), { id: Number(r.id), state: r.state as CallState, error: r.error, promptId: r.prompt_id, items: items(r.items), userLogin: r.user_login, ownLane: Number(r.own_lane) === 1,
-    runId: r.run_id, since: Number(r.since), queuedSince: r.queued_since === null ? null : Number(r.queued_since), consumedAt: r.consumed_at, jobId: r.job_id,
+    runId: r.run_id === null ? null : Number(r.run_id), since: Number(r.since), queuedSince: r.queued_since === null ? null : Number(r.queued_since), consumedAt: r.consumed_at === null ? null : Number(r.consumed_at), jobId: r.job_id === null ? null : Number(r.job_id),
     leasedAt: r.leased_at === null ? null : Number(r.leased_at) }]));
 }
 
@@ -46,20 +53,34 @@ export async function loadCallPrompt(db: Db, id: number): Promise<{ promptVersio
  * The session call `id` continues (`parentId`, null for a fresh call) and the prompt it was queued with (`stdin`: as queued, before
  * a lease rewrote it), or null when the call is gone. 1 statement.
  */
-export async function loadCallOrigin(db: Db, id: number): Promise<{ parentId: number | null; stdin: string | null } | null> {
+export async function loadCallOrigin(db: Db, id: number): Promise<CallOrigin | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("main.remote_calls").select(["parent_id", "base_stdin", "bundle"]).where("id", "=", id), { alone: true, label: "runners.loadCallOrigin" });
-  if (!r) return null;
+  const r = await q.get(callOriginsQuery(db, [id]), { alone: true, label: "runners.loadCallOrigin" });
+  return r ? callOriginOf(r) : null;
+}
+
+/** What loadCallOrigin gives for a call. */
+export type CallOrigin = { parentId: number | null; stdin: string | null };
+
+/**
+ * The query of loadCallOrigin for calls `ids`, for a statement that reads it beside its own; callOriginOf maps a row. The bundle,
+ * which holds the whole stdin, is read only for a call queued with no base_stdin.
+ */
+export const callOriginsQuery = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("main.remote_calls")
+  .select((eb) => ["id", "parent_id", "base_stdin", eb.case().when("base_stdin", "is", null).then(eb.ref("bundle")).end().as("bundle")]).where(inList(db, "id", [...ids], "bigint"));
+
+/** A row of callOriginsQuery as loadCallOrigin gives it: the prompt from the bundle when no base_stdin was kept. Pure. */
+export function callOriginOf(r: { parent_id: unknown; base_stdin: string | null; bundle: string | null }): CallOrigin {
   let stdin = r.base_stdin;
   if (stdin === null) {
     try {
-      const s = (JSON.parse(r.bundle) as { stdin?: unknown }).stdin;
+      const s = (JSON.parse(r.bundle ?? "") as { stdin?: unknown }).stdin;
       stdin = typeof s === "string" ? s : null;
     } catch {
       stdin = null;
     }
   }
-  return { parentId: r.parent_id === null ? null : Number(r.parent_id), stdin };
+  return { parentId: r.parent_id === null || r.parent_id === undefined ? null : Number(r.parent_id), stdin };
 }
 
 /** The reply and its call; `alone` because the reply is up to 4 MB. */
@@ -88,7 +109,7 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
   const [rows, stamp, lost, gone, parentLive] = await db.together(async () => await Promise.all([
     // The reply only of a done call: it is up to 4 MB and every poll would carry it.
     q.all(q.k.selectFrom("main.remote_calls").select((eb) => ["id", "state", eb.case().when("state", "=", "done").then(eb.ref("reply")).end().as("reply"), "error", "progress", "run_id", "leased_at", "attempt", "consumed_at", "usage", "turns", "session_id", "stop",
-      "parent_id", "queued_ms", "queued_since", "since", "prompt_id", "tier", "items", "repo", "repos", "room_seen_at"])
+      "parent_id", "queued_ms", "queued_since", "since", "prompt_id", "tier", "items", "repo", "repos", "room_seen_at", "refused_token"])
       .where(inList(db, "id", ids, "bigint"))),
     q.get(q.k.selectFrom("main.remote_liveness").select(["alive_at", "since"]).where("id", "=", 1)),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => lostLeaseExpr(db, eb, nowMs))),
@@ -111,7 +132,7 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
     const call: PollRow = { id, state: r.state as CallState, reply: r.reply, error: r.error, progress: r.progress, runId: r.run_id, leasedAt: r.leased_at, attempt: Number(r.attempt), consumedAt: r.consumed_at, usage: r.usage, turns: r.turns, sessionId: r.session_id, stop: r.stop };
     const queued: QueuedWait | null = r.state !== "queued" ? null : {
       parentId: r.parent_id === null ? null : Number(r.parent_id), queuedMs: Number(r.queued_ms), queuedSince: r.queued_since === null ? null : Number(r.queued_since), since: Number(r.since),
-      promptId: r.prompt_id, tier: r.tier as Tier, repos: callRepos({ repos: r.repos, refs: items(r.items), repo: r.repo }), roomSeenAt: r.room_seen_at === null ? null : Number(r.room_seen_at),
+      promptId: r.prompt_id, tier: r.tier as Tier, repos: callRepos({ repos: r.repos, refs: items(r.items), repo: r.repo }), roomSeenAt: r.room_seen_at === null ? null : Number(r.room_seen_at), refusedToken: r.refused_token === null ? null : Number(r.refused_token),
     };
     out.set(id, { call, liveness, lost: lostIds.has(id), gone: goneIds.has(id), parentLive: parentIds.has(id), queued });
   }
@@ -176,6 +197,14 @@ export async function loadLiveCallItems(db: Db): Promise<{ jobId: number | null;
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.remote_calls").select(["job_id", "items"]).where("state", "in", ["queued", "leased"]));
   return rows.map((r) => ({ jobId: r.job_id === null ? null : Number(r.job_id), items: items(r.items) }));
+}
+
+/** Model calls queued and not leased, of the repos `repos` (not those of no repository), with the oldest one's queued time (ms). 1 statement. */
+export async function countQueuedCalls(db: Db, repos: readonly string[]): Promise<{ n: number; oldestMs: number | null }> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select((eb) => [eb.fn.countAll<number>().as("n"), eb.fn.min<number | null>("queued_since").as("oldest")])
+    .where("state", "=", "queued").where(inList(db, "repo", repos.length ? [...repos] : [""])));
+  return { n: Number(r?.n ?? 0), oldestMs: r?.oldest == null ? null : Number(r.oldest) };
 }
 
 /** Interactive-lane calls other than Discord's (src/remote/interactive-slots.ts) queued and not leased. 1 statement. */

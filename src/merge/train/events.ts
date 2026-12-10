@@ -2,10 +2,11 @@
 // writes item state. The batch-era events `held`, `behind-car` and `failed-alone` are gone: there is no direct merge to hold, a
 // stacked car does not wait behind the one below, and a culprit is `ejected`.
 import type { FailingTest, ItemKey } from "../../item/contract.ts";
-import type { CloseWait, EjectSource } from "./types.ts";
+import type { EjectSource, QueueWait } from "./types.ts";
 
 /** The runner job a merge pass runs in: its id and resume count (jobs.resumes) at the pass. */
-export type MergeJob = { id: number; resumes: number };
+/** A merge job: its id, its resumes, and the claim it runs under (jobs.hold_epoch; absent or null for a run no claim leased). */
+export type MergeJob = { id: number; resumes: number; epoch?: number | null };
 
 /**
  * What a started merge can be checked by: the pass's job for a car of one landed in that pass, or the car whose landing carries it
@@ -18,7 +19,7 @@ export type MergeCall = { by: "job"; job: MergeJob } | { by: "batch"; batch: num
  * the bottom, with about `minutesLeft` of CI left (rounded to 5; null before its CI started).
  */
 export type CarPlace =
-  | { in: "queue"; wait: CloseWait }
+  | { in: "queue"; wait: QueueWait }
   | { in: "car"; car: number; index: number; of: number; minutesLeft: number | null };
 
 export type MergeEvent =
@@ -59,4 +60,5 @@ export type MergeEvent =
 export type CarChange = "formed" | "ci-started" | "landed" | "dissolved";
 
 /** One pass: what happened to each item, and each car that moved; `left` when the job's time ran out before it told every place. */
-export type TrainPassResult = { events: MergeEvent[]; cars: { repo: string; car: number; change: CarChange }[]; left?: true };
+/** `wakeAt`: when the close rule's wait the pass told ends (the quiet time, the hold limit, the pace): the repo's next pass is due by then. */
+export type TrainPassResult = { events: MergeEvent[]; cars: { repo: string; car: number; change: CarChange }[]; left?: true; wakeAt?: string };

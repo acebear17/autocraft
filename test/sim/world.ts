@@ -14,7 +14,9 @@ import type { SimWorld } from "./contract.ts";
 import { fakeGithub, type SimGithub } from "./github.ts";
 import { fakeRunners, type SimRunners } from "./runners.ts";
 import { fakePods, type SimPods } from "./pods.ts";
-import { forgetExecutingForTests } from "../../src/runner/core-steps.ts";
+import { forgetProcessForTests } from "../../src/runner/core-steps.ts";
+import { forgetFactsCaches } from "../../src/item/facts.ts";
+import { forgetTold } from "../../src/merge/train/pass.ts";
 
 /** The app's GitHub login, the author of its comments and the mention that addresses it. */
 export const SIM_APP = "autocraft-sim[bot]";
@@ -59,7 +61,8 @@ export function recordingCore(): SimCore & { events: Event[]; requests: Request[
 }
 
 /** One write that reached GitHub, or a notice to a person. `head` is the head it was made at, where it names one. */
-export type Write = { at: string; item: ItemKey | null; kind: string; as: string | null; head?: string; detail?: string };
+/** `askedBy`: on a push, the person who asked for its task (a person's work pushes beside an open question). */
+export type Write = { at: string; item: ItemKey | null; kind: string; as: string | null; head?: string; detail?: string; askedBy?: string };
 
 export type RepoSim = {
   name: string;
@@ -291,6 +294,11 @@ export type SimOptions = {
 
 /** Builds the fakes over `db`, starting the clock at `start`. */
 export function simWorld(db: Db, start: string, o: SimOptions = {}): Sim {
+  // Each world is a process of its own: nothing an earlier world's core kept in memory (the merge train's car-of-one tries and
+  // places told, the facts loader's answers, the task step's runs and runnable answers) carries over into it.
+  forgetTold();
+  forgetFactsCaches();
+  forgetProcessForTests();
   const state: SimState = {
     db, q: queryDb(db), clock: simClock(start), core: o.core ?? realCore,
     repos: new Map(), items: new Map(), writes: [], outsideI8: [], commanded: new Map(), seq: 0, emitted: 0,
@@ -307,7 +315,7 @@ export function simWorld(db: Db, start: string, o: SimOptions = {}): Sim {
     },
     restart() {
       state.process++;
-      forgetExecutingForTests();
+      forgetProcessForTests();
     },
   };
   sims.set(world, world);

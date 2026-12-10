@@ -38,13 +38,30 @@ export const BOOKKEEPING_SETTINGS = [
   "flow_summary_marks", "warm_gc_at", "warm_report", "liveness_at", "liveness_open", "classify_run", "discord_role_panel", "worker_update_pending", "worker_update_failures",
 ];
 // Each family is anchored at the start of the key: a per-repo key is `<key>:<repo>`, so a suffix would match repo names.
-const BOOKKEEPING_SETTING_LIKE = ["leader:%", "warm\\_bytes:%", "sync\\_%points\\_last\\_run", "pipeline\\_fp:%", "build\\_feature:%", "pr\\_builds\\_%"];
+const BOOKKEEPING_SETTING_LIKE = ["leader:%", "warm\\_bytes:%", "sync\\_%points\\_last\\_run", "pipeline\\_fp:%"];
+
+/** BOOKKEEPING_SETTING_LIKE as regular expressions: `%` matches anything, a backslash escapes the next character. */
+const BOOKKEEPING_SETTING_RE = BOOKKEEPING_SETTING_LIKE.map((l) => new RegExp(`^${l.split("%").map((p) => p.replace(/\\(.)/g, "$1").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "s"));
+
+/** Whether a write of the setting `key` bumps no counter and sends no notification: shownSettings is false for it. */
+export const isBookkeepingSetting = (key: string): boolean => BOOKKEEPING_SETTINGS.includes(key) || BOOKKEEPING_SETTING_RE.some((r) => r.test(key));
 
 /** SQL condition on `key` that is true for the settings that matter to a page. */
 export function shownSettings(key: string): string {
   const names = BOOKKEEPING_SETTINGS.map((k) => `'${k}'`).join(", ");
   const likes = BOOKKEEPING_SETTING_LIKE.map((l) => ` AND ${key} NOT LIKE '${l}' ESCAPE '\\'`).join("");
   return `${key} NOT IN (${names})${likes}`;
+}
+
+/**
+ * Setting families whose writes move a topic of their own (`build-features`, src/data/build/triggers.ts) and not `settings`: the
+ * build switches are shown and read like other settings, but are no planner input.
+ */
+const OWN_TOPIC_SETTING_LIKE = ["build\\_feature:%", "pr\\_builds\\_%"];
+
+/** SQL condition on `key` that is true for the settings whose writes move the `settings` topic: shownSettings less OWN_TOPIC_SETTING_LIKE. */
+export function settingsTopicKeys(key: string): string {
+  return shownSettings(key) + OWN_TOPIC_SETTING_LIKE.map((l) => ` AND ${key} NOT LIKE '${l}' ESCAPE '\\'`).join("");
 }
 
 /** shownSettings as a Kysely condition on the column `key`. */
@@ -72,8 +89,11 @@ export const TOPICS: string[] = [
 /** Topics that read tables other topics already watch: their triggers have names of their own. */
 const OWN_NAMES = new Set(["steps", "trace", "limits", "build-features", "rank-inputs", "remote-queue", "remote-room", "plan-inputs", "job-ends", "task-ends", "auto-stops", "statement-sources", "live-transcripts"]);
 
-/** Topics whose counter moves also send a notification on the channel of the same name (Postgres), for `Db.listen`. */
-export const NOTIFY_TOPICS = ["settings", "prompts"];
+/**
+ * The notification channels (Postgres) for `Db.listen`, each with the topics whose counter moves send it. The `settings` channel
+ * tells a holder of the settings (src/data/control/held.ts) of every change it may serve, the build switches' too.
+ */
+export const NOTIFY_CHANNELS: Record<string, readonly string[]> = { settings: ["settings", "build-features"], prompts: ["prompts"] };
 
 const registered = new Map<string, Source[]>();
 
@@ -125,8 +145,9 @@ export function liveTriggers(columns?: Map<string, string[]>): LiveTrigger[] {
   for (const [topic, sources] of Object.entries(topicTables())) {
     for (const { table, ops = ALL_OPS, when, pg } of sources) {
       for (const op of ops) {
-        // A settings source outside the `settings` topic reads that topic's table.
-        const own = OWN_NAMES.has(topic) || (table === "settings" && topic !== "settings");
+        // A settings source outside the `settings` topic reads that topic's table; the `settings` topic's tracked_repos source reads
+        // the `repos` topic's.
+        const own = OWN_NAMES.has(topic) || (table === "settings" && topic !== "settings") || (topic === "settings" && table === "tracked_repos");
         const name = `live_${own ? `${topic.replace(/\W/g, "_")}_` : ""}${table}_${op[0]!.toLowerCase()}`;
         const key = op === "DELETE" ? "old.key" : "new.key";
         let cond = when ? when.replaceAll("new_key", key) : "";

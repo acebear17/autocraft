@@ -11,6 +11,8 @@ import { applyCommands } from "../src/commands/apply.ts";
 import { parse } from "../src/commands/parse.ts";
 import { commandsOf } from "../src/commands/request.ts";
 import { reviewEnd } from "../src/task/kinds/review.ts";
+import { investigationSection } from "../src/prstatus/status.ts";
+import { GITHUB_COMMENT_MAX } from "../src/github/note.ts";
 import { investigationContext, planPrompt } from "../src/task/kinds/plan.ts";
 import type { OutcomeEnd, RunEnd, SessionInput, SessionReport, Task, TaskResult } from "../src/task/contract.ts";
 
@@ -180,6 +182,25 @@ describe("investigation routing", () => {
     };
     const prompt = planPrompt(input);
     for (const want of ["src/export/csv.rs:42", "tests/it/export.rs", "fn csv_header()", CONFIRMED.rootCause.text]) assert.ok(prompt.includes(want), `the plan prompt names ${want}`);
+  });
+
+  test("steps and a question of 20,000 characters each are posted whole to the reporter in several comments, and the status comment stays short", () => {
+    const long = (tag: string): string => Array.from({ length: 1600 }, (_, i) => `${tag}w${i}`).join(" ");
+    const tried = Array.from({ length: 15 }, (_, i) => long(`s${i}`)), question = long("q");
+    const task = investigateTask();
+    const end = reviewEnd(task, report({ ...CANNOT, tried, question }));
+    const result: TaskResult = (end as OutcomeEnd).result;
+    const ask = result.recommendation?.commands[0];
+    const words = ask?.word === "ask-author" ? ask.words ?? "" : "";
+    assert.ok(words.length > GITHUB_COMMENT_MAX * 2);
+    const a = applyCommands(row(), [{ word: "ask-author", words }], MIRA, { question: null, head: "fff0000", live: { pushing: null, readOnly: [] }, author: "lee" });
+    const effect = a.effects.find((e) => e.kind === "ask-author");
+    assert.ok(effect?.kind === "ask-author" && effect.more?.length, "the words are split");
+    const pieces = effect?.kind === "ask-author" ? [effect.body, ...(effect.more ?? [])] : [];
+    assert.ok(pieces.every((p) => p.length < GITHUB_COMMENT_MAX - 1000), "each comment fits");
+    assert.equal(pieces.join("\n"), words, "the pieces hold the words whole, in order");
+    const shown = investigationSection({ taskId: 1, head: null, investigation: { verdict: "cannot-reproduce", reproduction: [], tried, question } });
+    assert.ok(shown.length < 20_000, "the status comment holds a bounded part of the prose");
   });
 
   test("cannot-reproduce asks the author with the steps tried and comes back", () => {

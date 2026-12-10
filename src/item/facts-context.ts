@@ -13,7 +13,7 @@
 // and pool its preload read, except where a run's end frees a slot, src/runner/core-steps.ts finish). A session that ends or
 // goes live can so be seen up to KEEP_MS late outside one; a claim of a slot checks again inside its write.
 import type { Db } from "../db/index.ts";
-import { CONTEXT_PARTS, readFactsContext, type ContextPart, type PartRead } from "../data/item/index.ts";
+import { CONTEXT_PARTS, readFactsContext, type ColumnRead, type ContextPart, type PartRead } from "../data/item/index.ts";
 import { configOf, stageLimitsOf, trackedReposOf, tripsOf, type Config, type LimitRow, type StageDefaults, type TrackedRepo, type TripRow } from "../data/control/index.ts";
 import { countMerges } from "../data/merge/index.ts";
 import { onSnapshotDrop, routeColumns } from "../data/runners/index.ts";
@@ -43,7 +43,8 @@ export type SlotUseRows = Parameters<typeof slotUseOf>[0];
 const PART_TOPICS: Record<ContextPart, readonly string[]> = {
   tracked: ["repos"],
   repos: ["repos"],
-  settings: ["settings"],
+  // The build switches move `build-features` (src/db/live.ts settingsTopicKeys).
+  settings: ["settings", "build-features"],
   trips: ["limits"],
   limits: ["limits"],
   app: ["plan-inputs"],
@@ -91,8 +92,8 @@ export type FactsContext = {
   repos: Map<string, ContextRepo>;
   /**
    * The settings stored under the keys `named` names (all, without it), less the bookkeeping ones, which facts never read:
-   * those src/db/live.ts shownSettings leaves out, BOOKKEEPING_SETTINGS and whole key families (`build_feature:%`,
-   * `pr_builds_%` and the like), so scanTestsEnabled, buildFeature and prBuildsScope always read as their defaults here.
+   * those src/db/live.ts shownSettings leaves out, BOOKKEEPING_SETTINGS and whole key families (`leader:%`, `pipeline_fp:%` and
+   * the like).
    */
   config: Config;
   settings: ReadonlyMap<string, string | null>;
@@ -110,14 +111,17 @@ export type FactsContext = {
   folded: Partial<Record<KeptRead, { nowMs: number; value: Promise<unknown> }>>;
   /** The workspace slot use rows this load's statement read (`fold.pool`), for the pool's kept read; null when not read. */
   slotUse: SlotUseRows | null;
+  /** The values of the columns the caller had the statement carry (`carry`), by name. */
+  carried: Record<string, unknown>;
 };
 
 /**
  * Kept reads a facts load reads in its context statement: `route` (loadRouteView) and `envs` (the enabled environments), at
  * `nowMs`, and the rows of `pool` (the workspace slot use, which workspacePool maps with the environments the load uses). Each is
- * read only when keptRead would read it: what is kept for it is older than KEEP_MS, or a counter of its topics moved.
+ * read only when keptRead would read it: what is kept for it is older than KEEP_MS, or a counter of its topics moved; those
+ * `fresh` names are read always.
  */
-export type ContextFold = { nowMs: number; route: boolean; envs: boolean; pool: boolean };
+export type ContextFold = { nowMs: number; route: boolean; envs: boolean; pool: boolean; /** Read whatever is kept for them. */ fresh?: readonly KeptRead[] };
 
 /**
  * The context of one facts load: one statement, which reads the parts whose topics moved since they were kept (all of them the
@@ -126,7 +130,7 @@ export type ContextFold = { nowMs: number; route: boolean; envs: boolean; pool: 
  * `named`: the repos and setting keys the caller reads. Inside a write transaction, where nothing is kept, only their rows of
  * those two parts are read.
  */
-export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults; mergedSince: (limits: Map<string, LimitRow>) => string | null; named?: { repos: readonly string[]; settings: readonly string[] }; fold?: ContextFold }): Promise<FactsContext> {
+export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults; mergedSince: (limits: Map<string, LimitRow>) => string | null; named?: { repos: readonly string[]; settings: readonly string[] }; fold?: ContextFold; carry?: Readonly<Record<string, ColumnRead>> }): Promise<FactsContext> {
   const st = stateOf(db), inWrite = db.inTransaction("write");
   // The limits kept only guess the day start: the count is checked against the limits read.
   const guess = o.mergedSince(stageLimitsOf(rowsOf(st.parts.limits), o.limitDefaults));
@@ -142,7 +146,7 @@ export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults
   // Kept reads are neither used nor kept inside any transaction (keptRead).
   const inTx = db.inTransaction(), drops = st.drops;
   const folds = o.fold ? await foldReads(db, st, inTx, o.fold) : [];
-  const { seqs, rows, extra } = await readFactsContext(db, reads, ALL_TOPICS, folds.flatMap((f) => f.extra));
+  const { seqs, rows, extra, carried } = await readFactsContext(db, reads, ALL_TOPICS, folds.flatMap((f) => f.extra), o.carry);
   const folded: FactsContext["folded"] = {};
   let slotUse: SlotUseRows | null = null;
   if (o.fold?.pool) {
@@ -180,7 +184,7 @@ export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults
     trips: tripsOf(rowsOf(parts.trips)),
     limits,
     appSlug: rowsOf<{ slug: string | null }>(parts.app)[0]?.slug ?? null,
-    merged, seqs, inWrite, folded, slotUse,
+    merged, seqs, inWrite, folded, slotUse, carried,
   };
 }
 
@@ -194,7 +198,7 @@ type Fold = { what: KeptRead; extra: ExtraRead[]; decode: (rows: Record<string, 
 async function foldReads(db: Db, st: State, inTx: boolean, fold: ContextFold): Promise<Fold[]> {
   const wall = Date.now(), out: Fold[] = [];
   const unlessOf = (what: KeptRead): Record<string, number> | undefined => {
-    const k = inTx ? undefined : st.kept.get(what);
+    const k = inTx || fold.fresh?.includes(what) ? undefined : st.kept.get(what);
     return k && wall - k.at < KEEP_MS && Math.abs(fold.nowMs - k.nowMs) < KEEP_MS ? k.seqs : undefined;
   };
   const extraOf = (what: KeptRead, cols: Record<string, ExtraRead["col"]>): ExtraRead[] => {

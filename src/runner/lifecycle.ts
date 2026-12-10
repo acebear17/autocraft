@@ -10,6 +10,7 @@ import { clearJobReplies, withdrawJobCalls } from "../data/runners/index.ts";
 import { MAX_RESUMES } from "./resuming.ts";
 import { PARKED_EXIT } from "./park.ts";
 import { NEWER_STATE_EXIT } from "./saved-state.ts";
+import { deadlineSaved, progressThisRun } from "./retry-on.ts";
 import { hasConnectionLost } from "../db/errors.ts";
 import { mayTakeOver } from "../build/holder.ts";
 import { jobClaimLock } from "../db/fence.ts";
@@ -143,7 +144,8 @@ export async function resumeJob(db: Db, id: number, why: string, kind: ResumeKin
 }
 
 /**
- * Records the end of a job whose process closed: done on exit 0, cancelled when a cancel was asked, else failed with the
+ * Records the end of a job whose process closed: done on exit 0 (after a deadline stop, only when it ran past its deadline after
+ * handling items or making other progress in this run, and with the stop kept as its error), cancelled when a cancel was asked, else failed with the
  * reason; either way its lease ends. A job its process parked (src/runner/park.ts) is `waiting`, or `queued` when its wait ended as it parked: nothing to record. With `stopping` (the runner stops) a job that the stop ended resumes (resumeJob): state `queued`;
  * one the queue refuses fails with RUNNER_STOPPED, or keeps its own error when it was told to stop at its deadline (DEADLINE_ERROR). A job
  * whose database connection broke (DB_LOST_EXIT) resumes too, counted as a crash resume (MAX_RESUMES), so a database that stays away
@@ -162,7 +164,12 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
   if (code === PARKED_EXIT) return row && (row.state === "waiting" || row.state === "queued") ? { state: row.state, error: null } : null;
   if (!row || row.state !== "running") return null;
   if (hold && row.held_by !== null && (row.held_by !== hold.holder || Number(row.hold_epoch) !== hold.epoch)) return null;
-  const finished = code === 0 && !DEADLINE_ERROR.test(row.error ?? "");
+  // A job told to stop at its deadline that exited by itself after handling items in this run stopped at an item boundary with
+  // that work saved: it ends done, and the next job goes on from there; it keeps its stop as its error, so it still warns as a
+  // deadline stop. One that handled nothing in this run, or that was stopped for showing no progress, ends failed and backs off
+  // (src/runner/retry-on.ts).
+  const overran = DEADLINE_ERROR.test(row.error ?? "");
+  const finished = code === 0 && (!overran || deadlineSaved(row.error, progressThisRun(row)));
   // Stopped by the stop: the process exited on the stop signal (exec.ts exits 143) or was killed. Another exit is the job's own result.
   const stopped = stopping && (code === 143 || signal !== null);
   if (stopped && !finished && !row.cancel_requested_at && await resumeJob(db, id, "the runner stopped", "graceful")) return { state: "queued", error: null };
@@ -183,7 +190,7 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
     else if (lost && !/database connection was lost/i.test(error ?? "")) error = `The database connection was lost${error ? `: ${error}` : "."}`;
     error ??= spawnError ?? (signal ? `The job's process ended on ${signal}.` : `The job's process exited with code ${code}.`);
   }
-  const ended = { id, state, error: state === "failed" ? error : null, clearProgress: state === "done" };
+  const ended = { id, state, error: state === "failed" || (state === "done" && overran) ? error : null, clearProgress: state === "done" };
   // With nothing left behind, the end is one batch: the leases and the row. An error text travels as a parameter, so a failed end
   // writes its row first and sends the leases' release with the COMMIT.
   if (!leftovers && ended.error === null) await jobsBatch(db, [releaseJobLeases(db, [id]), ...markEndedStatements(db, [ended])]);

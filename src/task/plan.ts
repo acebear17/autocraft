@@ -56,7 +56,7 @@ export function planRevisions(tasks: readonly Task[]): PlanRevision[] {
 export function currentPlan(tasks: readonly Task[]): PlanRevision | null {
   const last = planRevisions(tasks).at(-1);
   if (!last) return null;
-  const reviewed = tasks.filter((t) => isIssueReview(t) && t.state === "done" && t.outcome === "replied").reduce((m, t) => Math.max(m, t.id), 0);
+  const reviewed = tasks.filter((t) => isIssueReview(t) && t.state === "done" && t.outcome === "replied" && !t.restricted).reduce((m, t) => Math.max(m, t.id), 0);
   return last.taskId > reviewed ? last : null;
 }
 

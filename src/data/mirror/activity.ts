@@ -1,5 +1,6 @@
 // Item trace data: events, files, commits (M02 mirror-b).
 // reads: control.tracked_repos
+import type { Compilable } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
@@ -70,22 +71,24 @@ export async function saveActivity(db: Db, o: { reads: ActivityRead[]; attempts:
   }
   const q = queryDb(db);
   const k = q.k as any;
+  // Pipelined: the writes go out together with the first read after them (the item core's, below) or the COMMIT.
+  const send = (x: Compilable<unknown>): Promise<unknown> => (q.defers() ? q.defer(x) : q.run(x));
   await db.write(async () => {
     for (const part of kx.batches([...events.values()])) {
-      await q.run(k.insertInto("main.item_activity").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "id"]).doUpdateSet(kx.excluded(["kind", "at", "actor", "label", "before_oid", "after_oid"]))));
+      await send(k.insertInto("main.item_activity").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "id"]).doUpdateSet(kx.excluded(["kind", "at", "actor", "label", "before_oid", "after_oid"]))));
     }
-    if (prs.length) for (const part of kx.chunks(prs)) await q.run(q.k.deleteFrom("main.pr_files").where(kx.refIn(db, "pr_files", part)));
+    if (prs.length) for (const part of kx.chunks(prs)) await send(q.k.deleteFrom("main.pr_files").where(kx.refIn(db, "pr_files", part)));
     for (const part of kx.batches([...files.values()])) {
-      await q.run(k.insertInto("main.pr_files").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "head", "path"]).doUpdateSet(kx.excluded(["additions", "deletions", "change_type"]))));
+      await send(k.insertInto("main.pr_files").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "head", "path"]).doUpdateSet(kx.excluded(["additions", "deletions", "change_type"]))));
     }
     for (const part of kx.batches([...commits.values()])) {
-      await q.run(k.insertInto("main.pr_commits").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "oid"]).doUpdateSet((eb: any) => ({
+      await send(k.insertInto("main.pr_commits").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "oid"]).doUpdateSet((eb: any) => ({
         committed_at: eb.ref("excluded.committed_at"), author: eb.ref("excluded.author"), seen_at: eb.ref("excluded.seen_at"),
         message: eb.fn.coalesce("excluded.message", "main.pr_commits.message"), co_authors: eb.fn.coalesce("excluded.co_authors", "main.pr_commits.co_authors"),
       }))));
     }
     for (const part of kx.batches([...sync.values()])) {
-      await q.run(k.insertInto("main.activity_sync").values(part).onConflict((oc: any) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "updated_at", "read_at", "error", "retry_at"]))));
+      await send(k.insertInto("main.activity_sync").values(part).onConflict((oc: any) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "updated_at", "read_at", "error", "retry_at"]))));
     }
     // The item core hears of the files in this transaction (src/mirror-events.ts), and open PRs that pin a commit these PRs
     // hold find their links again (src/deps/links.ts).
@@ -97,7 +100,7 @@ export async function saveActivity(db: Db, o: { reads: ActivityRead[]; attempts:
       const { relinkPinners } = await import("../../deps/links.ts");
       await relinkPinners(db, held, new Date().toISOString());
     }
-  });
+  }, { pipeline: true });
 }
 
 /** Events ordered by id; `kinds` narrows them. */
