@@ -5,6 +5,7 @@ import { domainWrite } from "../../db/domain-write.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { GITHUB_ACTIONS } from "../../github/actions.ts";
 import { unclearWrite } from "../../github/unsent.ts";
 import type { AuditFilter, AuditPageFilter, AuditRow, AuditWhere, Details, NewAudit, PaceKey, WriteLogRow, WritePace } from "./types.ts";
@@ -193,14 +194,31 @@ export async function loadPaceUse(db: Db, now: number): Promise<{ identity: stri
  * reads and books the key's budget takes; `pace: null` inserts without the check. The caller sleeps for `wait` and retries.
  * Call it outside a transaction: the row must commit before the GitHub call.
  */
-export async function beginWrite(db: Db, o: { at: string; login: string; action: string; target: string; details: Details; pace: WritePace | null }): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {
+export async function beginWrite(db: Db, o: { at: string; login: string; action: string; target: string; details: Details; pace: WritePace | null; claim?: () => Promise<boolean> }): Promise<{ id: number; paceOwner: string | null } | { wait: number } | { lost: true }> {
   const q = queryDb(db);
-  const insert = async (d: Details): Promise<number> => Number((await q.get(q.k.insertInto(AUDIT)
-    .values({ at: o.at, login: o.login, action: o.action, target: o.target, details: JSON.stringify(d) }).returning(kx.rowid(AUDIT).as("rowid"))))!.rowid);
+  const row = (d: Details) => q.k.insertInto(AUDIT).values({ at: o.at, login: o.login, action: o.action, target: o.target, details: JSON.stringify(d) }).returning(kx.rowid(AUDIT).as("rowid"));
+  const insert = async (d: Details): Promise<number> => Number((await q.get(row(d)))!.rowid);
   const started = { ...o.details, state: "started" };
-  if (!o.pace) return { id: await insert(started), paceOwner: null };
+  const claim = o.claim;
+  // An unpaced row is an append no other row decides: one statement that takes only its row lock, sent with its BEGIN and COMMIT.
+  if (!o.pace && !claim) return { id: await retryRows(db, () => atomically(db, 1, () => insert(started))), paceOwner: null };
+  if (!o.pace) {
+    // `claim` (an effect's lease, src/effects/outbox.ts) is taken in the row's write. Pipelined, both are deferred and go out in
+    // one message with the BEGIN and COMMIT, the row's id coming back with it.
+    const id = await retryRows(db, () => db.write(async () => {
+      if (!(await claim!())) return null;
+      if (!q.defers()) return await insert(started);
+      let made: number | null = null;
+      await q.defer(row(started), { onRows: (rows) => { made = Number(rows[0]?.rowid); } });
+      return () => made;
+    }, { rows: true, pipeline: true }));
+    const made = typeof id === "function" ? id() : id;
+    if (made === null || !Number.isFinite(made)) return { lost: true };
+    return { id: made, paceOwner: null };
+  }
   const pace = o.pace;
   return await paceWrite(db, pace, async () => {
+    if (claim && !(await claim())) return { lost: true as const };
     const now = Date.parse(o.at);
     const wait = paceWait(await paceRows(db, [pace], now), pace.bulk, now);
     if (wait > 0) return { wait };
@@ -231,7 +249,36 @@ export async function beginPacedWrite(db: Db, o: { at: string; pace: WritePace }
 /** Writes the final `done` or `failed` details; the caller keeps `paceOwner` in them. */
 export async function finishWrite(db: Db, id: number, details: Details): Promise<void> {
   const q = queryDb(db);
-  await q.run(q.k.updateTable(AUDIT).set({ details: JSON.stringify(details) }).where(kx.rowid(AUDIT), "=", id));
+  const update = q.k.updateTable(AUDIT).set({ details: JSON.stringify(details) }).where(kx.rowid(AUDIT), "=", id);
+  // Deferred in a pipelined write (predicted: the row is there).
+  if (q.defers()) await q.defer(q.k.with("w", () => update.returning(kx.rowid(AUDIT).as("rowid"))).selectNoFrom([kx.deferredCheck("w", 1, `audit ${id}`)]));
+  else await q.run(update);
+}
+
+/**
+ * The `started` rows of unpaced writes made together (one GitHub request for several targets), in one statement: their ids in
+ * the order given. Call it outside a transaction, as beginWrite.
+ */
+export async function beginWrites(db: Db, rows: readonly { at: string; login: string; action: string; target: string; details: Details }[]): Promise<number[]> {
+  if (!rows.length) return [];
+  const q = queryDb(db);
+  const values = rows.map((r) => ({ at: r.at, login: r.login, action: r.action, target: r.target, details: JSON.stringify({ ...r.details, state: "started" }) }));
+  const got = await retryRows(db, () => atomically(db, 1, () => q.all(q.k.insertInto(AUDIT).values(values).returning(kx.rowid(AUDIT).as("rowid")))));
+  // Postgres returns an insert's rows in the order of its values; SQLite too, and its rowids grow with them.
+  return got.map((r) => Number(r.rowid)).sort((a, b) => a - b);
+}
+
+/** finishWrite of several rows in one statement. */
+export async function finishWrites(db: Db, rows: readonly { id: number; details: Details }[]): Promise<void> {
+  if (rows.length <= 1) {
+    for (const r of rows) await finishWrite(db, r.id, r.details);
+    return;
+  }
+  const q = queryDb(db);
+  const k = q.k as any;
+  const v = kx.valuesTable(db, rows.map((r) => ({ id: r.id, details: JSON.stringify(r.details) })), { id: "bigint", details: "text" }, "v");
+  await retryRows(db, () => atomically(db, 1, () => q.run(k.updateTable(AUDIT).from(v).set((eb: any) => ({ details: eb.ref("v.details") }))
+    .where((eb: any) => eb(kx.rowid(AUDIT), "=", eb.ref("v.id"))))));
 }
 
 /** Deletes `started` rows of writes parked at a stop. */

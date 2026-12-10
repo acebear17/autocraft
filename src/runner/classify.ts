@@ -1,7 +1,8 @@
 // The classify steps: Jev on every item that needs a verdict, then Haiku on the
 // items Jev is under 90 % sure of. When Jev is unavailable (src/agents/jev.ts),
-// Haiku classifies the due items itself and its verdict settles them. Uses the
-// classifiers in src/classify/run.ts.
+// Haiku classifies the due items itself and its verdict settles them. When Jev
+// rate-limits the pass, it waits for Jev (jevPass); those items never go to Haiku.
+// Uses the classifiers in src/classify/run.ts.
 //
 // "Changed" means the classifier's input changed: input_hash is a hash of the
 // classification scheme (labels and rules) and the item as the classifier sees
@@ -10,7 +11,7 @@
 // existed count as changed when the item was updated after the verdict.
 import { refOf, type Item } from "../classify/parse.ts";
 import { takersFirst } from "../agents/call.ts";
-import { jevAvailable } from "../agents/jev.ts";
+import { jevAvailable, jevRateLimitedUntil, jevRateLimitLine } from "../agents/jev.ts";
 import { haikuBatches, runHaiku, runJev, type JevExtraAnswers } from "../classify/run.ts";
 import { prioritizeAnswered } from "../priority/index.ts";
 import type { ClassifyExtras } from "../prompts/index.ts";
@@ -52,7 +53,7 @@ const tally = (ctx: StepContext): Tally => {
   return { sent: (n) => void (asked += n), answered: (pass, n) => { byPass.set(pass, n); ctx.handled(total()); }, asked: () => asked };
 };
 
-/** True while the job may start another chunk: the first chunk of the job always runs, so every job moves the backlog; after it, until the time slice is used. */
+/** True while the job may start another chunk: the first chunk of the job runs (so a job moves the backlog, unless Jev's rate-limit wait ends the pass before it, see jevPass); after it, until the time slice is used. */
 const sliceGuard = (ctx: StepContext): (() => Promise<boolean>) => {
   let first = true;
   return async () => {
@@ -62,24 +63,73 @@ const sliceGuard = (ctx: StepContext): (() => Promise<boolean>) => {
   };
 };
 
-/** What the Jev pass got: the items it classified, and the valid impact answers their requests carried. */
-export type JevPassResult = { done: Set<string> } & JevExtraAnswers;
+/**
+ * What the Jev pass got: the items it classified, and the valid impact answers their requests carried. `limitedUntil`: set when the
+ * pass ended because Jev rate-limits it past the job's time slice, to when the wait ends (ms); the items left wait for the next job.
+ */
+export type JevPassResult = { done: Set<string>; limitedUntil?: number } & JevExtraAnswers;
 
+/** Longest single sleep of a rate-limit wait, so a cancel is seen within it. */
+const WAIT_STEP_MS = 5_000;
+
+/**
+ * Sleeps until `untilMs`, calling `show` at each step (progress lines are throttled); false when the job was cancelled meanwhile.
+ * `current` reads the wait again at each step: the sleep ends when it is over (another call cleared it) and follows a change of its end,
+ * but ends as soon as the end reaches `sliceEnd` (the job's slice end), so the caller's own check ends the pass instead of the job sleeping past its slice.
+ */
+async function sleepUntil(untilMs: number, cancelled: () => Promise<boolean>, show: () => Promise<void>, current: () => Promise<number | null>, sliceEnd: number | null): Promise<boolean> {
+  for (let left = untilMs - Date.now(); left > 0; left = untilMs - Date.now()) {
+    if (await cancelled()) return false;
+    const now = await current();
+    if (now === null) break;
+    untilMs = now;
+    if (sliceEnd !== null && untilMs >= sliceEnd) break;
+    left = untilMs - Date.now();
+    if (left <= 0) break;
+    await show();
+    await new Promise((r) => setTimeout(r, Math.min(left, WAIT_STEP_MS)));
+  }
+  return !await cancelled();
+}
+
+/**
+ * Jev on `todo`, a chunk at a time. Before each chunk it reads the rate-limit wait (src/agents/jev.ts): one that ends within the
+ * job's time slice (or a run without a slice) is slept through, so no chunk is sent until it ends; one that runs past the slice ends
+ * the pass. Items a chunk left because Jev rate-limited it go back to the front of the queue; they never go to Haiku.
+ */
 export async function jevPass(ctx: StepContext, run: string, todo: Item[], hashes: Map<string, string>, t: Tally, more: () => Promise<boolean>, extras?: ReadonlyMap<string, ClassifyExtras>): Promise<JevPassResult> {
   const { db } = ctx;
   const out: JevPassResult = { done: new Set(), impact: new Map(), area: new Map() };
-  for (let i = 0; i < todo.length && !await ctx.cancelled() && await jevAvailable(db) && await more(); i += JEV_CHUNK) {
-    const chunk = todo.slice(i, i + JEV_CHUNK);
-    t.sent(chunk.length);
+  const queue = [...todo];
+  while (queue.length && !await ctx.cancelled() && await jevAvailable(db)) {
+    const until = await jevRateLimitedUntil(db);
+    if (until !== null) {
+      const line = jevRateLimitLine(until), end = ctx.sliceEndsAt();
+      await ctx.progress(line);
+      if (end !== null && until >= end) {
+        ctx.log(`${line}; the wait runs past this job's time slice, so ${queue.length} items are left for the next job`);
+        out.limitedUntil = until;
+        break;
+      }
+      ctx.log(`${line}; waiting before the next chunk`);
+      if (!await sleepUntil(until, ctx.cancelled, () => ctx.progress(line), () => jevRateLimitedUntil(db), end)) break;
+      // Read again: a parallel call may have lengthened the wait, past the slice too (then the check above ends the pass).
+      continue;
+    }
+    if (!await more()) break;
+    const chunk = queue.splice(0, JEV_CHUNK);
     const r = await runJev(db, run, chunk, undefined, hashes, extras, { keepEarlier: true });
+    queue.unshift(...r.limited);
+    t.sent(chunk.length - r.limited.length);
     for (const ref of r.saved) out.done.add(ref);
     for (const [ref, a] of r.impact) out.impact.set(ref, a);
     for (const [ref, a] of r.area) out.area.set(ref, a);
     // Kept now: the job's Haiku pass can wait long for a Task Runner, and a restart meanwhile would lose them.
     await keepJevAnswers(db, PRIORITY, chunk, r.impact, undefined);
     t.answered("jev", out.done.size);
-    await ctx.progress(`Jev: ${Math.min(i + JEV_CHUNK, todo.length)} of ${todo.length} items`);
+    await ctx.progress(`Jev: ${todo.length - queue.length} of ${todo.length} items`);
     if (r.statuses.size) ctx.log(`Jev responses that were not OK in this chunk: ${[...r.statuses].map(([status, n]) => `${n} with status ${status}`).join(", ")}`);
+    if (r.limited.length) ctx.log(`Jev rate-limited this chunk: ${r.limited.length} items wait for Jev`);
   }
   return out;
 }
@@ -174,7 +224,9 @@ export async function jevItems(db: Db, _run: string, mode: "new" | "all", plans:
   return { open, due, hashes };
 }
 
-async function pass(ctx: StepContext, run: string, mode: "new" | "all"): Promise<{ jev: number; due: number; haiku: number; haikuDue: number; haikuAlone: number; aloneDue: number; left: number; asked: number }> {
+type PassResult = { jev: number; due: number; haiku: number; haikuDue: number; haikuAlone: number; aloneDue: number; left: number; asked: number; limitedUntil?: number };
+
+async function pass(ctx: StepContext, run: string, mode: "new" | "all"): Promise<PassResult> {
   const limit = Number(ctx.params.limit);
   ctx.usageRun(run);
   await ctx.progress("Finding items to classify");
@@ -186,7 +238,7 @@ async function pass(ctx: StepContext, run: string, mode: "new" | "all"): Promise
   const t = tally(ctx), more = sliceGuard(ctx);
   const ask = classifyExtras(plans, todo);
   const jevRes = await jevPass(ctx, run, todo, hashes, t, more, ask.extras), jevDone = jevRes.done;
-  // Items Jev did not answer because it is unavailable go to Haiku, which settles them.
+  // Items Jev did not answer because it is unavailable go to Haiku, which settles them. Items Jev rate-limited do not: Jev is up.
   const alone = await ctx.cancelled() || await jevAvailable(ctx.db) ? [] : todo.filter((x) => !jevDone.has(refOf(x)));
   const haikuAlone = alone.length ? await haikuOnlyPass(ctx, run, alone, hashes, t, more) : 0;
   if (alone.length) ctx.log(`Jev unavailable: Haiku classified ${haikuAlone} of ${alone.length} items`);
@@ -201,19 +253,26 @@ async function pass(ctx: StepContext, run: string, mode: "new" | "all"): Promise
   const impact = late ? new Map([...jevRes.impact].filter(([, v]) => PRIORITY.sure(v))) : jevRes.impact;
   const prio = await ctx.cancelled() || !impact.size ? null : await prioritizeAnswered(ctx.db, todo.filter((x) => impact.has(refOf(x))).map((x) => ({ ...x, hash: ask.priority.get(refOf(x))! })), impact, { cancelled: ctx.cancelled, log: ctx.log });
   if (prio) ctx.log(`Priority from the classify requests: ${prio.saved} of ${prio.due} items saved (${prio.haiku} by Haiku where Jev was unsure)`);
-  return { jev, due: due.length, haiku, haikuDue: unsure.length, haikuAlone, aloneDue: alone.length, left, asked: t.asked() };
+  return { jev, due: due.length, haiku, haikuDue: unsure.length, haikuAlone, aloneDue: alone.length, left, asked: t.asked(), ...(jevRes.limitedUntil !== undefined && { limitedUntil: jevRes.limitedUntil }) };
 }
 
 /**
  * A job that sent items and got no answer at all (calls timing out, failing or answering badly) fails, so the failure backoff
- * spaces the retries and the health checks show it; with items left, a done job would be queued again at once.
+ * spaces the retries and the health checks show it; with items left, a done job would be queued again at once. A job that ended
+ * for Jev's rate-limit wait does not fail: its items wait for Jev, and the wait spaces the next calls.
  */
-function failIfUnanswered(r: { jev: number; haiku: number; haikuAlone: number; aloneDue: number; left: number; asked: number }): void {
-  if (!r.asked || r.left <= 0 || r.jev + r.haiku + r.haikuAlone > 0) return;
+function failIfUnanswered(r: PassResult): void {
+  if (!r.asked || r.left <= 0 || r.jev + r.haiku + r.haikuAlone > 0 || r.limitedUntil !== undefined) return;
   throw new Error(r.aloneDue ? `Haiku answered none of ${r.asked} items while Jev was unavailable (${r.left} left)` : `Jev answered none of ${r.asked} items (${r.left} left)`);
 }
 
 const aloneNote = (r: { haikuAlone: number; aloneDue: number }): string => (r.aloneDue ? `Jev unavailable: Haiku classified ${r.haikuAlone} items. ` : "");
+
+/** The rate-limit line of a pass that ended for Jev's wait, as the summary's first sentence. */
+function limitNote(r: PassResult): string {
+  if (r.limitedUntil === undefined) return "";
+  return jevRateLimitLine(r.limitedUntil) + ". ";
+}
 
 export async function classifyNew(ctx: StepContext): Promise<string> {
   const run = await classifyRun(ctx.db);
@@ -223,7 +282,7 @@ export async function classifyNew(ctx: StepContext): Promise<string> {
   if (r.jev || r.haiku || r.haikuAlone) await (await import("../item/auto-rule.ts")).emitAutoEligible(ctx.db, new Date().toISOString()).catch(() => 0);
   failIfUnanswered(r);
   if (!r.due && !r.haikuDue) return `Nothing to classify in run ${run}.`;
-  return `Run ${run}: ${aloneNote(r)}Jev classified ${r.jev} of ${r.due} new or changed items${r.left ? ` (${r.left} left for the next job)` : ""}; Haiku gave a second opinion on ${r.haiku} of ${r.haikuDue}.`;
+  return `Run ${run}: ${limitNote(r)}${aloneNote(r)}Jev classified ${r.jev} of ${r.due} new or changed items${r.left ? ` (${r.left} left for the next job)` : ""}; Haiku gave a second opinion on ${r.haiku} of ${r.haikuDue}.`;
 }
 
 export async function classifyAll(ctx: StepContext): Promise<string> {
@@ -232,5 +291,5 @@ export async function classifyAll(ctx: StepContext): Promise<string> {
   failIfUnanswered(r);
   const complete = r.left === 0 && !await ctx.cancelled();
   if (complete) await setClassifyRun(ctx.db, run, "classify");
-  return `Run ${run}: ${aloneNote(r)}Jev classified ${r.jev} of ${r.due} items without a verdict${r.left ? ` (${r.left} left; start it again to continue)` : ""}; Haiku gave a second opinion on ${r.haiku} of ${r.haikuDue}.${complete ? " The run is now the current one." : ""}`;
+  return `Run ${run}: ${limitNote(r)}${aloneNote(r)}Jev classified ${r.jev} of ${r.due} items without a verdict${r.left ? ` (${r.left} left; start it again to continue)` : ""}; Haiku gave a second opinion on ${r.haiku} of ${r.haikuDue}.${complete ? " The run is now the current one." : ""}`;
 }

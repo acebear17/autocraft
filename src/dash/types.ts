@@ -33,6 +33,8 @@ export type Req = {
   /** The client address as the per-address limits see it (trusted proxy depth applied); absent outside the HTTP server. */
   ip?: string;
   nonce: string;                    // put on every <script> and <style> as nonce="..."
+  /** On a route with `items`: spends more of the login's command-item budget, for items the body's text lists; throws a 429 when it has too few. */
+  spendItems?: (n: number) => void;
 };
 
 export type Res = {
@@ -50,6 +52,8 @@ export type Route = {
   operator?: boolean;               // server returns 403 unless user.role is operator
   /** A GET that aggregates the mirror or runs the embedder: it spends the session's expensive-GET budget (for the given query, when a function). */
   expensive?: true | ((query: URLSearchParams) => boolean);
+  /** A POST that applies commands to items: it spends this many from the login's command-item budget before its handler runs. */
+  items?: (json: unknown) => number;
   /** A GET whose handler asks GitHub or the runner: it runs outside `db.together`, whose callers wait on the database only. */
   external?: true;
   /** A GET list narrowed to the web app's picked project (`Req.scope`); every other route sees every repo the requester may see. */

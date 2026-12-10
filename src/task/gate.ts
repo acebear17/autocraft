@@ -8,12 +8,12 @@ import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { loadTask } from "../data/task/index.ts";
 import { headAccepted } from "../item/facts.ts";
 import { infraLayerOf } from "../effects/infra.ts";
-import { exec, fixupDir, Git, type Exec } from "../github/git.ts";
+import { exec, failReason, fixupDir, Git, GitKilledError, type Exec } from "../github/git.ts";
 import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { NODE_SOURCE, nodeSilencing, rustAttrChange, TEST_PATH } from "./test-guard.ts";
-import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod, SourceRefusedError } from "./build-check.ts";
+import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod, PackagesMissingError, SourceRefusedError } from "./build-check.ts";
 import type { NpmLicenceTarget } from "../worker/node.ts";
 import { npmDependencyChanges, pnpmWorkspaceChanges } from "./pnpm-lock.ts";
 import { packageJsonChanges } from "../core/package-json.ts";
@@ -26,7 +26,9 @@ import { pushBranch, pushOwnBranch, type Writer } from "../github/write.ts";
 import { forkOf } from "../github/fork.ts";
 import { isFork } from "../github/pushable.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
-import { FORK_WORKFLOWS_REASON, PUSH_DENIED, pushFailure, transientError } from "../github/push-error.ts";
+import { FORK_WORKFLOWS_REASON, PUSH_DENIED, pushFailure, transientError, unreadablePush } from "../github/push-error.ts";
+import { CloneIncompleteError, githubRepairFetch, repairClone, type RepairFetch } from "../build/clone-repair.ts";
+import type { ExecResult } from "../github/exec.ts";
 import { Client } from "../mirror.ts";
 import { openImplementationPr } from "./kinds/implement.ts";
 
@@ -42,7 +44,8 @@ export type GateDeps = {
   pushCheck(input: GateInput, db: Db): Promise<GateProblem[]>;
   /**
    * The push with the head lease, recorded in own_pushes. A refusal that says the branch moved or cannot take the push is
-   * `ok: false`; GitHub or the network failing for a moment throws InfraError("github").
+   * `ok: false`; GitHub or the network failing for a moment throws InfraError("github"); objects of the commit AutoCraft's clone
+   * cannot read even after its repair throw CloneIncompleteError, which ends the run on the `clone-incomplete` hold.
    */
   /**
    * `denied`: GitHub refuses the push for good (no access to the branch, a workflow file); only a person can change that.
@@ -90,10 +93,72 @@ export const gateDeps: GateDeps = {
   npmLicences: async (input, packages, db) => await npmLicencesOnPod(db, input, packages, await cloneOf(input), licenceAllowed),
 };
 
-/** `live`: GitHub's PR as it is now (head, state), which the grant reads right before the push. */
-export type PushDeps = { exec: Exec; root: string; live: Live };
+/**
+ * `live`: GitHub's PR as it is now (head, state), which the grant reads right before the push. `repairFetch`: the clone repair's
+ * fetch after a push git could not read an object for (pushRepairing); GitHub's when absent.
+ */
+export type PushDeps = { exec: Exec; root: string; live: Live; repairFetch?: RepairFetch };
 const realPushDeps = (db: Db): PushDeps => ({ exec, root: fixupDir(), live: liveOf(db, new Client(100)) });
 const oneLine = (s: string, max = 300): string => s.replace(/\s+/g, " ").trim().slice(0, max);
+
+/**
+ * Runs `push` of `commit` from AutoCraft's clone `git` of `repo`. When git could not read an object in the clone (unreadablePush: a
+ * fetch cut off partway left a commit without all its trees), it repairs the clone for each parent of the commit (repairClone
+ * with its history) and pushes once more. The commit itself is not repaired: it was made in the clone, and GitHub does not have
+ * it. Objects a parent still lacks after the repair, a second read error, or parents git cannot list throw CloneIncompleteError
+ * (the run ends on the `clone-incomplete` hold); a parent listing that a signal ended (the time limit) throws GitKilledError, and
+ * a repair whose fetch fails throws InfraError("github"). Any other failure of the repair (git or the disk of AutoCraft's side) is
+ * thrown as it is, as on the seed path. Before the second push `still` reads the task's lease again (the repair can take long):
+ * its refusal is returned as `{ refused }` and nothing more is pushed. Any other result is returned for the caller to read.
+ */
+async function pushRepairing(git: Git, repo: string, commit: string, push: () => Promise<ExecResult>, still: () => Promise<string | null>, fetch?: RepairFetch): Promise<ExecResult | { refused: string }> {
+  const first = await push();
+  if (first.code === 0) return first;
+  const unreadable = unreadablePush(first.stderr);
+  if (!unreadable) return first;
+  const listed = await git.git(["rev-parse", `${commit}^@`]);
+  if (listed.signal) throw new GitKilledError(`git rev-parse failed: ${failReason(listed)}`);
+  if (listed.code !== 0) throw new CloneIncompleteError(repo, commit, [unreadable.object ?? commit], `and git could not list the commit's parents to repair them (${oneLine(failReason(listed), 120)})`);
+  const parents = listed.stdout.split("\n").map((l) => l.trim()).filter((l) => /^[0-9a-f]{40,64}$/.test(l));
+  // The repair's fetch is the network's; any other throw of the repair (git, the disk) is not.
+  const fetchOf = fetch ?? githubRepairFetch;
+  const fetchFailed = new WeakSet<object>();
+  const marked: RepairFetch = async (dir, r, sha) => {
+    try {
+      await fetchOf(dir, r, sha);
+    } catch (e) {
+      if (typeof e === "object" && e !== null) fetchFailed.add(e);
+      throw e;
+    }
+  };
+  for (const parent of parents) {
+    let missing: string[];
+    try {
+      missing = (await repairClone(git, repo, parent, { history: true, fetch: marked })).missing;
+    } catch (e) {
+      if (typeof e === "object" && e !== null && fetchFailed.has(e)) {
+        throw new InfraError("github", oneLine(`the repair of AutoCraft's clone of ${repo} at ${parent.slice(0, 8)} failed: ${String((e as Error)?.message ?? e)}`), { cause: e });
+      }
+      throw e;
+    }
+    if (missing.length) throw new CloneIncompleteError(repo, parent, missing);
+  }
+  const refused = await still();
+  if (refused !== null) return { refused };
+  const again = await push();
+  const unread = again.code === 0 ? null : unreadablePush(again.stderr);
+  if (unread) throw new CloneIncompleteError(repo, commit, [unread.object ?? unreadable.object ?? commit], "and the push could not read it after the repair of its parents");
+  return again;
+}
+
+/** The lease of the task's push read again after a repair: the task still runs, the item is neither held, parked nor closed, and the head is the one it started from (the reason it is not, else null). */
+async function stillLeased(db: Db, input: GateInput, d: PushDeps): Promise<string | null> {
+  const { repo, number } = input.task.item;
+  const late = await lease(db, input);
+  if (late.length) return late.map((p) => p.detail).join("; ");
+  const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
+  return "refused" in g ? g.refused : null;
+}
 
 /** AutoCraft's own branch for a PR's conflict resolution, beside the batch branches; each new resolution of the PR replaces it. */
 export const resolutionBranch = (number: number): string => `autocraft/resolved-${number}`;
@@ -111,7 +176,8 @@ export type ResolutionPush = { ok: true; head: string; remote: string; branch: s
  * train car's CI fix (`branch`: carFixBranch): under the task's grant (guardTaskPush: the running task at its head, the PR open there), the resolved merge commit goes to AutoCraft's own
  * branch where the batch branches go (the base repository on the app identity, else the pipeline account's fork), never to the
  * PR's branch. It is a repo write for the PR's merge, which needs neither switch when a person started or approved the PR. A
- * GitHub failure that passes is infra on the github layer; a refusal that stays is `denied`.
+ * GitHub failure that passes is infra on the github layer; a refusal that stays is `denied`. An object AutoCraft's clone cannot
+ * read is repaired once (pushRepairing), and throws CloneIncompleteError when the repair does not help.
  */
 export async function pushResolution(db: Db, input: GateInput, d: PushDeps = realPushDeps(db), branch = resolutionBranch(input.task.item.number)): Promise<ResolutionPush> {
   const { repo, number } = input.task.item;
@@ -124,6 +190,7 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
   const refused = (stderr: string): ResolutionPush => {
     const f = pushFailure(stderr, `GitHub refused the push of ${branch}`);
     if (f.kind === "retry" || f.kind === "superseded") throw new InfraError("github", oneLine(`the push of ${branch} failed: ${f.reason}`));
+    if (f.kind === "unreadable") return { ok: false, detail: oneLine(`the push of ${branch} failed: ${f.reason}`) };
     return { ok: false, denied: true, detail: oneLine(f.kind === "failed" ? `the push of ${branch} failed: ${stderr}` : f.reason) };
   };
   let remote: string;
@@ -137,7 +204,10 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
   }
   const git = new Git(d.exec, d.root, repo);
   await git.init();
-  const r = await pushOwnBranch(w, rg, git, "resolution-push", { repo, number, remote, branch, sha: input.commit }, { task: input.task.id, head: input.base });
+  const r = await pushRepairing(git, repo, input.commit,
+    () => pushOwnBranch(w, rg, git, "resolution-push", { repo, number, remote, branch, sha: input.commit }, { task: input.task.id, head: input.base }),
+    () => stillLeased(db, input, d), d.repairFetch);
+  if ("refused" in r) return { ok: false, detail: oneLine(`the push of ${branch} was not made after the repair of AutoCraft's clone: ${r.refused}`) };
   return r.code === 0 ? { ok: true, head: input.commit, remote, branch } : refused(r.stderr);
 }
 
@@ -146,7 +216,8 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
  * PR on GitHub at the task's starting head) and with git's lease on that head, through write.ts, which records it in own_pushes.
  * The commit is in AutoCraft's clone, where the harness made it. A branch that moved, or a push GitHub refuses
  * for good (no access to the fork, a workflow file, a protected branch), pushes nothing and says why; a failure that passes is
- * infra on the github layer.
+ * infra on the github layer. An object AutoCraft's clone cannot read is repaired once (pushRepairing), and throws
+ * CloneIncompleteError when the repair does not help.
  */
 export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<{ ok: true; head: string } | { ok: false; detail: string; denied?: true; workflows?: true }> {
   const { repo, number } = input.task.item;
@@ -160,8 +231,11 @@ export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPus
   await git.init();
   const w: Writer = { db, login: "core" };
   const changed = input.diff.reduce((n, f) => n + f.patch.split("\n").filter((l) => /^[+-](?![+-]{2} )/.test(l)).length, 0);
-  const r = await pushBranch(w, git, action, g, { remote: row.head_repo, branch: row.head_ref, sha: input.commit },
-    { task: input.task.id, from: input.base, to: input.commit, files: input.diff.map((f) => f.path), changed });
+  const target = { remote: row.head_repo, branch: row.head_ref, sha: input.commit };
+  const r = await pushRepairing(git, repo, input.commit,
+    () => pushBranch(w, git, action, g, target, { task: input.task.id, from: input.base, to: input.commit, files: input.diff.map((f) => f.path), changed }),
+    () => stillLeased(db, input, d), d.repairFetch);
+  if ("refused" in r) return { ok: false, detail: oneLine(`the push was not made after the repair of AutoCraft's clone: ${r.refused}`) };
   if (r.code === 0) return { ok: true, head: input.commit };
   const f = pushFailure(r.stderr, PUSH_DENIED);
   if (f.kind === "retry" && f.infra) throw new InfraError("github", oneLine(f.reason));
@@ -214,9 +288,10 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     if (e instanceof GateCannot) return { pass: false, step, problems: [], cannot: e.cannot };
     const layer = infraLayerOf(e);
     if (layer === null) throw e;
-    const source = e instanceof SourceRefusedError ? { source: e.source } : {};
-    // A refused source's error has the task's whole summary after its own words (SOURCE_SUMMARY_MAX): the setting at its end stays.
-    const max = e instanceof SourceRefusedError ? 600 : 300;
+    const source = e instanceof SourceRefusedError ? { source: e.source } : e instanceof PackagesMissingError ? { packages: e.packages } : {};
+    // A refused source's error has the task's whole summary after its own words (SOURCE_SUMMARY_MAX): the setting at its end
+    // stays. So do the packages a toolchain image lacks.
+    const max = e instanceof SourceRefusedError || e instanceof PackagesMissingError ? 600 : 300;
     return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, max), ...source } };
   }
 }
@@ -273,10 +348,11 @@ type ItemLeaseCode = Extract<GateProblemCode, "task-ended" | "item-parked" | "it
 
 /**
  * The item: the task is still running (a hold, a reopen or a replacing command cancels it), the item is neither parked nor
- * closed, no question is open (I4), and the push is one I8 allows. A task a person asked for (`requestedBy`, whose write access
- * request() checked) carries its own authority at the head they asked at, which the head lease holds. Any other task needs a
- * goal that a person or the automatic rule set, and a starting head that is the accepted head or reached from it by
- * AutoCraft's own pushes.
+ * closed, and the push is one I8 allows. A task a person asked for (`requestedBy`, whose write access request() checked)
+ * carries its own authority at the head they asked at, which the head lease holds, and pushes beside an open question: a
+ * person's command is no blocker to wait on, and next() checks the question against the new head after the push. Any other
+ * task waits while a question is open (I4), and needs a goal that a person or the automatic rule set, and a starting head that
+ * is the accepted head or reached from it by AutoCraft's own pushes.
  */
 export async function itemLease(db: Db, input: GateInput): Promise<GateProblem[]> {
   const { task } = input;
@@ -293,10 +369,10 @@ export async function itemLease(db: Db, input: GateInput): Promise<GateProblem[]
   if (row.state === "merged" || row.state === "closed") add("item-closed", `${ref} is ${row.state}`);
   if (row.state === "parked" || row.parked)
     add("item-parked", `${ref} is ${row.parked?.kind === "backlog" ? "in the backlog" : "on hold"}${row.parked ? ` (${row.parked.by})` : ""}`);
-  const question = await openQuestion(db, task.item);
-  if (question || row.state === "asking") add("question-open", question ? `question ${question.id} is open on ${ref}` : `${ref} is asking a question`);
   const person = task.requestedBy !== null && task.requestedBy.login !== AUTO_RULE;
   if (person) return out;
+  const question = await openQuestion(db, task.item);
+  if (question || row.state === "asking") add("question-open", question ? `question ${question.id} is open on ${ref}` : `${ref} is asking a question`);
   if (row.goal === null || (row.approved ?? row.started) === null) add("no-goal", `nobody set a goal on ${ref}`);
   if (row.kind === "pr" && !(await headAccepted(db, row, input.base)))
     add("head-not-accepted", `the head ${short(input.base)} is not the accepted head ${short(row.acceptedHead)} or reached from it by AutoCraft's own pushes`);

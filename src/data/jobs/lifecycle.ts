@@ -6,10 +6,11 @@ import { atomically } from "../../db/rows.ts";
 import type { Expression, SqlBool } from "kysely";
 import * as kx from "../../db/kx.ts";
 import { MAX_RESUMES, MAX_TOTAL_RESUMES } from "../../runner/resuming.ts";
-import { drainJobItems } from "./items.ts";
+import { mergeDbSites, OTHER_SITE } from "./db-sites.ts";
+import { addJobItems, drainJobItems, jobItemsInsert, sinkJobItems } from "./items.ts";
 import type { HeldRow, LeaseGuard } from "./leases.ts";
 import { nowIso, numberOf } from "./sql.ts";
-import type { JobFlags, JobPatch, JobPulse, JobResult, PulseRow } from "./types.ts";
+import type { JobFlags, JobPatch, JobPulse, JobResult, NewJobItem, PulseRow } from "./types.ts";
 
 const PIPELINE_USER = "pipeline";
 /** The error a job carries once the runner asked it to stop at its deadline or for lack of progress. */
@@ -129,7 +130,7 @@ export async function markResumed(db: Db, rows: { id: number; kind: ResumeKind; 
   // A job the runner dispatched to the job workers stays dispatched, claimable again from now (as a woken one, src/data/jobs/park.ts).
   const batch = async (part: typeof rows, crash: boolean) => await q.all(q.k.updateTable("jobs")
     .set((eb) => ({
-      state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), started_at: null, ended_at: null, pid: null, progress: null, error: null, held_by: null, held_until: null,
+      state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), items_before: eb.ref("items"), acted_before: eb.ref("acted"), started_at: null, ended_at: null, pid: null, progress: null, error: null, held_by: null, held_until: null,
       dispatched_at: eb.case().when("dispatched_at", "is", null).then(eb.lit(null)).else(eb.val(at)).end(),
     }))
     .where(kx.inList(db, "id", part.map((r) => r.id), "bigint")).where("state", "=", "running").where("cancel_requested_at", "is", null)
@@ -198,9 +199,27 @@ export async function loadRunning(db: Db): Promise<HeldRow[]> {
 }
 
 /**
- * One `UPDATE ... RETURNING` that writes progress or counts and returns the cancel flag, stop error and claim time (a select
- * when the patch is empty). It takes only the job's row lock: it sets the job's own progress and counts, which its one
- * pulse chain writes in order, and reads only that row.
+ * Inserts `rows` (at most one batch, kx.batches) beside the statement `then` builds: on Postgres in the same statement, as a
+ * data-modifying WITH; on SQLite, whose statements cost no round trip, as a statement of its own before it, in one transaction with
+ * it, so a failed write inserts no row its retry inserts again.
+ */
+const writeWithItems = <T>(db: Db, rows: readonly NewJobItem[], then: (q: ReturnType<typeof queryDb>["k"]) => Promise<T>): Promise<T> =>
+  atomically(db, rows.length && db.dialect !== "postgres" ? 2 : 1, () => withItems(db, rows, then));
+
+async function withItems<T>(db: Db, rows: readonly NewJobItem[], then: (q: ReturnType<typeof queryDb>["k"]) => Promise<T>): Promise<T> {
+  const q = queryDb(db);
+  if (!rows.length) return await then(q.k);
+  if (db.dialect !== "postgres") {
+    await addJobItems(db, rows);
+    return await then(q.k);
+  }
+  return await then(q.k.with("job_items_in", () => jobItemsInsert(db, rows).returning("job_id")) as unknown as ReturnType<typeof queryDb>["k"]);
+}
+
+/**
+ * One `UPDATE ... RETURNING` that writes progress or counts and the job's item rows (`jobItems`, at most one batch) and returns
+ * the cancel flag, stop error and claim time (a select when the patch has neither). It takes only the job's row lock: it sets the
+ * job's own progress and counts, which its one pulse chain writes in order, and reads only that row.
  */
 export async function pulseJob(db: Db, id: number, patch: JobPatch): Promise<JobFlags> {
   const q = queryDb(db);
@@ -208,22 +227,27 @@ export async function pulseJob(db: Db, id: number, patch: JobPatch): Promise<Job
   if (patch.progress !== undefined) set.progress = patch.progress;
   if (patch.items !== undefined) set.items = patch.items;
   if (patch.acted !== undefined) set.acted = patch.acted;
+  const rows = patch.jobItems ?? [];
   const cols = ["cancel_requested_at", "error", "started_at"] as const;
   const row = Object.keys(set).length
-    ? await atomically(db, 1, () => q.get(q.k.updateTable("jobs").set(set).where("id", "=", id).returning([...cols])))
-    : await q.get(q.k.selectFrom("jobs").select([...cols]).where("id", "=", id));
+    ? await writeWithItems(db, rows, (k) => q.get(k.updateTable("jobs").set(set).where("id", "=", id).returning([...cols])))
+    : rows.length
+      ? await writeWithItems(db, rows, (k) => q.get(k.selectFrom("jobs").select([...cols]).where("id", "=", id)))
+      : await q.get(q.k.selectFrom("jobs").select([...cols]).where("id", "=", id));
   return row ?? { cancel_requested_at: null, error: null, started_at: null };
 }
 
 /**
- * The final writes of `exec.ts` as one update; stats add to the four count columns (integers: Postgres refuses a fraction) so resumed runs accumulate.
+ * The final writes of `exec.ts` as one update; stats add to the four count columns (integers: Postgres refuses a fraction) so resumed runs accumulate,
+ * and their sites to the record of the earlier runs (db_sites, mergeDbSites).
  * It takes only the job's row lock: the row is the job's own, and the update reads nothing else. Its texts (summary, error, usage)
  * travel as parameters, never in a batch's text.
  */
 export async function recordResult(db: Db, id: number, r: JobResult): Promise<void> {
   const q = queryDb(db);
   const s = r.stats;
-  const set: Record<string, unknown> = { ...r.patch };
+  const { jobItems = [], ...patch } = r.patch ?? {};
+  const set: Record<string, unknown> = { ...patch };
   if (r.usage !== undefined) set.usage = r.usage;
   if (r.summary !== undefined) set.summary = r.summary;
   if (r.error !== undefined) set.error = r.error;
@@ -234,9 +258,25 @@ export async function recordResult(db: Db, id: number, r: JobResult): Promise<vo
     set.db_round_trips = (eb: kx.AnyEb) => eb(eb.fn.coalesce("db_round_trips", eb.lit(0)), "+", s.roundTrips);
     set.db_ms = (eb: kx.AnyEb) => eb(eb.fn.coalesce("db_ms", eb.lit(0)), "+", Math.round(s.ms));
     set.effects = (eb: kx.AnyEb) => eb(eb.fn.coalesce("effects", eb.lit(0)), "+", s.effects);
+    // Only this job's own run writes its record, so the one the run read at its start is the latest.
+    if (s.sites) {
+      // A job that ran before sites were recorded has counts and no record: they start as "other", so the record adds up.
+      const c = s.sitesBefore == null ? s.countsBefore : undefined;
+      const unsited = c?.db_statements || c?.db_round_trips
+        ? [new Map([[OTHER_SITE, { statements: Number(c.db_statements ?? 0), roundTrips: Number(c.db_round_trips ?? 0), rows: 0, ms: Number(c.db_ms ?? 0) }]])]
+        : [];
+      set.db_sites = JSON.stringify(mergeDbSites(s.sitesBefore, ...unsited, ...s.sites));
+    }
   }
-  if (!Object.keys(set).length) return;
-  await atomically(db, 1, () => q.run(q.k.updateTable("jobs").set(set as never).where("id", "=", id)));
+  // The rows past one batch (a pulse writes one batch at a time) go first, each batch a statement of its own.
+  const parts = kx.batches(jobItems);
+  const last = parts.pop() ?? [];
+  if (parts.length) await addJobItems(db, parts.flat());
+  if (!Object.keys(set).length) {
+    if (last.length) await addJobItems(db, last);
+    return;
+  }
+  await writeWithItems(db, last, (k) => q.run(k.updateTable("jobs").set(set as never).where("id", "=", id)));
 }
 
 /**
@@ -248,16 +288,21 @@ export async function openJobPulse(db: Db, row: PulseRow, o: { minMs: number }):
   const itemsBefore = row.resumes ? Number(row.items ?? 0) : 0, actedBefore = row.resumes ? Number(row.acted ?? 0) : 0;
   const claimedAt = row.started_at ?? nowIso();
   let pending: JobPatch = {};
-  let flags: JobFlags | null = null, flagsAt = 0;
+  // The claimed row's flags, when it carries them, are as fresh as a pulse read now.
+  let flags: JobFlags | null = row.cancel_requested_at !== undefined && row.error !== undefined ? { cancel_requested_at: row.cancel_requested_at, error: row.error, started_at: row.started_at ?? null } : null;
+  let flagsAt = flags ? Date.now() : 0;
+  /** The job's item rows not written yet: each write takes one batch of them. */
+  let rows: NewJobItem[] = [];
   // Pulses run one after another, so an older count never lands after a newer one.
   let chain: Promise<unknown> = Promise.resolve();
   const doPulse = async (): Promise<JobFlags> => {
-    const patch = pending;
+    const patch = pending, taken = rows.splice(0, kx.BATCH_ROWS);
     pending = {};
     try {
-      flags = await pulseJob(db, row.id, patch);
+      flags = await pulseJob(db, row.id, taken.length ? { ...patch, jobItems: taken } : patch);
     } catch (e) {
       pending = { ...patch, ...pending };
+      rows.unshift(...taken);
       throw e;
     }
     flagsAt = Date.now();
@@ -273,13 +318,14 @@ export async function openJobPulse(db: Db, row: PulseRow, o: { minMs: number }):
   const apart = AsyncLocalStorage.snapshot();
   let timer: NodeJS.Timeout | null = null, writing = false, ended = false;
   const later = (ms: number): void => { if (!ended) timer ??= apart(() => setTimeout(() => { timer = null; write(); }, ms).unref()); };
+  const due = (): boolean => Object.keys(pending).length > 0 || rows.length > 0;
   const write = (): void => {
-    if (writing || !Object.keys(pending).length) return;
+    if (writing || !due()) return;
     writing = true;
     void apart(pulse).catch(() => {}).finally(() => {
       writing = false;
       // Notes made meanwhile, or put back by a write that failed.
-      if (Object.keys(pending).length) later(o.minMs);
+      if (due()) later(o.minMs);
     });
   };
   const lazyWrite = (): void => {
@@ -287,6 +333,11 @@ export async function openJobPulse(db: Db, row: PulseRow, o: { minMs: number }):
     if (due > 0) later(due);
     else write();
   };
+  // The job's item rows (src/runner/job-items.ts) go with the next write; a full batch is written at once.
+  const unsink = sinkJobItems(row.id, (r) => {
+    rows.push(r);
+    if (rows.length >= kx.BATCH_ROWS) write(); else lazyWrite();
+  });
   return {
     progress(text) { pending.progress = text; lazyWrite(); },
     handled(n) { pending.items = itemsBefore + n; lazyWrite(); },
@@ -295,13 +346,15 @@ export async function openJobPulse(db: Db, row: PulseRow, o: { minMs: number }):
     timeUp: async (sliceMs) => { const f = await fresh(); return Date.now() - Date.parse(f.started_at ?? claimedAt) >= sliceMs; },
     async end() {
       ended = true;
+      unsink();
       if (timer) clearTimeout(timer);
       await drainJobItems(db, row.id);
       // A pulse under way that fails puts its patch back.
       await chain;
       const patch = pending;
       pending = {};
-      return patch;
+      const left = rows.splice(0);
+      return left.length ? { ...patch, jobItems: left } : patch;
     },
   };
 }

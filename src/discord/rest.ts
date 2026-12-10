@@ -56,6 +56,8 @@ export class RestError extends Error {
 export const UNKNOWN_CHANNEL = 10003;
 export const UNKNOWN_MESSAGE = 10008;
 export const MISSING_ACCESS = 50001;
+/** An edit in an archived thread; a new message there reopens it. */
+export const THREAD_ARCHIVED = 50083;
 
 export type RestDeps = { token: string; fetch?: typeof fetch; sleep?: (ms: number) => Promise<void>; now?: () => number };
 

@@ -89,8 +89,9 @@ test("the job lifecycle's writes: one round trip each on Postgres, the same rows
     assert.deepEqual(woken, [b]);
     if (!pg) return;
     console.log(`round trips: ${JSON.stringify({ ...rt, failedEnd, park, wake })}`);
-    // The outcome carries texts, so it is a parameterised row write: BEGIN with the fence check, the update, COMMIT.
-    assert.deepEqual(rt, { claim: 1, pid: 1, result: 3, end: 2 });
+    // The outcome carries texts, so it is a parameterised row write: a fenced lone write sends BEGIN with the fence check, the
+    // update and COMMIT as one message.
+    assert.deepEqual(rt, { claim: 1, pid: 1, result: 1, end: 2 });
     // The read, BEGIN, the row with its error, then the leases' release with the COMMIT.
     assert.equal(failedEnd, 4);
     assert.equal(wake, 1);

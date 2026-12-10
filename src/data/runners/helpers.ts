@@ -26,7 +26,7 @@ export function runnerCredentials(db: Db, nowMs: number, liveOnly = true) {
   return q.k.selectFrom("main.mcp_tokens as t").leftJoin("main.remote_helpers as h", "h.token_id", "t.id").leftJoin("main.access as a", "a.login", "t.login")
     .select(["t.id", "t.login", "a.role", "t.label", "t.created_at", "t.expires_at", "t.can_agent", "t.can_answer", "t.last_used_at", "t.machine as token_machine",
       "h.machine", "h.helper_version", "h.readiness", "h.until", "h.reason", "h.harness", "h.models", "h.reserve", "h.usage", "h.reported_at", "h.slots", "h.busy",
-      "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.login_renews_at", "h.interactive_lane", "h.max_calls"])
+      "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.login_renews_at", "h.interactive_lane", "h.max_calls", "t.restricted"])
     .where("t.kind", "=", "runner").$if(liveOnly, (s) => s.where("t.expires_at", ">", new Date(nowMs).toISOString()));
 }
 type Credential = Awaited<ReturnType<ReturnType<typeof runnerCredentials>["execute"]>>[number];
@@ -41,8 +41,10 @@ export const maxCallsOf = (v: number | string | null | undefined): number => {
 export function runnerRowOf(r: Credential): RunnerRow {
   const reported = r.reported_at === null || Number(r.reported_at) === 0 ? null : Number(r.reported_at);
   const has = reported !== null;
+  const restricted = Number(r.restricted) === 1;
   return {
-    tokenId: Number(r.id), login: r.login, role: (r.role as Role | null) ?? null, label: r.label, machine: json<Machine | null>(r.machine ?? r.token_machine, null), helperVersion: r.helper_version ?? null,
+    // A restricted Task Runner has no role: no rule that takes calls for a role counts it (src/remote/restricted.ts).
+    tokenId: Number(r.id), login: r.login, role: restricted ? null : (r.role as Role | null) ?? null, ...(restricted && { restricted: true as const }), label: r.label, machine: json<Machine | null>(r.machine ?? r.token_machine, null), helperVersion: r.helper_version ?? null,
     createdAt: r.created_at, expiresAt: r.expires_at, canAgent: Number(r.can_agent) === 1, canAnswer: Number(r.can_answer) === 1,
     readiness: has ? (r.readiness as Readiness) : null, until: has ? r.until : null, reason: has ? r.reason : null, harness: has ? r.harness : null,
     models: has ? json<Partial<Record<Tier, string>>>(r.models, {}) : {}, reserve: has ? json<Reserve | null>(r.reserve, null) : null, usage: has ? json<unknown>(r.usage, null) : null,
@@ -153,7 +155,7 @@ export async function countFreshRunners(db: Db, now: number): Promise<number> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.remote_helpers as h", "h.token_id", "t.id").innerJoin("main.access as a", "a.login", "t.login")
     .select((eb) => eb.fn.countAll<number>().as("n")).where("a.role", "in", ["maintainer", "operator"])
-    .where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString()).where("h.reported_at", ">=", now - STATUS_FRESH_MS));
+    .where("t.kind", "=", "runner").where("t.restricted", "=", 0).where("t.expires_at", ">", new Date(now).toISOString()).where("h.reported_at", ">=", now - STATUS_FRESH_MS));
   return Number(r?.n ?? 0);
 }
 
@@ -162,7 +164,7 @@ export async function hasFreshRunners(db: Db, logins: string[], now: number): Pr
   if (!logins.length) return new Set();
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.remote_helpers as h", "h.token_id", "t.id").select("t.login").distinct()
-    .where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString()).where("h.reported_at", ">=", now - STATUS_FRESH_MS)
+    .where("t.kind", "=", "runner").where("t.restricted", "=", 0).where("t.expires_at", ">", new Date(now).toISOString()).where("h.reported_at", ">=", now - STATUS_FRESH_MS)
     .where(kx.inList(db, "t.login", logins, "citext")));
   return new Set(rows.map((r) => r.login.toLowerCase()));
 }

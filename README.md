@@ -17,7 +17,7 @@ Every item is sorted by the cheap stages below. The item work then carries each 
 | Classify | Gives each open item one type label and two flags (security, needs decision). Jev goes first and Haiku gives a second opinion where Jev is unsure. The classification feeds the automatic merge rule. | Jev, Haiku, Sonnet, Opus | no |
 | Priority | Gives each open item a level from P0 to P4, then orders the merge queue and the waiting tasks by a work rank. | Jev, Haiku | no |
 | Duplicates | Finds items that describe the same bug or request as another open item, or one closed in the last year, and compares each group. A duplicate is a signal on the items; it closes nothing and never holds a started item. | Jev, Haiku, Opus, Sonnet | no |
-| Label | Writes each settled type label and flag to GitHub in repos whose switch is on. A label a person set is never changed. | none | yes: automatic work on, or a person's start |
+| Label | Writes each settled type label and flag, and the priority label of pull requests, to GitHub in repos whose switch is on. A label a person set is never changed. | none | yes: automatic work on, or a person's start |
 | Item work | Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue. It stops only for a hard blocker, with one question to the repo's maintainers. | Opus, Sonnet, Haiku, Jev | yes: hard blockers only: scope, author work nobody approved, a step failing twice |
 | Status comments | Keeps one status comment per pull request and issue up to date with its state line, in repos that are on and on every item a person started or approved. The item work's status step queues it and its effects step writes it. | none | no |
 | Nightly checks and self-evaluation | Runs the hourly self-evaluation of AutoCraft's own records while the setting eval_repo names a repo. The nightly checks are off with the new core and are rebuilt on it later. | Opus | no |
@@ -143,7 +143,7 @@ autocraft-server sync                   # first sync of the tracked repos
 
 Repo names are unique across owners and case-sensitive. With the GitHub App identity, the app must also be installed on the home owner. See [Tracked repos](docs/operations.md#tracked-repos).
 
-Newly tracked repositories start with automatic work off. Sync, Embed, and Rank run, and what maintainers start or command runs in full. For recurring sync, install and enable the supplied systemd timer (`deploy/systemd/autocraft-sync.timer`) or use the periodic service in the Docker Compose deployment. Running the initial sync does not schedule future runs. `autocraft-server embed` populates vectors. With the default model and an empty cache, the first embedding operation downloads the approximately 34 MB model plus supporting files.
+Newly tracked repositories start with automatic work off. Sync, Embed, and Rank run, and what maintainers start or command runs in full. For recurring sync, install and enable the supplied systemd unit (`deploy/systemd/autocraft-periodic.service`, one long-lived process that also reads webhook items again) or use the periodic service in the Docker Compose deployment. Running the initial sync does not schedule future runs. `autocraft-server embed` populates vectors. With the default model and an empty cache, the first embedding operation downloads the approximately 34 MB model plus supporting files.
 
 ### Start the dashboard and add the first operator
 
@@ -177,12 +177,12 @@ AutoCraft can count how often tracked items are mentioned in Discord channels yo
 
 ### Deployment
 
-`deploy/` holds a production layout that runs the dashboard, runner, sync timer and a daily backup as systemd units of one unprivileged user. It deploys by `git push` to a bare repository.
+`deploy/` holds a production layout that runs the dashboard, runner, periodic sync process and a daily backup as systemd units of one unprivileged user. It deploys by `git push` to a bare repository.
 
 | File | Use |
 |---|---|
 | `autocraft.env.example` | Settings file, for example `/srv/autocraft/config/autocraft.env` |
-| `systemd/` | Dashboard, runner, sync and backup units (`@ROOT@`, `@USER@` placeholders) |
+| `systemd/` | Dashboard, runner, periodic and backup units (`@ROOT@`, `@USER@` placeholders) |
 | `post-receive`, `hook.sh`, `push.sh` | Push-to-deploy: builds a release directory and switches the `app` symlink |
 | `backup.sh` | Consistent SQLite snapshots |
 | `craft-runner.service`, `craft-worker.service` | User units for the runner and the sandbox worker |

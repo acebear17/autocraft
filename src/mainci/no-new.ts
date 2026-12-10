@@ -9,8 +9,8 @@ import { readFailure, type CiFailure, type CompareRead, type FailedCheck, type R
 import { crashed, failedTargets, missedTests, summaryTests, testLocations } from "../core/failure-locations.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
-import { failureIds, failureKey, loadMainFailures, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun, type PrHeadFailures } from "../data/merge/index.ts";
-import { loadLatestMainHeads, loadMainCiAt, loadMainHeadTimes, loadTestedMainHeadBefore, type LatestMainHead, type MainHeadRow } from "../data/mirror/index.ts";
+import { failureIds, failureKey, loadMainCiView, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun, type MainFailures, type MainHead, type PrHeadFailures } from "../data/merge/index.ts";
+import { SETTLED, type LatestMainHead } from "../data/mirror/index.ts";
 import { logSignals } from "../task/ci-triage.ts";
 import { slugOf } from "../owners.ts";
 import { CI_CHECK_NAME } from "../autoci/report.ts";
@@ -117,10 +117,11 @@ export function checkLabel(name: string): string {
 
 /** Main's failures at its red head `sha`, read once and kept; `why` while a log cannot be read, `permanent` when GitHub no longer serves one. */
 async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string): Promise<{ keys: HeadFailures } | { why: string; permanent: boolean }> {
-  const stored = await loadMainFailures(db, repo, sha);
+  const view = await MainView.load(db, repo);
+  const stored = view.failures(sha);
   // A head turns red at its first failed gate check, while the rest still run: a check that failed after the read is read again.
   const isOptional = optionalMatcher(optional);
-  const late = stored?.state === "read" ? (await failedNamesAt(db, repo, sha)).filter((n) => !isOptional(n) && !(n in stored.keys)) : [];
+  const late = stored?.state === "read" ? failedNames(view.row(sha)).filter((n) => !isOptional(n) && !(n in stored.keys)) : [];
   if (stored?.state === "read" && !late.length) return { keys: stored.keys };
   if (stored?.state === "gone") return { why: `main's failure log: ${stored.reason ?? "gone"}`, permanent: true };
   const reading = await readFailure(gh, repo, sha, optional, compareRead(db, repo, sha));
@@ -137,10 +138,67 @@ async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional:
   return { keys };
 }
 
-/** The checks the mirror saw failed at default-branch head `sha`. */
-async function failedNamesAt(db: Db, repo: string, sha: string): Promise<string[]> {
-  const head = (await loadMainCiAt(db, [{ repo, sha }])).get(`${repo}@${sha}`);
+/** The checks the mirror saw failed at a default-branch head. */
+function failedNames(head: MainHead | undefined): string[] {
   try { return head ? (JSON.parse(head.failing) as { name?: string }[]).flatMap((f) => (f.name ? [f.name] : [])) : []; } catch { return []; }
+}
+
+/**
+ * A repo's default-branch heads and their stored failures as one read found them (loadMainCiView): what a comparison with the
+ * default branch reads, in memory, however many heads it looks at.
+ */
+class MainView {
+  readonly #rows: Map<string, MainHead>;
+  readonly #failures: Map<string, MainFailures>;
+
+  private constructor(heads: readonly MainHead[], failures: Map<string, MainFailures>) {
+    this.#rows = new Map(heads.map((h) => [h.head_sha, h]));
+    this.#failures = failures;
+  }
+
+  static async load(db: Db, repo: string): Promise<MainView> {
+    const v = await loadMainCiView(db, repo);
+    return new MainView(v.heads, v.failures);
+  }
+
+  row(sha: string): MainHead | undefined {
+    return this.#rows.get(sha);
+  }
+
+  /** The stored failures of head `sha`, or null when none were read. */
+  failures(sha: string): MainFailures | null {
+    return this.#failures.get(sha) ?? null;
+  }
+
+  /**
+   * The newest head before `head` (by commit time, else first seen, then first seen) whose checks ended or once had a result: the
+   * last commit before it that CI actually tested. Null when none is kept.
+   */
+  testedBefore(head: MainHead): MainHead | null {
+    const key = head.committed_at ?? head.first_seen_at;
+    let best: MainHead | null = null;
+    for (const m of this.#rows.values()) {
+      if (m.head_sha === head.head_sha || !(SETTLED.includes(m.state) || m.settled_state !== null)) continue;
+      const k = m.committed_at ?? m.first_seen_at;
+      if (!(k < key || (k === key && m.first_seen_at < head.first_seen_at))) continue;
+      const bk = best && (best.committed_at ?? best.first_seen_at);
+      if (!best || k > bk! || (k === bk && m.first_seen_at > best.first_seen_at)) best = m;
+    }
+    return best;
+  }
+
+  /** The head the latest poll saw (the newest read, then the newest first seen). */
+  latest(): LatestMainHead | undefined {
+    let best: MainHead | undefined;
+    for (const m of this.#rows.values()) if (!best || m.updated_at > best.updated_at || (m.updated_at === best.updated_at && m.first_seen_at > best.first_seen_at)) best = m;
+    return best && { head_sha: best.head_sha, state: best.state, committed_at: best.committed_at, updated_at: best.updated_at };
+  }
+
+  /** When each kept head was first seen and committed, oldest first (the no-new-failures rule's run bases). */
+  times(): { head_sha: string; first_seen_at: string; committed_at: string | null }[] {
+    return [...this.#rows.values()].sort((a, b) => (a.first_seen_at < b.first_seen_at ? -1 : a.first_seen_at > b.first_seen_at ? 1 : 0))
+      .map((m) => ({ head_sha: m.head_sha, first_seen_at: m.first_seen_at, committed_at: m.committed_at }));
+  }
 }
 
 /** Stored failures of a head that stays unread this long count as new (design 4.3). */
@@ -161,22 +219,22 @@ export async function recordMainFailures(db: Db, gh: Gh, repo: string, sha: stri
  * The default-branch head whose result stands for `sha`: its own row, or for a head whose run was superseded (it tested nothing
  * and never had a result) the newest head before it that CI tested; null when none of them is kept.
  */
-async function testedHeadAt(db: Db, repo: string, sha: string): Promise<MainHeadRow | null> {
-  const head = (await loadMainCiAt(db, [{ repo, sha }])).get(`${repo}@${sha}`);
+function testedHeadAt(view: MainView, sha: string): MainHead | null {
+  const head = view.row(sha);
   if (head?.state !== "superseded" || head.settled_state) return head ?? null;
-  return await loadTestedMainHeadBefore(db, head);
+  return view.testedBefore(head);
 }
 
 /**
  * The checks that failed at the default-branch head `sha` by name (the mirror's and its stored read's); none when it is not red.
  * A superseded head has the checks of the newest head before it that CI tested.
  */
-async function checksRedAt(db: Db, repo: string, sha: string): Promise<Set<string>> {
-  const head = await testedHeadAt(db, repo, sha);
+function checksRedAt(view: MainView, sha: string): Set<string> {
+  const head = testedHeadAt(view, sha);
   if (!head || (head.state !== "red" && head.settled_state !== "red")) return new Set();
   const out = new Set<string>();
   try { for (const f of JSON.parse(head.failing) as { name?: string }[]) if (f.name) out.add(f.name); } catch { /* malformed: none by name */ }
-  const stored = await loadMainFailures(db, repo, head.head_sha);
+  const stored = view.failures(head.head_sha);
   if (stored?.state === "read") for (const name of Object.keys(stored.keys)) out.add(name);
   return out;
 }
@@ -187,16 +245,17 @@ async function checksRedAt(db: Db, repo: string, sha: string): Promise<Set<strin
  */
 export async function checksRedOnDefault(db: Db, repo: string, checks: readonly string[]): Promise<boolean> {
   if (!checks.length) return false;
-  const latest = (await loadLatestMainHeads(db, [repo])).get(repo);
+  const view = await MainView.load(db, repo);
+  const latest = view.latest();
   if (!latest) return false;
   let sha = latest.head_sha;
   if (latest.state === "running" || latest.state === "none") {
-    const row = (await loadMainCiAt(db, [{ repo, sha }])).get(`${repo}@${sha}`);
-    const before = row ? await loadTestedMainHeadBefore(db, row) : null;
+    const row = view.row(sha);
+    const before = row ? view.testedBefore(row) : null;
     if (!before) return false;
     sha = before.head_sha;
   }
-  const red = new Set([...(await checksRedAt(db, repo, sha))].map(checkFamily));
+  const red = new Set([...checksRedAt(view, sha)].map(checkFamily));
   return checks.every((c) => red.has(checkFamily(c)));
 }
 
@@ -204,12 +263,12 @@ export async function checksRedOnDefault(db: Db, repo: string, checks: readonly 
  * What one default-branch head contributes: its failing set, nothing when it is green or its log is gone, `unknown` while unread.
  * A superseded head contributes the set of the newest head before it that CI tested, nothing when none is kept.
  */
-async function setAt(db: Db, repo: string, sha: string, now: number): Promise<Set<string> | "unknown" | "late"> {
-  const own = (await loadMainCiAt(db, [{ repo, sha }])).get(`${repo}@${sha}`);
-  const head = own?.state === "superseded" && !own.settled_state ? await loadTestedMainHeadBefore(db, own) : own;
+function setAt(view: MainView, sha: string, now: number): Set<string> | "unknown" | "late" {
+  const own = view.row(sha);
+  const head = own?.state === "superseded" && !own.settled_state ? view.testedBefore(own) : own;
   if (own && !head) return new Set();
   if (head && head.state !== "red" && head.settled_state !== "red") return new Set();
-  const stored = await loadMainFailures(db, repo, head?.head_sha ?? sha);
+  const stored = view.failures(head?.head_sha ?? sha);
   if (stored?.state === "read") return failureIds(stored.keys);
   if (stored?.state === "gone") return new Set();
   const since = Date.parse(head?.state_changed_at ?? stored?.readAt ?? "");
@@ -426,16 +485,21 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
   if (failing.some(({ f }) => norm(f).some((k) => target.has(k)))) return false;
   if (failing.some((x) => x.run === null && !x.name)) return false;
   const held = o.stored?.latestMain?.(repo);
-  const current = held !== undefined ? held ?? undefined : (await loadLatestMainHeads(db, [repo])).get(repo);
-  const heads = failing.some((x) => x.run) ? await loadMainHeadTimes(db, repo) : [];
-  const sets = new Map<string, Promise<Set<string> | "unknown" | "late">>();
-  const setOf = (sha: string): Promise<Set<string> | "unknown" | "late"> =>
-    sets.get(sha) ?? sets.set(sha, setAt(db, repo, sha, now).then((x) => (typeof x === "string" ? x : new Set([...x].map(bare))))).get(sha)!;
+  // Every head and stored failure the comparison may look at, in one read.
+  const view = await MainView.load(db, repo);
+  const current = held !== undefined ? held ?? undefined : view.latest();
+  const heads = failing.some((x) => x.run) ? view.times() : [];
+  const sets = new Map<string, Set<string> | "unknown" | "late">();
+  const setOf = async (sha: string): Promise<Set<string> | "unknown" | "late"> => {
+    let x = sets.get(sha);
+    if (x === undefined) {
+      const s = setAt(view, sha, now);
+      sets.set(sha, x = typeof s === "string" ? s : new Set([...s].map(bare)));
+    }
+    return x;
+  };
   // By job (checkFamily), so the same job on the default branch's runner label or shard split counts as the same check.
-  const names = new Map<string, Promise<Set<string>>>();
-  const namesOf = (sha: string): Promise<Set<string>> =>
-    names.get(sha) ?? names.set(sha, checksRedAt(db, repo, sha).then((s) => new Set([...s].map(checkFamily)))).get(sha)!;
-  const stored = new Map<string, Promise<Awaited<ReturnType<typeof loadMainFailures>>>>();
+  const namesOf = async (sha: string): Promise<Set<string>> => new Set([...checksRedAt(view, sha)].map(checkFamily));
   /**
    * Whether the default branch's head `sha` stopped the entry's check where the entry's head did; true for an entry of any other
    * check. Either read's parallel run holds the other's step: a read stored before stops were named by their run has a failed
@@ -444,7 +508,7 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
    */
   const sameStop = async (sha: string, stop: Stop | undefined): Promise<boolean> => {
     if (!stop) return true;
-    const m = await (stored.get(sha) ?? stored.set(sha, testedHeadAt(db, repo, sha).then((h) => loadMainFailures(db, repo, h?.head_sha ?? sha))).get(sha)!);
+    const m = view.failures(testedHeadAt(view, sha)?.head_sha ?? sha);
     const there = m?.state === "read" ? m.keys[stop.check] : undefined;
     if (there?.stoppedAt === undefined) return false;
     return there.stoppedAt === stop.step || !!stop.run?.includes(there.stoppedAt) || (!stop.run && !!there.stoppedRun?.includes(stop.step));
@@ -507,7 +571,7 @@ export async function excusedChecks(db: Db, repo: string, at: { head: string; ba
  * while a log is unread. A head whose run was superseded carries the failures of the newest head before it that CI tested.
  */
 export async function mainFailingAt(db: Db, repo: string, sha: string, now: number = Date.now()): Promise<FailingTest[] | "unread"> {
-  const set = await setAt(db, repo, sha, now);
+  const set = setAt(await MainView.load(db, repo), sha, now);
   if (set === "unknown") return "unread";
   // Unread past the bound: the head counts as failing nothing, so every failure of a car on it is new.
   if (set === "late") return [];
@@ -516,7 +580,7 @@ export async function mainFailingAt(db: Db, repo: string, sha: string, now: numb
 
 /** Whether default-branch head `sha`'s failing set is read (mainFailingAt counts a set unread past its bound as empty). */
 export async function mainFailingKnown(db: Db, repo: string, sha: string, now: number = Date.now()): Promise<boolean> {
-  const set = await setAt(db, repo, sha, now);
+  const set = setAt(await MainView.load(db, repo), sha, now);
   return set !== "unknown" && set !== "late";
 }
 

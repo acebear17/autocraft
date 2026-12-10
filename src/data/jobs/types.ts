@@ -1,5 +1,6 @@
 import type { Selectable } from "kysely";
 import type { DB } from "../../db/types.ts";
+import type { DbSiteStats } from "../../db/index.ts";
 import type { HiddenRepos } from "../control/types.ts";
 import type { RefKey } from "../mirror/types.ts";
 
@@ -14,12 +15,20 @@ export type LiveJob = { id: number; step: string; state: JobState; repo: string 
 /** `dispatched`: the runner dispatched it to the job workers (jobs.dispatched_at), `rank` its place in their claim order. */
 export type QueuedJob = { id: number; step: string; repo: string | null; params: string; limit: number | null; requested_by: string; resumes: number; dispatched: boolean; rank: number | null };
 export type RunningState = { id: number; cancel_requested_at: string | null; error: string | null; started_at: string | null; queued: boolean; lastLeaseAt: number | null };
-export type LogCursor = { lastSeq: number; lastNextStart: number; bytes: number[] };
-export type JobPatch = { progress?: string | null; items?: number; acted?: number };
-/** What `openJobPulse` needs of the claimed row: a resumed job's counts add to those of its earlier runs. */
-export type PulseRow = Pick<JobRow, "id"> & Partial<Pick<JobRow, "items" | "acted" | "resumes" | "started_at">>;
+/** A job's stored log: the sequence number and size of every stored chunk, oldest first. */
+export type LogCursor = { kept: { seq: number; bytes: number }[] };
+/** A running job's progress and counts, and `jobItems`, the rows of the items it handled, written by the same statement. */
+export type JobPatch = { progress?: string | null; items?: number; acted?: number; jobItems?: NewJobItem[] };
+/** What `openJobPulse` needs of the claimed row: a resumed job's counts add to those of its earlier runs; its flags, when given, serve the first looks. */
+export type PulseRow = Pick<JobRow, "id"> & Partial<Pick<JobRow, "items" | "acted" | "resumes" | "started_at" | "cancel_requested_at" | "error">>;
 export type JobFlags = { cancel_requested_at: string | null; error: string | null; started_at: string | null };
-export type JobResult = { usage?: string | null; summary?: string | null; error?: string | null; leaseSkips?: number; leaseSkipKeys?: string[]; /** What the pulse had not written yet (`JobPulse.end`). */ patch?: JobPatch; stats?: { statements: number; roundTrips: number; ms: number; effects: number } };
+export type JobResult = { usage?: string | null; summary?: string | null; error?: string | null; leaseSkips?: number; leaseSkipKeys?: string[]; /** What the pulse had not written yet (`JobPulse.end`). */ patch?: JobPatch;
+  /**
+   * What the run cost the database, added to the row's counts. `sites`: this run's statements by call site (DbStats.sites of each of
+   * its meters), added to `sitesBefore`, the record of the earlier runs as the run read it from the row (jobs.db_sites).
+   * `countsBefore`: the row's counts as the run read them, which go to "other" when the row has counts and no record.
+   */
+  stats?: { statements: number; roundTrips: number; ms: number; effects: number; sites?: readonly ReadonlyMap<string, DbSiteStats>[]; sitesBefore?: string | null; countsBefore?: Pick<JobRow, "db_statements" | "db_round_trips" | "db_ms"> } };
 
 /** Buffered progress writer of one running job (replaces `ctx.progress`, `handled`, `acted`, `cancelled`, `timeUp`). */
 export interface JobPulse {
@@ -54,7 +63,8 @@ export type ItemsByBucket = { step: string; bucket: string; items: number };
 
 /** `lane_number`: the PR of a job of a per-item lane (approved or item), null for every other job. */
 export type EndedJob = { step: string; repo: string | null; requested_by: string; id: number; state: JobState; error: string | null; ended_at: string | null; items: number | null; acted: number | null; lease_skips: number | null; lease_skip_keys: string | null; lane_number: number | null };
-export type StreakRow = { step: string; repo: string | null; id: number; state: JobState; error: string | null; ended_at: string | null; lane_number: number | null };
+/** `items_before`, `acted_before`: the counts the job's last run began with (a resume or park carries them). */
+export type StreakRow = { step: string; repo: string | null; id: number; state: JobState; error: string | null; ended_at: string | null; items: number | null; acted: number | null; items_before: number | null; acted_before: number | null; lane_number: number | null };
 export type FpRecord = { job: number | null; fp: string };
 export type LaneInputs = {
   live: LiveJob[];
@@ -70,5 +80,14 @@ export type LaneStateKind = "fp" | "reset" | "cursor" | "mark";
 export type LaneStateRow = { kind: LaneStateKind; step: string; repo: string; value: string; job_id: number | null; at: string };
 export type LaneStatePut = { kind: LaneStateKind; step: string; repo?: string; value: string; job_id?: number | null };
 
-export type StatRow = { scope: string; minute: string; statements: number; round_trips: number; ms: number; calls: number };
+/**
+ * One db_stats row: a path's (or a process's, `process:<role>`) minute. `calls` counts the path's rounds; `units` what they handled;
+ * the queue ages and the process readings are the largest written for the minute. The optional columns default to 0.
+ */
+export type StatRow = {
+  scope: string; minute: string; statements: number; round_trips: number; ms: number; calls: number;
+  units?: number; queue_p95_ms?: number; queue_oldest_ms?: number; loop_use?: number; idle_rtt_ms?: number;
+};
+/** A db_stats row as read back, every column present. */
+export type PathStatRow = Required<StatRow>;
 export type StepQueryStat = { step: string; items: number; effects: number; statements: number; round_trips: number; ms: number; started_at: string };

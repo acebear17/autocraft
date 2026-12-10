@@ -8,8 +8,8 @@
 // FAKE_CLAUDE_LATER_TURN=<ms> (with FAKE_CLAUDE_STEER_WAIT): the user message it waited for gets a further turn: a first result
 // without `steered`, an assistant event, <ms> of silence, then the result above.
 // FAKE_CLAUDE_LINGER set: after its result it never exits, not even once stdin ends, until a signal stops it.
-// FAKE_CLAUDE_RESULT_AT_EOF set: it prints an assistant event that ends its turn (stop_reason "end_turn") and holds its result
-// until stdin ends.
+// FAKE_CLAUDE_RESULT_AT_EOF set: it prints an assistant event that ends its turn (stop_reason FAKE_CLAUDE_STOP_REASON, default
+// "end_turn") and holds its result until stdin ends.
 // With none of FAKE_CLAUDE_STEER_WAIT, FAKE_CLAUDE_LINGER and FAKE_CLAUDE_RESULT_AT_EOF set it behaves as claude does with stdin
 // kept open: its main-session assistant events carry `stop_reason: null`, and it holds its result until stdin ends. It prints a
 // text event, a tool_use event and the tool_result, waits FAKE_CLAUDE_TURN_MS (default 0), prints its final text event and reads
@@ -79,7 +79,7 @@ if (streamed && process.env.FAKE_CLAUDE_STEER_WAIT) {
   report.steered = steered;
 }
 if (streamed && process.env.FAKE_CLAUDE_RESULT_AT_EOF) {
-  say({ type: "assistant", session_id: session, parent_tool_use_id: null, message: { id: "msg_1", role: "assistant", content: [{ type: "text", text: "Done." }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } } });
+  say({ type: "assistant", session_id: session, parent_tool_use_id: null, message: { id: "msg_1", role: "assistant", content: [{ type: "text", text: "Done." }], stop_reason: process.env.FAKE_CLAUDE_STOP_REASON || "end_turn", usage: { input_tokens: 1, output_tokens: 1 } } });
   while ((await next()) !== null) { /* the result comes once stdin ends */ }
 }
 const result = (r, turns) => say({ type: "result", subtype: "success", is_error: false, result: JSON.stringify(r, null, 1), session_id: session, num_turns: turns, total_cost_usd: 0, usage: { input_tokens: stdin.length, output_tokens: 1 } });

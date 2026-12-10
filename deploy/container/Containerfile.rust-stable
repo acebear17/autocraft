@@ -1,7 +1,8 @@
 # Toolchain image "rust-stable" for build pods (kubernetes build environments, docs/operations.md "Build pods").
 # The pods cannot build images or install packages, so this image carries what the craft apps' CI gates commonly
-# install: the windowing, GL/Vulkan, GTK, font, audio and D-Bus development packages, plus clippy and rustfmt. A task
-# whose CI gate names a package missing here fails with that package named.
+# install: the windowing, GL/Vulkan, GTK, font, audio and D-Bus development packages, ffmpeg, plus clippy and rustfmt. A
+# task whose CI gate names a package missing here ends on the named `packages:<repo>` wait with the packages named, and
+# stays there until this toolchain's image reference changes (`envs set --toolchain-image`); then it runs once more.
 #
 # Workspace pods (AUTO-27) use the same image: Xvfb and Mesa's software Vulkan (lavapipe) and GL (llvmpipe) to
 # run the app headless, ImageMagick and x11-utils for screenshots, ripgrep for the grep tool, and fallback fonts
@@ -34,7 +35,7 @@ RUN set -eux; \
       pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libxrandr-dev libxi-dev libxcursor-dev \
       libgl1-mesa-dev libegl1 libvulkan1 mesa-vulkan-drivers libgtk-3-dev libfontconfig1-dev libfreetype-dev \
       libasound2-dev libdbus-1-dev poppler-utils qpdf libxkbcommon-x11-0 libxcb-xkb1 \
-      xvfb x11-utils xauth libgl1-mesa-dri imagemagick ripgrep \
+      xvfb x11-utils xauth libgl1-mesa-dri imagemagick ripgrep ffmpeg \
       fonts-dejavu-core fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji; \
     rm -rf /var/lib/apt/lists/*; \
     rustup component add clippy rustfmt; \

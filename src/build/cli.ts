@@ -8,7 +8,6 @@ import type { CacheReport, EnvKind, KubeSettings } from "../../web/src/api/types
 import { envVar } from "../env.ts";
 import { addWorkspaceCalls, claimSession, loadCheckpoint, loadRepoToolchains, loadSessions, loadToolCalls, loadWorkspaceCalls, loadWorkspacePage, loadWorkspaces, patchSessions } from "../data/build/index.ts";
 import { loadTrackedRepos, readConfig, saveSettings, SETTINGS } from "../data/control/index.ts";
-import { loadRepos } from "../data/mirror/index.ts";
 import { loadCallReply } from "../data/runners/index.ts";
 import { warmLineText } from "./warm-status.ts";
 import { cacheReport } from "./caches.ts";
@@ -465,8 +464,6 @@ async function enqueueTest(db: Db, args: string[]): Promise<void> {
   if (!os || !repo || !sha) die(USAGE);
   if (!OS.includes(os)) die(`--env-requires must be one of ${OS.join(", ")}`);
   if (!(await loadTrackedRepos(db, [repo])).has(repo)) die(`${repo} is not a tracked repo`);
-  const vis = (await loadRepos(db, { names: [repo], all: true })).get(repo)?.visibility;
-  if (vis?.toLowerCase() !== "public") die(`${repo} is not public; workers fetch source anonymously`);
   const build = opt.has("build");
   const tc = build ? await repoToolchain(db, repo) : null;
   const id = await run(async () => await createTask(db, {

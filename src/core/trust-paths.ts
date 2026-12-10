@@ -4,7 +4,7 @@
 import { isInstructionPath } from "../sandbox/instruction-paths.ts";
 
 /** Markdown files that instruct coding agents. */
-export const AGENT_DOCS = /^(claude(\.local)?|agents|gemini|copilot-instructions|roadmap)\.md$/i;
+export const AGENT_DOCS = /^(claude(\.local)?|agents|gemini|copilot-instructions)\.md$/i;
 /** Directories whose content runs or configures tools (lowercase). */
 export const TRUST_DIRS = new Set([".cargo", ".github", ".vscode", ".devcontainer", ".config", ".husky"]);
 /** Files whose content runs or configures tools (lowercase names). */

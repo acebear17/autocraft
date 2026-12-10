@@ -29,7 +29,8 @@ export async function sweep(ctx: PassCtx, train: Train): Promise<void> {
     const red = await movedFrom(ctx.db, c);
     if (red.id !== c.id) kept.add(red.id);
   }
-  const ended = (await loadEndedCarBranches(ctx.db, repo, BRANCH_SWEEP * 5)).filter((b) => !active.has(b.id));
+  const early = ctx.early && [...ctx.early.cars].every((id) => active.has(id)) ? ctx.early.ended : null;
+  const ended = (early ?? await loadEndedCarBranches(ctx.db, repo, BRANCH_SWEEP * 5)).filter((b) => !active.has(b.id));
   if (!ended.length) return;
   const prs = [...new Set(ended.flatMap((b) => (b.prNumber === null ? [] : [b.prNumber])))];
   const live = new Map((prs.length ? await refreshChecks(ctx.db, ctx.deps.querier, repo, prs) : []).map((c) => [c.number, c.state]));

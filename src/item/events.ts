@@ -3,29 +3,38 @@
 // inbox, src/data/item/inbox.ts), so a crash after the commit or a failed reduce loses none: the item step applies what
 // is left. T1.3.
 import type { Db } from "../db/index.ts";
+import { noteUnits } from "../db/path-meter.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
-import { addInbox, claimDueInbox, removeInbox, retryInbox } from "../data/item/index.ts";
+import { addInbox, claimDueInbox, findInbox, inboxTries, releaseInbox, removeInbox, removeInboxEvent, removeInboxMany, resumeInbox, retryInbox, type InboxRow } from "../data/item/index.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 import type { CloseWaitKind } from "../merge/train/types.ts";
 import { noteEmit, underEmitter } from "./step-stats.ts";
 import { REVIEWS_READ } from "../merge/writer-reviews.ts";
-import { INBOX_LEASE_MS, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
+import { INBOX_LEASE_MS, itemId, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
+import type { RecheckRounds } from "./reduce.ts";
 
 /**
  * Hands events to the reducer. Inside a write transaction they are stored with it and applied once it has committed, so an
  * emitter's own write never waits on the reducer, a rolled-back write sends nothing, and a crash in between leaves them to
- * the item step. Outside one they are applied at once. An event the reducer fails on is kept and tried again on the retry
- * series (INFRA_BACKOFF_MS); a failure never reaches the emitter.
+ * the item step. Outside one they are applied at once. An event the reducer fails on is kept, in one inbox row however often it
+ * fails or is sent again, and tried again on the retry series (INFRA_BACKOFF_MS); a failure never reaches the emitter.
  */
 export async function emit(db: Db, ...events: Event[]): Promise<void> {
   if (!events.length || !(await coreOn(db))) return;
+  await emitOn(db, events);
+}
+
+/**
+ * emit() for a caller that read the core's switch itself and found it on: one that reads it before its write, so the setting's
+ * row stays out of what the write reads.
+ */
+export async function emitOn(db: Db, events: readonly Event[]): Promise<void> {
+  if (!events.length) return;
   noteEmit(events);
   const at = new Date().toISOString();
   if (db.inTransaction("write")) {
     const ids = await addInbox(db, events, at, new Date(Date.parse(at) + INBOX_LEASE_MS).toISOString());
-    db.afterCommit(async () => {
-      for (let i = 0; i < events.length; i++) await applyOne(db, events[i]!, { id: ids[i] ?? null, tries: 0 });
-    });
+    db.afterCommit(() => applyPage(db, events, ids));
     return;
   }
   for (const e of events) await applyOne(db, e, { id: null, tries: 0 });
@@ -33,45 +42,171 @@ export async function emit(db: Db, ...events: Event[]): Promise<void> {
 
 /**
  * Applies the inbox rows due by `now` (a commit that never applied its events, a retry come due). Returns how many it
- * applied. Called by the item step (src/runner/core-steps.ts).
+ * applied. Called by the item step (src/runner/core-steps.ts). `timeUp`: true once the step's job used its slice of its deadline;
+ * the drain then starts no further row, and the rows it claimed and did not start are due again at once. A re-check goes in parts
+ * (applyInParts): a part the deadline stopped keeps where it got to on its row, and the next drain goes on from there.
  */
-export async function drainInbox(db: Db, now: string, limit = 200): Promise<number> {
+export async function drainInbox(db: Db, now: string, limit = 200, o: { timeUp?: () => Promise<boolean> } = {}): Promise<number> {
   if (!(await coreOn(db))) return 0;
   const rows = await claimDueInbox(db, now, new Date(Date.parse(now) + INBOX_LEASE_MS).toISOString(), limit);
   let applied = 0;
-  for (const r of rows) if (await applyOne(db, r.event, { id: r.id, tries: r.tries })) applied++;
+  const done: typeof rows = [];
+  for (const [i, r] of rows.entries()) {
+    if (o.timeUp && (await o.timeUp())) {
+      await releaseInbox(db, rows.slice(i).map((x) => x.id), now);
+      break;
+    }
+    const parts = isRecheck(r.event) && r.event.kind !== "runner-changed";
+    const result = parts ? await applyInParts(db, r.event as RecheckEvent, r, now, o.timeUp) : await applyOne(db, r.event, { id: r.id, tries: r.tries });
+    if (result === true) { applied++; done.push(r); }
+    if (result === "stopped") {
+      await releaseInbox(db, rows.slice(i + 1).map((x) => x.id), now);
+      break;
+    }
+  }
+  // For the `core-inbox` round (src/runner/core-steps.ts itemStep): the rows applied, aged from when each was stored. A row kept
+  // for a retry counts when it is applied.
+  const t = Date.now();
+  noteUnits(applied, { ages: done.flatMap((r) => (r.createdAt ? [t - Date.parse(r.createdAt)] : [])) });
   return applied;
 }
 
-/** Applies one event; its inbox row is deleted once applied, or kept for a retry (one is added for an event that had none). */
-async function applyOne(db: Db, e: Event, row: { id: number | null; tries: number }): Promise<boolean> {
+/**
+ * Applies a stored re-check from where an earlier part stopped (RecheckRounds): true when every item was tried and the row is
+ * deleted; "stopped" when `timeUp` ended the part, which leaves the row due again at `now` with where it got to; false when the
+ * re-check failed, which keeps the row for a retry (keep), also with where it got to.
+ */
+async function applyInParts(db: Db, e: RecheckEvent, row: InboxRow, now: string, timeUp?: () => Promise<boolean>): Promise<boolean | "stopped"> {
+  const { reduce } = await import("./reduce.ts");
+  const from = row.resumeAfter ?? null;
+  // The row's claim lasts INBOX_LEASE_MS: a part that runs longer takes it again (with where it got to) before it runs out, so no
+  // other drain starts the same re-check meanwhile.
+  let leaseEnds = Date.now() + INBOX_LEASE_MS;
+  const rounds: RecheckRounds = {
+    after: from,
+    stop: async () => {
+      if (Date.now() > leaseEnds - INBOX_LEASE_MS / 5) {
+        leaseEnds = Date.now() + INBOX_LEASE_MS;
+        await resumeInbox(db, row.id, rounds.after, new Date(leaseEnds).toISOString());
+      }
+      return timeUp ? await timeUp() : false;
+    },
+  };
+  try {
+    await underEmitter(e, () => reduce(db, e, { rounds }));
+  } catch (err) {
+    if (rounds.after !== from) await resumeInbox(db, row.id, rounds.after, now).catch(() => {});
+    await keep(db, e, { id: row.id, tries: row.tries }, err);
+    return false;
+  }
+  if (!rounds.done) {
+    await resumeInbox(db, row.id, rounds.after, now);
+    return "stopped";
+  }
+  try {
+    await removeInbox(db, row.id);
+  } catch {
+    // Applied: a row left behind is applied again from where it got to, which changes nothing.
+  }
+  return true;
+}
+
+type InboxRef = { id: number | null; tries: number };
+
+/**
+ * Applies the events a write committed with their inbox rows `ids` (in the events' order). The item events of the kinds a page
+ * carries (FOLDS) go to the reducer together, each item's in one step (reduceBatch), and their rows are deleted in one statement;
+ * an item that failed keeps its rows for a retry. An item with an event of another kind, and the re-check events, are applied one
+ * by one after them, in order. When the page's reads fail, every event is applied one by one.
+ */
+async function applyPage(db: Db, events: readonly Event[], ids: readonly number[]): Promise<void> {
+  const { FOLDS, reduceBatch } = await import("./reduce.ts");
+  const groups = new Map<string, { item: ItemEvent["item"]; events: ItemEvent[]; rows: InboxRef[] }>();
+  const rest: [Event, InboxRef][] = [];
+  for (const [i, e] of events.entries()) {
+    const row = { id: ids[i] ?? null, tries: 0 };
+    if (!isItemEvent(e)) { rest.push([e, row]); continue; }
+    const id = itemId(e.item);
+    const g = groups.get(id) ?? groups.set(id, { item: e.item, events: [], rows: [] }).get(id)!;
+    g.events.push(e);
+    g.rows.push(row);
+  }
+  const page = [...groups.values()].filter((g) => g.events.every((e) => FOLDS.includes(e.kind)));
+  const alone = [...groups.values()].filter((g) => !page.includes(g));
+  if (page.length) {
+    const done = await reduceBatch(db, page.map((g) => ({ item: g.item, events: g.events }))).catch((err: unknown) => {
+      console.error(`core: the page of ${page.length} items was not applied together; each event is applied alone: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    });
+    if (!done) {
+      for (const g of page) for (const [i, e] of g.events.entries()) await applyOne(db, e, g.rows[i]!);
+    } else {
+      const applied: number[] = [];
+      for (const g of page) {
+        const err = done.has(itemId(g.item)) ? done.get(itemId(g.item)) : new Error("not reduced");
+        if (err === null) applied.push(...g.rows.flatMap((r) => (r.id !== null ? [r.id] : [])));
+        else for (const [i, e] of g.events.entries()) await keep(db, e, g.rows[i]!, err);
+      }
+      try {
+        await removeInboxMany(db, applied);
+      } catch {
+        // Applied: rows left behind are applied again, which changes nothing (eventKeyOf).
+      }
+    }
+  }
+  for (const g of alone) for (const [i, e] of g.events.entries()) await applyOne(db, e, g.rows[i]!);
+  for (const [e, row] of rest) await applyOne(db, e, row);
+}
+
+/**
+ * Keeps an event the reducer failed on for a retry on the INFRA_BACKOFF_MS series. An event has one row (addInbox): one that had
+ * none gets it, or finds the row an earlier failure of the same event left. The retry series counts the first failure, the drain's
+ * retries and a copy stored again in a write; a failed copy sent without a row id (a resend) leaves a row that has failed as it is.
+ */
+async function keep(db: Db, e: Event, row: InboxRef, err: unknown): Promise<void> {
+  const error = err instanceof Error ? err.message : String(err);
+  const at = new Date().toISOString();
+  const where = `${e.kind}${isItemEvent(e) ? ` on ${e.item.repo}#${e.item.number}` : ""}`;
+  try {
+    const kept = row.id === null ? await findInbox(db, e) : null;
+    // The task step sends a lost run end again on each of its jobs: counted, those would use up the series before its backoffs.
+    if (kept && kept.tries > 0) {
+      console.error(`core: event ${where} not applied again; its inbox row keeps its retries: ${error}`);
+      return;
+    }
+    const id = row.id ?? kept?.id ?? (await addInbox(db, [e], at, new Date(Date.parse(at) + INBOX_LEASE_MS).toISOString()))[0];
+    if (id === undefined) throw new Error("no inbox row");
+    // The row may hold earlier failures of the same event (a copy emitted again): its tries go on from there.
+    const tries = Math.max(row.tries, await inboxTries(db, id)) + 1;
+    const nextAt = tries <= INFRA_BACKOFF_MS.length ? new Date(Date.parse(at) + INFRA_BACKOFF_MS[tries - 1]!).toISOString() : null;
+    console.error(`core: event ${where} not applied (try ${tries})${nextAt ? `; tried again at ${nextAt}` : "; kept until new code"}: ${error}`);
+    await retryInbox(db, id, { tries, nextAt, at, error });
+  } catch (failed) {
+    console.error(`core: event ${where} not applied: ${error}`);
+    console.error(`core: event ${e.kind} could not be kept for a retry: ${failed instanceof Error ? failed.message : String(failed)}`);
+  }
+}
+
+/** The events the task step sends again when their run's end was not applied (src/runner/core-steps.ts taskStep). */
+const RESENT: readonly EventKind[] = ["run-ended", "run-lost"];
+
+/** Applies one event; its inbox row is deleted once applied, or kept for a retry (keep). */
+async function applyOne(db: Db, e: Event, row: InboxRef): Promise<boolean> {
   // Loaded when an event is applied: emitters (the mirror, runners, the GitHub writer) sit below the item core, and a static
   // import would make every module that reads them load the whole core (an import cycle).
   const { reduce } = await import("./reduce.ts");
   try {
     await underEmitter(e, () => reduce(db, e));
   } catch (err) {
-    const error = err instanceof Error ? err.message : String(err);
-    const at = new Date().toISOString();
-    const tries = row.tries + 1;
-    const nextAt = tries <= INFRA_BACKOFF_MS.length ? new Date(Date.parse(at) + INFRA_BACKOFF_MS[tries - 1]!).toISOString() : null;
-    console.error(`core: event ${e.kind}${isItemEvent(e) ? ` on ${e.item.repo}#${e.item.number}` : ""} not applied${nextAt ? `; tried again at ${nextAt}` : "; kept until new code"}: ${error}`);
-    try {
-      if (row.id === null) {
-        const [id] = await addInbox(db, [e], at, nextAt ?? at);
-        if (id !== undefined) await retryInbox(db, id, { tries, nextAt, at, error });
-      } else await retryInbox(db, row.id, { tries, nextAt, at, error });
-    } catch (keep) {
-      console.error(`core: event ${e.kind} could not be kept for a retry: ${keep instanceof Error ? keep.message : String(keep)}`);
-    }
+    await keep(db, e, row, err);
     return false;
   }
-  if (row.id !== null) {
-    try {
-      await removeInbox(db, row.id);
-    } catch {
-      // Applied: a row left behind is applied again, which changes nothing (eventKeyOf).
-    }
+  try {
+    if (row.id !== null) await removeInbox(db, row.id);
+    // A resent run end that applied now ends the row its earlier failures left, which would otherwise show as failed.
+    else if (RESENT.includes(e.kind)) await removeInboxEvent(db, e);
+  } catch {
+    // Applied: a row left behind is applied again, which changes nothing (eventKeyOf).
   }
   return true;
 }
@@ -145,6 +280,7 @@ export function closeWords(kind: CloseWaitKind): string {
     case "slots": return "a running car to finish";
     case "repin": return "the repin of the car ahead";
     case "red": return "the failed car ahead to be resolved";
+    case "publish": return "cars to publish again";
   }
 }
 
@@ -199,7 +335,10 @@ function what(event: ItemEvent): string {
         case "needs-resolution": return `Does not merge onto ${short(m.base)} in the landing queue: its conflict is resolved there`;
         case "car-fix-ended": return `Its merge car no longer waits for the triage of its failure: ${m.reason}`;
         case "needs-car-fix": return `Its merge car failed with no pull request named in the log: a model triages the failure on the car and fixes it where the fix is clear, kept with this pull request`;
-        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the landing queue` : `In the landing queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
+        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the landing queue`
+          : m.place.wait.kind === "unreadable" ? `In the landing queue: cars are built without it because ${m.place.wait.why}`
+          : m.place.wait.kind === "resolution" ? `In the landing queue: its conflict resolution waits for #${m.place.wait.behind}'s, whose changes conflict with its own`
+          : `In the landing queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
       }
     }
   }

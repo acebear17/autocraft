@@ -9,6 +9,7 @@ import type { Db } from "../../db/index.ts";
 import { addGateRecord, pinMergedDefault } from "../../data/task/index.ts";
 import { recordRefusal, type RefusalWhy } from "../../data/landing/index.ts";
 import { loadItems, loadRepos, refKey } from "../../data/mirror/index.ts";
+import { CloneIncompleteError, NAMED_MISSING } from "../../build/clone-repair.ts";
 import { InfraError, infraLayerOf } from "../../effects/infra.ts";
 import { exec, failReason, fixupDir, Git, GitKilledError } from "../../github/git.ts";
 import { commitIdentity, githubIdentity } from "../../github/identity.ts";
@@ -283,9 +284,14 @@ export function reportEnd(r: SessionReport, repo: string): RunEnd {
  * A run of a harness merge kind that ended before its end: an error a layer raised is infra; anything else fails the try as
  * AutoCraft's own. A park (the gate waits for a build task), a stop of the job or the task, and AutoCraft's own fault are no end of
  * the try: they go on to the task step, as a session run's do (src/task/session.ts runTask), so a parked run goes on when woken.
+ * A commit AutoCraft's clone lacks objects of after a repair (CloneIncompleteError, from a push of the merge) is neither: it ends
+ * `clone-incomplete`, keyed on the task's head (`task`), as runTask ends it, so the item waits for a new head instead of a retry.
  */
-export function harnessError(e: unknown): RunEnd {
+export function harnessError(e: unknown, task?: Pick<Task, "headAtStart">): RunEnd {
   if (e instanceof ParkedError || e instanceof StoppedError || e instanceof HarnessFault) throw e;
+  if (e instanceof CloneIncompleteError) {
+    return { end: "clone-incomplete", head: task?.headAtStart ?? e.sha, on: "pr", missing: e.missing.slice(0, NAMED_MISSING), lacks: e.missing.length, error: e.message };
+  }
   const layer = infraLayerOf(e);
   if (layer) return { end: "infra", layer, error: (e as Error).message };
   return ownFailed(`the harness failed: ${(e as Error).message}`);
@@ -340,6 +346,6 @@ export async function runUpdate(db: Db, task: Task, run: TaskRun, deps: MergeDep
     }
     return await pushCleanMerge(db, task, run, side, m.tree, deps);
   } catch (e) {
-    return harnessError(e);
+    return harnessError(e, task);
   }
 }

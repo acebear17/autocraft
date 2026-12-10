@@ -14,13 +14,18 @@ import { test } from "node:test";
 import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
 import { createEnv, hello } from "../src/build/envs.ts";
 import { appendLog, claim, createTask, finishTask } from "../src/build/tasks.ts";
+import { packagesMissingText } from "../src/build/pods.ts";
+import { loadTasks } from "../src/data/build/index.ts";
+import { readBuildTest } from "../src/task/build-check.ts";
 import { sessionsOf } from "../src/data/task/sessions.ts";
+import { insertRun, insertTask, moveTask } from "../src/data/task/index.ts";
+import { saveSettings } from "../src/data/control/settings.ts";
 import type { GateInput, GateResult, KindModule, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
 import { CLIPPY_ERR_ARTIFACT, lintPlan, readLint } from "../src/task/lint/index.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
 import { fitDiscussion, liveEntries, type LivePr, type Writers } from "../src/task/review/discussion.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
-import { DEPENDENCY_FETCH_DOWN, logsFirst, runTask, sessionInput, sessionFor, TaskStoppedError, WORKSPACE_STOPPED, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
+import { DEPENDENCY_FETCH_DOWN, logsFirst, runTask, sessionDeps, sessionInput, sessionFor, TaskStoppedError, WORKSPACE_STOPPED, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
 import type { InputFile, Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
@@ -234,11 +239,30 @@ test("a lint step the change made fail, or cargo stopping before it built, is a 
   assert.ok(u.kind === "infra-failed" && u.infra === "network", "an unreachable registry is no finding for the model");
   const staleOnBase = await lintTask(source);
   await failFetch(staleOnBase, STALE);
-  assert.equal((await readLint(db, staleOnBase)).kind, "infra-failed", "a lock file the change did not touch is not the change's failure");
+  const onBase = await readLint(db, staleOnBase);
+  assert.equal(onBase.kind, "infra-failed", "a lock file the change did not touch is not the change's failure");
+  assert.ok(onBase.kind === "infra-failed" && onBase.staleLock === true, "a lock file stale at the base is marked as such");
+  assert.notEqual(onBase.kind === "infra-failed" ? onBase.infra : undefined, "network", "a lock file stale at the base is no network failure to retry");
 
   const lost = await lintTask();
   await finishTask(db, env, lost, { results: [], summary: "the pod was evicted", failed: true });
   assert.equal((await readLint(db, lost)).kind, "infra-failed");
+  const plain = await readLint(db, lost);
+  assert.ok(plain.kind === "infra-failed" && plain.packages === undefined, "a lost pod names no missing packages");
+
+  // The toolchain image lacks packages the gate installs: both readers name the toolchain, the image and the packages, also for
+  // the longest image reference and more names than the summary holds.
+  const image = `registry.example/${"r".repeat(200)}@sha256:${"1".repeat(64)}`;
+  const names = Array.from({ length: 40 }, (_, i) => `libmissing${i}-dev`);
+  const lacking = await lintTask();
+  await finishTask(db, env, lacking, { results: [], summary: packagesMissingText({ toolchain: "rust-stable", image, packages: ["ffmpeg", ...names] }), failed: true });
+  const p = await readLint(db, lacking);
+  assert.ok(p.kind === "infra-failed" && p.packages?.toolchain === "rust-stable" && p.packages.image === image, JSON.stringify(p));
+  assert.ok(p.packages.packages.includes("ffmpeg") && p.packages.packages.every((n) => n === "ffmpeg" || names.includes(n)), JSON.stringify(p.packages));
+  assert.equal(p.packages.packages.length + (p.packages.more ?? 0), names.length + 1, "the names not listed are counted: " + JSON.stringify(p.packages));
+  assert.ok((p.packages.more ?? 0) > 0, "this image leaves room for fewer than all the names");
+  const built = await readBuildTest(db, (await loadTasks(db, [lacking])).get(lacking)!);
+  assert.ok(built.kind === "lost" && built.packages?.image === image && built.packages.packages.includes("ffmpeg") && built.packages.more === p.packages.more, JSON.stringify(built));
 
   // Cargo stopped before it built anything: clippy.txt was empty and not stored, and its stderr is the change's finding.
   const allPassed = [{ step: "fetch deps", exitCode: 0, durationMs: 5, timedOut: false }, { step: "format", exitCode: 0, durationMs: 5, timedOut: false }, { step: "clippy", exitCode: 0, durationMs: 5, timedOut: false }];
@@ -469,4 +493,41 @@ test("a session that fails after its last tool calls' execs never started waits 
   assert.ok(end.end === "infra" && end.layer === "workspace", JSON.stringify(end));
   assert.ok(end.end === "infra" && end.error.startsWith("the workspace stopped answering") && end.error.includes("dialing backend"), "the error names the workspace stopping");
   await t.close();
+});
+
+test("a task cancelled between a turn's stop check and its queue gets no call noted on its run: the call is withdrawn and the try stops", async () => {
+  const t = await testDatabase();
+  try {
+    const db = await t.open({ app: true });
+    await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
+    await putRepos(db, { name: item.repo, owner: "storytold", visibility: "public" });
+    const now = new Date().toISOString();
+    await db.run(db.k.insertInto("items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
+    const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: item.repo, base_sha: HEAD1, env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
+    const workspace: WorkspaceDeps = {
+      async workspaceFor(_d, s, seed) { return { id: String(ws), repo: s.item.repo, head: seed.ref ?? HEAD1 }; },
+      async placeInputs() {}, async readChange() { return null; }, async releaseWorkspace() {},
+    };
+    const review = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD1 }, now);
+    assert.ok(await moveTask(db, review.id, ["queued"], { state: "running", at: now }));
+    const run = await insertRun(db, { taskId: review.id, try: 1, runner: { login: "op", helper: null }, callId: null, workspaceId: null, claimedAt: now });
+    const kind: KindModule = { kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "Review the change.", scopeSentence: () => null, end: () => { throw new Error("no report"); } };
+    const inputs: SessionDeps["inputs"] = {
+      item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
+      reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false, consumers: async () => [],
+    };
+    // The stop check before the turn finds the task running, and the task is cancelled right after it.
+    const taskState: SessionDeps["taskState"] = async () => {
+      await moveTask(db, review.id, ["running"], { state: "cancelled", at: now });
+      return "running";
+    };
+    await assert.rejects(runTask(db, { ...review, state: "running" }, run, kind, { ...sessionDeps, workspace, inputs, taskState }), TaskStoppedError);
+    const calls = await db.all(db.k.selectFrom("remote_calls").select(["state", "error"]));
+    assert.equal(calls.length, 1, "the turn queued its call");
+    assert.equal(calls[0]!.state, "failed");
+    assert.match(String(calls[0]!.error), /withdrawn: task \d+ is cancelled/);
+    assert.equal((await db.get(db.k.selectFrom("task_runs").select("call_id").where("id", "=", run.id)))!.call_id, null, "the run notes no call");
+  } finally {
+    await t.close();
+  }
 });

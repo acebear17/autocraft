@@ -96,10 +96,26 @@ export interface WriteOptions {
    */
   rows?: boolean;
   /**
+   * With `rows`: a write without options inside it joins it, as a row write, instead of throwing. For a transaction whose every
+   * write is a compare-and-set, a move guarded by its from-state or an append, with the rows it depends on locked first (the
+   * reducer's round, src/item/batch.ts).
+   */
+  joinWrites?: boolean;
+  /**
    * With `rows`: `fn` sends one statement. Where a write statement outside a transaction takes no writer lock anyway
-   * (SQLite, and a rowWrites handle without a fence) it runs as that statement alone, with no transaction around it.
+   * (SQLite, and a rowWrites handle without a fence) it runs as that statement alone, with no transaction around it. Elsewhere on
+   * Postgres a write statement sent first goes out in one round trip with the transaction's BEGIN and COMMIT, unless its
+   * parameters cannot be inlined into the text (a Date): then the BEGIN goes alone and the statement after it.
    */
   lone?: boolean;
+  /**
+   * Postgres: the transaction pipelines its statements. Its BEGIN goes out with its first statement; statements issued without
+   * awaiting each other go out in one message, a locking read before the plain reads issued with it; and the writes data
+   * functions defer (QueryDb.defer) return their predicted result at once and go out with the next message, after the
+   * statements already gathered for it, or with the COMMIT. A deferred write that does not do what it predicted fails the transaction, and Db.write runs it again once
+   * without the pipeline. Inside an open transaction it changes nothing. SQLite ignores it.
+   */
+  pipeline?: boolean;
   /**
    * When the outermost write's `afterCommit` callbacks run. "await" (the default): in order, before `db.write` returns.
    * "background": `db.write` returns once committed, and the callbacks run in order after it, tracked by the handle
@@ -144,6 +160,14 @@ export interface QueryOpts {
   label?: string;
 }
 
+/** What `db.meter` counted at one call site (DbStats.sites). */
+export interface DbSiteStats {
+  statements: number;
+  roundTrips: number;
+  rows: number;
+  ms: number;
+}
+
 /** What `db.meter` counted. */
 export interface DbStats {
   /** Logical statements: each Kysely query, raw statement and script, and each member of a fused wave. BEGIN and COMMIT are not statements. */
@@ -156,6 +180,18 @@ export interface DbStats {
   ms: number;
   /** External effects (`effect()` in src/db/effects.ts): GitHub calls, model calls, build launches. */
   effects: number;
+  /**
+   * The statements, round trips, rows and time above per call site; over all sites they add up to the totals. A statement's
+   * site is its loader's label, or the code that first sent its text in this process (one stack is captured per new text, at
+   * most a few thousand texts; past that a text's first characters). A text is known by its first 1,000 characters, so longer
+   * texts that share them count under one site. A write transaction's BEGIN, locks and COMMIT count under the write's call
+   * site; a read snapshot's under their text; the one round trip of a batch sent as one, BEGIN and COMMIT included, under its
+   * first statement's site; a fused wave's one round trip under its members' sites, sorted and joined with " + ". A pipelined
+   * write's message (WriteOptions.pipeline) counts each statement it carries, deferred ones included, under that statement's
+   * site, and its one round trip under the site of the statement whose issue sent it (BEGIN included), or under the write's
+   * call site for the message its COMMIT ends; a lone write's one message (WriteOptions.lone) under its statement's site.
+   */
+  sites: Map<string, DbSiteStats>;
 }
 
 export interface ListenOptions {
@@ -254,6 +290,8 @@ export interface Db {
   afterRollback(fn: () => void): void;
   /** Whether a transaction is open in the current async context; with `mode`, one of that kind (a read snapshot or a write). */
   inTransaction(mode?: "read" | "write"): boolean;
+  /** Whether the open transaction is a pipelined write (WriteOptions.pipeline) on Postgres: writes may be deferred, and reads issued together go in one message. */
+  defers(): boolean;
   /** The open transaction of the current async context, as a key for what belongs to it alone; undefined outside one. */
   transaction(): object | undefined;
   /**

@@ -1,5 +1,5 @@
 // A read of one item from GitHub that a person waits for (MCP read_item and get_item, a command on an item the mirror lacks): it
-// is queued as a sync request, which the runner's webhook drain reads (src/github/webhooks.ts drainSyncRequests). The process
+// is queued as a sync request, which the periodic process's re-read lane reads (src/github/webhooks.ts drainSyncRequests). The process
 // that asks never writes the mirror itself.
 import type { Db } from "../db/index.ts";
 import { hasSyncRequests, loadItemReads, requestReadsAfter } from "../data/mirror/index.ts";
@@ -32,7 +32,7 @@ const beatOf = (o: ReadWait | undefined): (() => void) => {
 };
 
 /**
- * Queues a read of the item from GitHub that starts after `after` unless one is queued (the runner's webhook drain reads it), and waits
+ * Queues a read of the item from GitHub that starts after `after` unless one is queued (the re-read lane reads it), and waits
  * up to `waitMs` for it, or until `o.signal` aborts, calling `o.tick` while it waits. A request that was there before may be a read
  * under way at the call, which started too early: once it is gone, another is queued. A call queues at most one: the drain also drops
  * a read that gave no copy, so once that one is gone the wait ends. The item's last read, whether it is that new, and `queued`: a read

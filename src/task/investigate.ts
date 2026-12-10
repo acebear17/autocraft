@@ -10,8 +10,9 @@ import { cleanLine, stripLinks } from "./review/post-format.ts";
 export const OUTPUT_CHARS = 4000;
 /** The most characters of the test's content kept. */
 export const CONTENT_CHARS = 8000;
-const TEXT_CHARS = 1500;
-const LINE_CHARS = 500;
+/** Model prose kept (root cause, fix, steps tried, question, reason): well above what a model writes, so the post shows it whole. */
+const TEXT_CHARS = 20_000;
+const LINE_CHARS = 20_000;
 const PATH_CHARS = 300;
 const COMMAND_CHARS = 500;
 export const STEPS_MAX = 10;
@@ -101,7 +102,7 @@ export function investigationOf(v: unknown): { ok: true; investigation: Investig
  * an `ask author` posts them to the reporter when a maintainer says yes.
  */
 export function investigationRecommendation(inv: Investigation, owner?: string): { text: string; commands: Command[] } {
-  const clean = (s: string, max = LINE_CHARS): string => cleanLine(stripLinks(s, owner), max);
+  const clean = (s: string): string => cleanLine(stripLinks(s, owner));
   /** `s` ended with a full stop when it has no closing punctuation, so the next sentence does not run on. */
   const sentence = (s: string): string => (s === "" || /[.!?…]$/.test(s) ? s : `${s}.`);
   switch (inv.verdict) {
@@ -117,16 +118,16 @@ export function investigationRecommendation(inv: Investigation, owner?: string):
         "AutoCraft could not reproduce this on the default branch. What it tried:",
         ...(inv.tried ?? []).map((s, i) => `${i + 1}. ${clean(s)}`),
         "",
-        clean(inv.question ?? "", TEXT_CHARS),
+        clean(inv.question ?? ""),
       ].join("\n");
-      return { text: `The bug could not be reproduced. Ask the reporter: ${clean(inv.question ?? "", TEXT_CHARS)}`, commands: [{ word: "ask-author", words }] };
+      return { text: `The bug could not be reproduced. Ask the reporter: ${clean(inv.question ?? "")}`, commands: [{ word: "ask-author", words }] };
     }
     case "already-fixed": {
-      const by = sentence(clean(inv.fixedBy ?? "", TEXT_CHARS));
+      const by = sentence(clean(inv.fixedBy ?? ""));
       return { text: `The default branch already fixes this: ${by} Close it as completed.`, commands: [{ word: "close", reason: { as: "completed" } }] };
     }
     case "not-a-bug": {
-      const reason = sentence(clean(inv.reason ?? "", TEXT_CHARS));
+      const reason = sentence(clean(inv.reason ?? ""));
       return { text: `This is the intended behaviour: ${reason} Close it as not planned.`, commands: [{ word: "close", reason: { as: "not-planned" } }] };
     }
   }
@@ -161,7 +162,7 @@ export function investigationLines(inv: Investigation): string[] {
 }
 
 /** An investigation task that ended with its report. */
-const ended = (t: Task): boolean => t.kind === "review" && t.scope === "investigate" && t.state === "done" && t.outcome === "replied" && !!t.result?.investigation;
+const ended = (t: Task): boolean => t.kind === "review" && t.scope === "investigate" && t.state === "done" && t.outcome === "replied" && !!t.result?.investigation && !t.restricted;
 
 /** The newest investigation among `tasks` (before task `beforeId` when given), whatever its verdict; null when none ended. */
 export function newestInvestigation(tasks: readonly Task[], beforeId?: number): { taskId: number; investigation: Investigation } | null {

@@ -4,6 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { addAudit } from "./audit.ts";
+import { holdTracked, processTracked, readingMark } from "./held.ts";
 import type { TrackedRepo } from "./types.ts";
 
 /** A refused flip of a repo's switch; `status` is the HTTP status the dashboard answers with. */
@@ -13,12 +14,22 @@ export class RepoSwitchError extends Error {
 
 const NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
-/** All rows, or the named ones. Names, owners and switches are fields (the owner join is `mirror.loadRepos` in a `together`). */
+/**
+ * All rows, or the named ones. Names, owners and switches are fields (the owner join is `mirror.loadRepos` in a `together`). Served
+ * from the process's held reading while it is current (held.ts): every write of the table notifies the `settings` topic.
+ */
 export async function loadTrackedRepos(db: Db, names?: string[]): Promise<Map<string, TrackedRepo>> {
+  const held = processTracked(db);
+  if (held) {
+    const want = names && new Set(names);
+    return trackedReposOf(want ? held.filter((r) => want.has(r.name)) : held);
+  }
   const q = queryDb(db);
-  let s = trackedReposQuery(db);
-  if (names) s = s.where(kx.inList(db, "name", names));
-  return trackedReposOf(await q.all(s));
+  const mark = readingMark(db);
+  const rows = await q.all(trackedReposQuery(db));
+  holdTracked(db, mark, rows);
+  const want = names && new Set(names);
+  return trackedReposOf(want ? rows.filter((r) => want.has(r.name)) : rows);
 }
 
 /** The tracked repos' rows, by name: loadTrackedRepos's statement, for a reader that runs it inside a larger one. */

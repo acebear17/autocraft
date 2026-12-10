@@ -258,20 +258,25 @@ export async function loadCrashHold(db: Db, step: string): Promise<number | null
 
 /**
  * Jobs the runner stopped for running past their step's limit, or ended at the crash limit (RUNNER_CRASH_LIMIT), that nobody has
- * acknowledged and no later job of the step has beaten: failed stop rows of the last 5000 ids (and the eval's older crash-limit ends,
- * which still hold it) and the last done id per step in one wave, then the acknowledgements of the stopped steps (only when there are any).
- * `count` is of the rows of the newest one's kind (a crash-limit end, or a deadline or no-progress stop) since the step's last done job.
+ * acknowledged and no later job of the step has beaten: stop rows of the last 5000 ids (and the eval's older crash-limit ends,
+ * which still hold it) and the last clean done id per step in one wave, then the acknowledgements of the stopped steps (only when there are any).
+ * A stop counts whether it ended failed or done (it ran past its deadline after saving progress, and keeps the stop as its error):
+ * it overran either way, and only a later job that ended done without a stop beats it.
+ * `count` is of the rows of the newest one's kind (a crash-limit end, or a deadline or no-progress stop) since the step's last clean done job.
  */
 export async function loadDeadlineStops(db: Db): Promise<DeadlineStop[]> {
   const q = queryDb(db);
-  const failed = () => q.k.selectFrom("jobs").select(["step", "id", "error", "ended_at"]).where("state", "=", "failed");
+  const ended = () => q.k.selectFrom("jobs").select(["step", "id", "error", "ended_at"]);
+  const overran = (eb: kx.AnyEb) => eb.or([kx.like(db, "error", eb.val("stopped: ran past %")), kx.like(db, "error", eb.val("stopped: no progress for %"))]);
   const floor = (eb: kx.AnyEb) => eb(eb.selectFrom("jobs as mx").select((e) => e.fn.max<number>("mx.id").as("m")), "-", STOP_WINDOW);
-  const stopped = () => failed().where("id", ">", (eb) => floor(eb))
-    .where((eb) => eb.or([kx.like(db, "error", eb.val("stopped: ran past %")), kx.like(db, "error", eb.val("stopped: no progress for %")), eb("error", "=", RUNNER_CRASH_LIMIT)]))
-    .unionAll(failed().where("step", "=", HELD_STEP).where("error", "=", RUNNER_CRASH_LIMIT).where("id", "<=", (eb) => floor(eb)));
+  const stopped = () => ended().where("id", ">", (eb) => floor(eb))
+    .where((eb) => eb.or([eb.and([eb("state", "in", ["failed", "done"]), overran(eb)]), eb.and([eb("state", "=", "failed"), eb("error", "=", RUNNER_CRASH_LIMIT)])]))
+    .unionAll(ended().where("state", "=", "failed").where("step", "=", HELD_STEP).where("error", "=", RUNNER_CRASH_LIMIT).where("id", "<=", (eb) => floor(eb)));
   const [rows, done] = await db.together(() => Promise.all([
     q.all(stopped().orderBy("id", "desc")),
-    q.all(q.k.selectFrom("jobs").select((eb) => ["step", eb.fn.max<number>("id").as("m")]).where("state", "=", "done").where("step", "in", (eb) => eb.selectFrom(stopped().as("s")).select("s.step")).groupBy("step")),
+    q.all(q.k.selectFrom("jobs").select((eb) => ["step", eb.fn.max<number>("id").as("m")]).where("state", "=", "done")
+      .where((eb) => eb.or([eb("error", "is", null), eb.not(overran(eb))]))
+      .where("step", "in", (eb) => eb.selectFrom(stopped().as("s")).select("s.step")).groupBy("step")),
   ]));
   const acked = await loadAuditMax(db, "deadline-ack", [...new Set(rows.map((r) => `step:${r.step}`))]);
   const lastDone = new Map(done.map((r) => [r.step, Number(r.m)]));

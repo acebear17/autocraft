@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { queryDb } from "../../src/db/query-db.ts";
 import {
-  addJobItems, flushJobItems, loadJobItems, loadJobs, markCancelQueued, markCancelRequested, markDeadlineStops, markEnded, markResumed, noteJobItem, openJobPulse, pulseJob, recordResult,
+  addJobItems, flushJobItems, loadJobItems, loadJobs, markCancelQueued, markCancelRequested, markDeadlineStops, markEnded, markResumed, noteJobItem, openJobPulse, OTHER_SITE, parseDbSites, pulseJob, recordResult, TOP_SITES,
 } from "../../src/data/jobs/index.ts";
 import { both, seedJobs } from "./jobs-fixture.ts";
 
@@ -71,6 +71,29 @@ both("recordResult adds query counts to those of earlier runs and leaves unset f
   const r = (await loadJobs(db, [id!])).get(id!)!;
   assert.deepEqual([r.summary, r.db_statements, r.db_round_trips, r.db_ms, r.effects, r.lease_skips, r.lease_skip_keys], ["s", 8, 3, 15, 1, 2, '["pr:a#1"]']);
   return null;
+});
+
+both("recordResult adds a run's sites to the record of earlier runs, keeps the top ones by round trips and folds the rest into one entry that keeps the sums", async (db) => {
+  const [id] = await seedJobs(db, [{ state: "running" }]);
+  // Site i has i round trips and i + 1 statements; the second run sends more of five of them.
+  const run = (from: number, n: number) => new Map(Array.from({ length: n }, (_, j) => [`site ${from + j}`, { statements: from + j + 1, roundTrips: from + j, rows: 2, ms: 0.5 }]));
+  const total = (m: Map<string, { statements: number; roundTrips: number }>) => [...m.values()].reduce((t, s) => ({ statements: t.statements + s.statements, roundTrips: t.roundTrips + s.roundTrips }), { statements: 0, roundTrips: 0 });
+  // More sites than the record keeps, and a second run that adds to five of the ranked ones.
+  const first = run(0, TOP_SITES + 5), second = run(TOP_SITES, 5);
+  const record = async () => (await loadJobs(db, [id!])).get(id!)!;
+  await recordResult(db, id!, { stats: { ...total(first), ms: 12, effects: 0, sites: [first], sitesBefore: (await record()).db_sites } });
+  const between = parseDbSites((await record()).db_sites);
+  await recordResult(db, id!, { stats: { ...total(second), ms: 3, effects: 0, sites: [second], sitesBefore: (await record()).db_sites } });
+  const r = await record();
+  const sites = parseDbSites(r.db_sites);
+  assert.ok(between.length <= TOP_SITES + 1 && sites.length <= TOP_SITES + 1, `at most ${TOP_SITES} sites and "other": ${sites.length}`);
+  assert.equal(sites.at(-1)?.site, OTHER_SITE, "the sites past the top ones are folded into one entry, last");
+  const named = sites.slice(0, -1);
+  assert.ok(named.every((s, i) => i === 0 || named[i - 1]!.roundTrips > s.roundTrips || (named[i - 1]!.roundTrips === s.roundTrips && named[i - 1]!.statements >= s.statements)), "ranked by round trips, then statements");
+  assert.ok(named[0]!.roundTrips > Math.max(...[...first.values()].map((s) => s.roundTrips)), "a site of both runs adds them up");
+  assert.equal(sites.reduce((n, s) => n + s.statements, 0), Number(r.db_statements), "the record's statements add up to the job's");
+  assert.equal(sites.reduce((n, s) => n + s.roundTrips, 0), Number(r.db_round_trips), "and its round trips too");
+  return r.db_sites;
 });
 
 test("a job pulse merges writes and answers cancel and deadline questions without a statement of its own each time", async () => {

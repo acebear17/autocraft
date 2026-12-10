@@ -1,4 +1,4 @@
-// autocraft-server runner serve | exec | worker | pool | enqueue | jobs | cancel | steps; autocraft-server pipeline on | off | status | limit
+// autocraft-server runner serve | exec | worker | pool | enqueue | jobs | job | cancel | steps; autocraft-server pipeline on | off | status | limit
 import { readSecrets } from "../dash/server/config.ts";
 import { resumeStage, TripError } from "../data/control/index.ts";
 import { DEFAULT_WORKER_LISTEN, startWorkerServer } from "../build/worker-api.ts";
@@ -10,7 +10,8 @@ import { scopeToTracked } from "../repos.ts";
 import { execJob } from "./exec.ts";
 import { exitCodeOf } from "./lifecycle.ts";
 import { isDraining, isEnabled, LimitError, pipelineState, resetLimitCount, setEnabled, setLimit } from "./autopilot.ts";
-import { enqueue, JobError, listJobs, requestCancel } from "./jobs.ts";
+import { enqueue, JobError, jobDb, listJobs, requestCancel, toJobs } from "./jobs.ts";
+import type { Job } from "../../web/src/api/types.ts";
 import { PICK_MINUTES_KEY, pickMinutes, setPickMinutes } from "../remote/picks.ts";
 import { ParallelError, setStepParallel, stepParallelSetting } from "./concurrency.ts";
 import { DEFAULT_MAX_JOBS, JOB_CAPACITY_MARK, Runner, runnerLockPath } from "./runner.ts";
@@ -24,6 +25,7 @@ import { envVar } from "../env.ts";
 import { startDiscord } from "../discord/index.ts";
 import { closeDb, dbTarget, openDb, setDbRole } from "../db/open.ts";
 import { elect, LOST_LEADER_EXIT } from "../db/leader.ts";
+import { startPathFlush } from "../db/path-meter.ts";
 import { assertFence, FencedError, isFenced, setFence } from "../db/fence.ts";
 import { inClusterApi } from "../build/kube-api.ts";
 import { workerEndpointFromEnv, WorkerEndpointPublisher } from "../build/worker-endpoint.ts";
@@ -42,6 +44,7 @@ const USAGE = `usage: autocraft-server runner serve
        autocraft-server runner steps
        autocraft-server runner enqueue <step> [--<param> <value> ...]
        autocraft-server runner jobs [--state queued|running|waiting|done|failed|cancelled] [--limit N]
+       autocraft-server runner job <job id>
        autocraft-server runner cancel <job id>
        autocraft-server runner unpark`;
 
@@ -183,6 +186,8 @@ async function serve(): Promise<void> {
     console.error(`runner: Discord not started: ${(e as Error).message}`);
   }
   stalls.step("the pipeline");
+  // The per-path minutes of this process (src/db/path-meter.ts), with those its jobs and the planner's thread hand over.
+  const paths = startPathFlush(db, "runner");
   // The in-process worker starts once the runner's recover has run, so it claims nothing that recover still reads; its stop gives
   // its jobs back (park, or resume as after a stop) before the database closes.
   // Widened by hand: it is assigned in the serve callback, which TypeScript does not see, so it would narrow it to null.
@@ -197,6 +202,7 @@ async function serve(): Promise<void> {
     stopJobStalls?.();
     lease.lost.removeEventListener("abort", fenced);
     stalls.stop();
+    await paths.stop();
     await health?.close();
     await workers?.close();
     await lease.release();
@@ -376,10 +382,31 @@ async function jobs(args: string[]): Promise<void> {
   const db = await openDb();
   const list = await listJobs(db, { state: args.includes("--state") ? (state as never) : undefined, limit });
   const held = await loadJobs(db, list.jobs.filter((j) => j.state === "running").map((j) => j.id));
-  for (const j of list.jobs) {
-    const by = j.state === "running" ? ` [${held.get(j.id)?.held_by ?? "no holder"}]` : "";
-    console.log(`${String(j.id).padStart(5)} ${j.state.padEnd(9)} ${j.step.padEnd(16)} ${j.requestedAt.slice(0, 16)} ${j.requestedBy.padEnd(12)}${by} ${j.summary ?? j.error ?? j.progress ?? ""}`);
+  for (const j of list.jobs) console.log(jobLine(j, held.get(j.id)?.held_by));
+}
+
+/** A job's line in `runner jobs`; a running one with the process that holds it. */
+const jobLine = (j: Job, holder: string | null | undefined): string => {
+  const by = j.state === "running" ? ` [${holder ?? "no holder"}]` : "";
+  return `${String(j.id).padStart(5)} ${j.state.padEnd(9)} ${j.step.padEnd(16)} ${j.requestedAt.slice(0, 16)} ${j.requestedBy.padEnd(12)}${by} ${j.summary ?? j.error ?? j.progress ?? ""}`;
+};
+
+/** `runner job <id>`: the job's line as `runner jobs` shows it, then what it cost the database, by call site. */
+async function jobCmd(args: string[]): Promise<void> {
+  const id = Number(args[0]);
+  if (!Number.isInteger(id) || id < 1 || args.length !== 1) die(USAGE);
+  const db = await openDb();
+  const row = (await loadJobs(db, [id])).get(id) ?? die(`no job ${id}`);
+  const [j] = await toJobs(db, [row]);
+  console.log(jobLine(j!, row.held_by));
+  const d = jobDb(row);
+  console.log(`database: ${d.statements} statements, ${d.roundTrips} round trips, ${d.ms} ms`);
+  if (!d.sites.length) {
+    console.log("no statements by call site recorded");
+    return;
   }
+  console.log(`${"statements".padStart(10)} ${"trips".padStart(7)} ${"rows".padStart(8)} ${"ms".padStart(8)}  site`);
+  for (const s of d.sites) console.log(`${String(s.statements).padStart(10)} ${String(s.roundTrips).padStart(7)} ${String(s.rows).padStart(8)} ${String(s.ms).padStart(8)}  ${s.site}`);
 }
 
 async function cancel(args: string[]): Promise<void> {
@@ -402,12 +429,12 @@ async function unpark(args: string[]): Promise<void> {
   console.log(ids.length ? `woke ${ids.length} parked job${ids.length === 1 ? "" : "s"}: ${ids.join(", ")}` : "no parked jobs");
 }
 
-const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, park, "job-host": jobHost, admission: admissionCmd, sched: schedCmd, steps, enqueue: enqueueCmd, jobs, cancel, unpark };
+const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, park, "job-host": jobHost, admission: admissionCmd, sched: schedCmd, steps, enqueue: enqueueCmd, jobs, job: jobCmd, cancel, unpark };
 
 export const commands = {
   pipeline: { summary: "pipeline switch and limits: on | off | drain | status | limit <step> --per-day N | resume <stage>[:<repo>]", run: (args: string[]) => pipeline(args) },
   runner: {
-    summary: "pipeline runner: serve | pool | tool-host | park | job-host | admission | sched | steps | enqueue | jobs | cancel | unpark",
+    summary: "pipeline runner: serve | pool | tool-host | park | job-host | admission | sched | steps | enqueue | jobs | job | cancel | unpark",
     run: async (args: string[]) => {
       const f = args[0] ? SUB[args[0]] : undefined;
       if (!f) die(USAGE);

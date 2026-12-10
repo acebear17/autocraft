@@ -6,6 +6,8 @@ import { mock } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { queryDb } from "../src/db/query-db.ts";
 import { dropSnapshotCache } from "../src/data/runners/snapshot-cache.ts";
+import { dropQueueCache } from "../src/data/runners/calls-shared.ts";
+import { loadCallPolls } from "../src/data/runners/calls-read.ts";
 import { DROP_DEDUPE_MS, DROP_LIMIT } from "../src/remote/cooloff.ts";
 import { GIVE_BACK_AFTER_MS, giveBackCheck } from "../src/runner/core-route.ts";
 import { both, NOW, seedCall, seedRunners } from "./data/runners-helpers.ts";
@@ -22,6 +24,7 @@ import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { queueView } from "../src/remote/queue-view.ts";
 import { noteRoomSeen } from "../src/data/runners/calls-queue.ts";
 import { unlease } from "../src/data/runners/calls-unlease.ts";
+import { withoutListen } from "./helpers/local-notify.ts";
 
 both("giveBackCheck: repeated not-ready give-backs cool the runner's credential off; a busy runner's waiting call is not given back", async ({ db }) => {
   const q = queryDb(db);
@@ -143,24 +146,34 @@ both("giveBackCheck: a runner that stops taking calls during a hold, or a hold t
   assert.match((await open(late + 2 * MIN + GIVE_BACK_AFTER_MS, 31 * MIN + GIVE_BACK_AFTER_MS)) ?? "", /quota-held/);
 });
 
-both("giveBackCheck: a hold's end reported by a runner of the login that would not take the turn (another harness, or without its tier) does not keep it", async ({ db }) => {
+both("giveBackCheck: a hold's end reported by a runner of the login that would not take the turn (another harness, without its tier, a helper too old for workspaces, or the credential that declined the call) does not keep it", async ({ db }) => {
   const q = queryDb(db);
   const HOLD = 30 * 60_000, MIN = 60_000, at = NOW, iso = (ms: number) => new Date(ms).toISOString();
-  // u0 and u1 each have a claude runner offering the top tier, held for its reserve with no known end.
-  const held = await seedRunners(db, 2);
+  // u0..u3 each have a claude runner offering the top tier, held for its reserve with no known end.
+  const held = await seedRunners(db, 4);
   await q.run(q.k.updateTable("main.remote_helpers").set({ readiness: "quota-held", until: null }).where("token_id", "in", held));
-  // Each login's second runner reports a login refresh that ends in 10 minutes: u0's runs codex, u1's is claude without the top tier.
-  const others = [{ login: "u0", harness: "codex", models: { top: "gpt-6-astra", small: "gpt-6-mini" } }, { login: "u1", harness: "claude", models: { small: "claude-haiku-4" } }];
+  // Each login's second runner reports a login refresh that ends in 10 minutes: u0's runs codex, u1's is claude without the top tier,
+  // u2's helper is too old for workspaces, and u3's is the credential that declined the call.
+  const others: { login: string; harness: string; models: Record<string, string>; helperVersion?: string; refused?: boolean }[] = [
+    { login: "u0", harness: "codex", models: { top: "gpt-6-astra", small: "gpt-6-mini" } },
+    { login: "u1", harness: "claude", models: { small: "claude-haiku-4" } },
+    { login: "u2", harness: "claude", models: { top: "claude-opus-4" }, helperVersion: "1.3.2" },
+    { login: "u3", harness: "claude", models: { top: "claude-opus-4" }, refused: true },
+  ];
+  const refusedByLogin = new Map<string, number>();
   for (const o of others) {
     const id = Number((await q.get(q.k.insertInto("main.mcp_tokens").values({ login: o.login, token_hash: `h2-${o.login}`, kind: "runner", created_at: "2026-05-01T00:00:00.000Z", expires_at: "2099-01-01T00:00:00.000Z" }).returning("id")))!.id);
+    if (o.refused) refusedByLogin.set(o.login, id);
     await q.run(q.k.insertInto("main.remote_helpers").values({ token_id: id, login: o.login, readiness: "login-refresh", until: iso(at + 10 * MIN), harness: o.harness, models: JSON.stringify(o.models),
-      reserve: JSON.stringify({ fiveHour: 20, weekly: 20 }), reported_at: at, slots: 3, busy: 0 }));
+      helper_version: o.helperVersion ?? null, reserve: JSON.stringify({ fiveHour: 20, weekly: 20 }), reported_at: at, slots: 3, busy: 0 }));
   }
   await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: at }).where("token_id", "in", held));
   dropSnapshotCache(db);
 
-  for (const login of ["u0", "u1"]) {
+  for (const login of ["u0", "u1", "u2", "u3"]) {
     const check = giveBackCheck(db, login, "org/b", "top", "slots", HOLD);
+    const refused = refusedByLogin.get(login) ?? null;
+    if (refused !== null) check.watch(1, null, refused);
     assert.equal(await check(at, 0), null, `${login}: the hold has just begun`);
     assert.equal(check.holding(), false, `${login}: no runner that takes the turn named an end`);
     assert.match((await check(at + GIVE_BACK_AFTER_MS, GIVE_BACK_AFTER_MS)) ?? "", /quota-held/, `${login}: given back by the 2-minute rule`);
@@ -188,14 +201,34 @@ both("a bound call whose runner holds for its usage limit until a known time wit
   const far = await why();
   assert.match(far, /not ready/, "a hold ending hours away: the runner is not ready");
   assert.doesNotMatch(far, /usage limit/);
-  // A sooner end reported by runners that would not take the turn (another harness, or without its tier) is not the turn's hold.
-  for (const [n, other] of [["codex", { harness: "codex", models: { top: "gpt-6-astra" } }], ["haiku", { harness: "claude", models: { small: "claude-haiku-4" } }]] as const) {
+  // A sooner end reported by runners that would not take the turn (another harness, without its tier, a helper too old for workspaces, or the credential that declined the call) is not the turn's hold.
+  const otherRunners: readonly [string, { harness: string; models: Record<string, string>; helperVersion?: string; refused?: boolean }][] = [
+    ["codex", { harness: "codex", models: { top: "gpt-6-astra" } }],
+    ["haiku", { harness: "claude", models: { small: "claude-haiku-4" } }],
+    ["old-helper", { harness: "claude", models: { top: "opus" }, helperVersion: "1.3.2" }],
+    ["refused", { harness: "claude", models: { top: "opus" }, refused: true }],
+  ];
+  for (const [n, other] of otherRunners) {
     const otherId = (await createToken(db, "olga", `helper-${n}`, { kind: "runner" })).row.id;
-    await storeStatus(db, otherId, "olga", parseStatus({ slots: 2, busy: 0, reserve: { fiveHour: 0, weekly: 0 }, ...other, readiness: "quota-held", until: new Date(Date.now() + 20 * 60_000).toISOString() }));
+    if (other.refused) {
+      await q.run(q.k.updateTable("main.remote_calls").set({ refused_token: otherId }).where("id", "=", id));
+      dropQueueCache(db);
+      assert.equal((await loadCallPolls(db, [id], Date.now())).get(id)?.queued?.refusedToken, otherId, "loadCallPolls reports refused_token on queued calls");
+    }
+    await storeStatus(db, otherId, "olga", parseStatus({ slots: 2, busy: 0, reserve: { fiveHour: 0, weekly: 0 }, harness: other.harness, models: other.models, ...(other.helperVersion && { helperVersion: other.helperVersion }), readiness: "quota-held", until: new Date(Date.now() + 20 * 60_000).toISOString() }));
     const text = await why();
     assert.match(text, /not ready/, `${n}: the hold the turn waits for ends hours away`);
     assert.doesNotMatch(text, /usage limit/, `${n}: the other runner's end is not named`);
-    await storeStatus(db, otherId, "olga", parseStatus({ slots: 2, busy: 0, reserve: { fiveHour: 0, weekly: 0 }, ...other, readiness: "paused" }));
+    // When the runner that would take the turn has a hold within the limit, a sooner end on an excluded runner does not hide it.
+    await status({ readiness: "quota-held", until: new Date(Date.now() + 25 * 60_000).toISOString() });
+    const kept = await why();
+    assert.match(kept, /olga's Task Runner \(usage limit until \d\d:\d\d UTC\)/, `${n}: the taking runner's hold is still named`);
+    await status({ readiness: "quota-held", until: new Date(Date.now() + 3 * 60 * 60_000).toISOString() });
+    if (other.refused) {
+      await q.run(q.k.updateTable("main.remote_calls").set({ refused_token: null }).where("id", "=", id));
+      dropQueueCache(db);
+    }
+    await storeStatus(db, otherId, "olga", parseStatus({ slots: 2, busy: 0, reserve: { fiveHour: 0, weekly: 0 }, harness: other.harness, models: other.models, readiness: "paused" }));
   }
 });
 
@@ -293,7 +326,8 @@ both("a push check whose bound runner stays full until its queue limit, or is of
     const check = (task: Awaited<ReturnType<typeof running>>) => {
       const s = { done: false };
       started.push(s);
-      return askTaskRunner(db, task, PUSH_CHECK_ID,
+      // Polled: the offline rule below is made due by the clock moved by hand, which a wait on wakes (read at its fallback) does not follow.
+      return askTaskRunner(withoutListen(db), task, PUSH_CHECK_ID,
         [{ ref: `org/b#${task.item.number}`, kind: "conflict", scope: "Resolve the conflict.", title: "t", files: [{ path: "a.ts", status: "modified" }], diff: "+x\n" }], "push check")
         .then(() => null, (x: unknown) => x)
         .finally(() => { s.done = true; });

@@ -6,6 +6,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import * as control from "../control/fragments.ts";
 import type { HiddenRepos } from "../control/types.ts";
@@ -113,14 +114,17 @@ export async function embedDiffExists(db: Db, model: string): Promise<boolean> {
   return !!(await queryDb(db).get(embedDiffQuery(db, false, model).limit(1)));
 }
 
-/** Deletes the vectors of untracked repos and of items not in the mirror. */
+/**
+ * Deletes the vectors of untracked repos and of items not in the mirror: one statement that takes only the row locks of the vectors
+ * it deletes (only the embed job, one at a time, writes them), sent in one round trip with its transaction.
+ */
 export async function pruneEmbeddingRows(db: Db): Promise<number> {
   const k = kOf(db);
-  return Number((await queryDb(db).run(k.deleteFrom("main.item_embeddings").where((eb: any) => eb.or([
+  return await retryRows(db, () => atomically(db, 1, async () => Number((await queryDb(db).run(k.deleteFrom("main.item_embeddings").where((eb: any) => eb.or([
     eb("main.item_embeddings.repo", "not in", eb.selectFrom("main.tracked_repos").select("name")),
     eb.not(eb.exists(eb.selectFrom("main.items as i").select(one(eb))
       .whereRef("i.repo", "=", "main.item_embeddings.repo").whereRef("i.number", "=", "main.item_embeddings.number"))),
-  ])))).changes);
+  ])))).changes)));
 }
 
 /** Row count, highest rowid and the tracked repo names (comma-joined) of one read. */

@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { writeSetting } from "../src/data/control/index.ts";
-import { loadEvalCauses, loadEvalFacts, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
+import { loadEvalCauses, loadEvalFacts, loadMonitorFacts, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
 import { detect, type RunnerWaitFact } from "../src/eval/detect.ts";
 import { runEvalFiling } from "../src/eval/file.ts";
 import { checkGroom, loadGroomFacts } from "../src/eval/groom.ts";
@@ -177,6 +177,22 @@ test("the eval facts carry the planned step names of every build in the window, 
   assert.equal(byId.get(old)?.steps, null, "a build that ended before sinceMs has no step times");
   assert.deepEqual(byId.get(live)?.plan, ["fetch deps", "test"]);
   assert.ok(!byId.has(gone), "a build that ended before the window is not read");
+});
+
+test("the monitor reads no run error of a restricted review's call", async () => {
+  const w = current = await (await world()).repo();
+  const now = Date.now();
+  await queueCall(w, 51, now - H);
+  await queueCall(w, 52, now - H);
+  await w.db.run(w.db.k.updateTable("remote_calls").set({ restricted: 1, for_login: "olli" }).where("id", "=", 52));
+  const run = async (callId: number, error: string) => await w.db.run(w.db.k.insertInto("agent_runs").values({
+    step: "fixup", stage: 7, prompt_id: "fixup.patch", prompt_version: "v", provider: "claude", model: "opus", state: "failed",
+    started_at: iso(now - H), ended_at: iso(now - H / 2), error, call_id: callId,
+  }));
+  await run(51, "trusted runner error");
+  await run(52, "restricted runner text");
+  const facts = await loadMonitorFacts(w.db, { nowMs: now });
+  assert.deepEqual(facts.calls.map((c) => c.error), ["trusted runner error"]);
 });
 
 test("a resumed workspace pod is timed from when it was made, a workspace's first pod from the claim", () => {

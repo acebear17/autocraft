@@ -2,7 +2,7 @@
 // runner sends it side by side, each in its own scope (src/runner/job-scope.ts) with its own log file, on one database pool
 // (role `worker`) and the runner's listening connection (src/db/ipc-listener.ts). Messages on the IPC channel:
 //   runner → worker  start {id, step, logPath, deadlineMin, holder, epoch}  stop {id}  hosts {fewest}
-//   worker → runner  ready  ended {id, code}  stuck {id}  beat {rssMb, lagMs, jobs, hosts}
+//   worker → runner  ready  ended {id, code}  stuck {id}  beat {rssMb, lagMs, jobs, hosts}; and path-stats {rows} (src/db/path-meter.ts)
 // `ended` carries the exit code the job's own process would have exited with (src/runner/exec.ts), so the runner records
 // every end the same way (endJob). `holder` and `epoch` are the lease of the runner's claim, which the job's writes are fenced
 // to (src/db/fence.ts).
@@ -10,6 +10,7 @@ import { appendFileSync } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { startWorkspaceHost, toolHostMode, type WorkspaceHost } from "../build/workspace-host.ts";
 import { openDb } from "../db/open.ts";
+import { handOffPaths, startPathFlush } from "../db/path-meter.ts";
 import { routeConsoleToJobs } from "./job-scope.ts";
 import { runScopedJob, SETTLE_MS, stallName, watchJobStalls, type JobRun } from "./job-run.ts";
 
@@ -72,7 +73,10 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
     // A job whose ended work still runs SETTLE_MS later is reported, and the runner retires the worker once its other jobs ended.
     const run = runScopedJob({ db, id: m.id, lease, logPath: m.logPath, deadlineMin: m.deadlineMin, step: m.step ?? null, settleMs, onStuck: (id) => send({ k: POOL_KIND, op: "stuck", id }) });
     jobs.set(m.id, run);
-    void run.done.then((code) => {
+    void run.done.then(async (code) => {
+      // The job's per-path rows first, so the runner has them when it records the end. It stays in `jobs` until `ended` is sent,
+      // so a stop of the worker does not exit in between and leave a finished job to be resumed.
+      await handOffPaths(null);
       jobs.delete(m.id);
       send({ k: POOL_KIND, op: "ended", id: m.id, code });
     });
@@ -146,6 +150,8 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
     yieldMs: () => (fewest === null ? 0 : Math.min(HOST_YIELD_MAX_MS, Math.max(0, (host?.held.length ?? 0) - fewest) * HOST_YIELD_MS)),
   });
   for (const m of waiting.splice(0)) handle(m);
+  // Its process reading and its jobs' per-path rows go to the runner each minute (src/db/path-meter.ts), which writes them.
+  startPathFlush(opened, "worker", { toParent: true });
   // Not unref'd: the beat keeps an idle worker alive, waiting for the runner's next start.
   setInterval(() => {
     lagMs = Math.round(lag.percentile(99) / 1e6);

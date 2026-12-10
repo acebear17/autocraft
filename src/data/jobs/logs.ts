@@ -7,17 +7,20 @@ import { octets } from "./sql.ts";
 import type { LogChunkRow, LogDrop, LogTail } from "./types.ts";
 
 /**
- * The `copyLogs` insert: one statement per 500 rows, taking only row locks. Each job's chunks are new rows under sequence
- * numbers its one copier assigns in order (JobLogCopy), so nothing else writes them and no database order matters.
+ * The `JobLogs.copy` insert: one statement per 500 rows, taking only row locks. Each run of a job numbers its chunks in a range
+ * of its own (JobLogCopy), so no other copier writes them and no database order matters. A chunk already stored under its
+ * number is one this copier wrote in an attempt it saw fail: the retry, which reads from the same offset, replaces it.
  */
 export async function addLogChunks(db: Db, rows: LogChunkRow[]): Promise<void> {
   if (!rows.length) return;
   const q = queryDb(db);
   const parts = kx.batches(rows);
-  await retryRows(db, () => atomically(db, parts.length, async () => { for (const p of parts) await q.run(q.k.insertInto("job_log_chunks").values(p)); }));
+  await retryRows(db, () => atomically(db, parts.length, async () => {
+    for (const p of parts) await q.run(q.k.insertInto("job_log_chunks").values(p).onConflict((oc) => oc.columns(["job_id", "seq"]).doUpdateSet(kx.excluded(["start", "next_start", "chunk", "at"]))));
+  }));
 }
 
-/** The `copyLogs` delete: each job's chunks up to its `upTo`, in one statement, taking only the row locks of those jobs' chunks, which their copier alone writes; tried again after a deadlock with the prune. */
+/** The `JobLogs.copy` delete: each job's chunks up to its `upTo`, in one statement, taking only the row locks of those jobs' chunks, which their copier alone writes; tried again after a deadlock with the prune. */
 export async function dropLogChunks(db: Db, drops: LogDrop[]): Promise<number> {
   if (!drops.length) return 0;
   const q = queryDb(db);

@@ -108,16 +108,87 @@ export function readClassification(text: string): TakeoverClass | null {
 
 // ---- the proof (takeover.proof) -------------------------------------------------------------------------------------------
 
-/** The proof's input: the pull request, the requested changes, numbered, and the diff from the reviewed commit to the head. */
-export type TakeoverProofInput = { ref: string; head: string; points: string[]; diff: string };
+/**
+ * The proof's input: the pull request, the requested changes, numbered, and the diff of the pull request's own change since the
+ * reviewed commit (src/task/takeover.ts treeAt: what merges of the pull request's base branch brought in is left out; the pull request's whole change when that is not known). `files` are the head's
+ * version of files the proof checks points in (the places the session reported, and, when the diff is past PROOF_DIFF_CAP, the
+ * files the review's threads and points name), so a diff cut short is never read as a change that is missing. `claims` are the
+ * places the takeover's session reported at this head, each a line the head has: claims to check, never proof by themselves.
+ */
+export type TakeoverProofInput = {
+  ref: string; head: string; points: string[]; diff: string;
+  files?: { path: string; content: string }[];
+  claims?: { path: string; line: number }[];
+  /** The paths of head files that were wanted but did not fit PROOF_FILES_MAX, so the prompt names them. */
+  filesLeftOut?: string[];
+};
 /** The most of the diff the proof's prompt shows. */
 export const PROOF_DIFF_CAP = 150_000;
+/** The most of one head file the proof's prompt shows, with its line numbers. */
+export const PROOF_FILE_CAP = 40_000;
+/** The most of all head files together the proof's prompt shows. */
+export const PROOF_FILES_CAP = 120_000;
+/** The most files and the most reported places one proof gets. */
+export const PROOF_FILES_MAX = 20;
+export const PROOF_CLAIMS_MAX = 20;
+/** The most reported places read from a report, before they are checked at the head. */
+export const PROOF_PLACES_MAX = 200;
 
-/** The proof's input as its prompt shows it. */
+/** A file's text with each line numbered as the head has it, cut at `n` characters on a line's end. */
+function numbered(content: string, n: number): { text: string; cut: boolean } {
+  const lines = content.split("\n");
+  if (content.endsWith("\n")) lines.pop();
+  const all = lines.map((l, i) => `${i + 1}: ${l}`).join("\n");
+  if (all.length <= n) return { text: all, cut: false };
+  const end = all.lastIndexOf("\n", n);
+  return { text: `${all.slice(0, end > 0 ? end : n)}\n[cut at ${n} characters]`, cut: true };
+}
+
+/** The proof's input as its prompt shows it: a diff past its cap is marked `diffCut`, and the files over their caps are cut, or named in `filesLeftOut`. */
 export const takeoverProofValue = (c: TakeoverProofInput): string => {
-  const diff = c.diff.length > PROOF_DIFF_CAP ? `${c.diff.slice(0, PROOF_DIFF_CAP)}\n[cut at ${PROOF_DIFF_CAP} characters]` : c.diff;
-  return JSON.stringify({ ref: c.ref, head: c.head, points: c.points.map((text, i) => ({ n: i + 1, text })), diff }, null, 1).replace(/</g, "\\u003c");
+  const diffCut = c.diff.length > PROOF_DIFF_CAP;
+  const diff = diffCut ? `${c.diff.slice(0, PROOF_DIFF_CAP)}\n[cut at ${PROOF_DIFF_CAP} characters]` : c.diff;
+  let room = PROOF_FILES_CAP;
+  const files: { path: string; content: string }[] = [], left: string[] = [...(c.filesLeftOut ?? [])];
+  for (const f of c.files ?? []) {
+    if (room < 200) { left.push(f.path); continue; }
+    const n = numbered(f.content, Math.min(PROOF_FILE_CAP, room));
+    room -= n.text.length;
+    files.push({ path: f.path, content: n.text });
+  }
+  return JSON.stringify({
+    ref: c.ref, head: c.head, points: c.points.map((text, i) => ({ n: i + 1, text })), ...(diffCut && { diffCut }), diff,
+    ...(!!c.claims?.length && { claims: c.claims }), ...(files.length > 0 && { files }), ...(left.length > 0 && { filesLeftOut: left }),
+  }, null, 1).replace(/</g, "\\u003c");
 };
+
+// A repository path as text names it: directories (a dot-directory too), then a name with an extension or a dotfile (src/table.rs,
+// i18n/ja.rs, README.md, .github/workflows/ci.yml, .gitignore).
+const PATH = String.raw`(?<![\w./-])(?:\.\/)?((?:\.?[\w-][\w.-]*\/)*(?:[\w-][\w.-]*\.[A-Za-z0-9]+|\.[\w-]+(?:\.[A-Za-z0-9]+)*))`;
+
+/** The repository paths a text names (see PATH), in order, each once. */
+export function pathsIn(text: string): string[] {
+  return [...new Set([...text.matchAll(new RegExp(PATH, "g"))].map((m) => m[1]!))];
+}
+
+/**
+ * The places a session's report names as file and line, in order, each once and at most PROOF_PLACES_MAX (the head decides which of them count, so the cap of the claims comes after): `path:12`,
+ * `path:12-14`, `path line 12`, `path lines 303-306` and `path (line 12)`; a range counts as its first line.
+ */
+export function reportedPlaces(text: string): { path: string; line: number }[] {
+  const re = new RegExp(`${PATH}(?::(\\d+)|,?\\s*\\(?\\s*(?:at\\s+)?lines?\\s+(\\d+))`, "gi");
+  const out: { path: string; line: number }[] = [];
+  const seen = new Set<string>();
+  for (const m of text.matchAll(re)) {
+    const line = Number(m[2] ?? m[3]);
+    const key = `${m[1]}:${line}`;
+    if (!(line > 0) || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ path: m[1]!, line });
+    if (out.length >= PROOF_PLACES_MAX) break;
+  }
+  return out;
+}
 
 /**
  * The proof's reply read as one verdict per point, in order; null when it is no answer (not one object, or a point missing). A

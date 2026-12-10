@@ -30,6 +30,8 @@ export type ContextRows = {
   rows: Partial<Record<ContextPart, Record<string, unknown>[]>>;
   /** The rows of each extra column by name; null where it was not read. */
   extra: Record<string, Record<string, unknown>[] | null>;
+  /** The value of each carried column by name, as the statement gave it (its reader decodes it). */
+  carried: Record<string, unknown>;
 };
 
 /** A part's rows. Settings are the ones whose writes move the settings topic: a bookkeeping key's (src/db/live.ts shownSettings) do not. */
@@ -55,8 +57,11 @@ function rowsOf(v: unknown): Record<string, unknown>[] {
   return rows;
 }
 
-/** Reads `parts`, the `extra` columns and the counters of `topics` (which hold every part's and extra column's topics) in one statement. */
-export async function readFactsContext(db: Db, parts: readonly PartRead[], topics: readonly string[], extra: readonly ExtraRead[] = []): Promise<ContextRows> {
+/**
+ * Reads `parts`, the `extra` columns and the counters of `topics` (which hold every part's and extra column's topics) in one
+ * statement, with the columns `carry` names read always and returned as they come (another reader's, such as the item facts' rows).
+ */
+export async function readFactsContext(db: Db, parts: readonly PartRead[], topics: readonly string[], extra: readonly ExtraRead[] = [], carry: Readonly<Record<string, kx.ColumnRead>> = {}): Promise<ContextRows> {
   const q = queryDb(db);
   const row = await q.get(q.k.selectNoFrom((eb) => {
     const same = (topics: readonly string[], unless: Readonly<Record<string, number>>) =>
@@ -72,6 +77,7 @@ export async function readFactsContext(db: Db, parts: readonly PartRead[], topic
         const rows = kx.columnOf(db, eb, x.col);
         return x.unless ? eb.case().when(same(x.topics, x.unless)).then(eb.lit(null)).else(rows).end().as(`x_${x.name}`) : rows.as(`x_${x.name}`);
       }),
+      ...Object.entries(carry).map(([name, col]) => kx.columnOf(db, eb, col).as(`c_${name}`)),
     ];
   }), { alone: true, label: "item.readFactsContext" });
   const r = (row ?? {}) as Record<string, unknown>;
@@ -79,5 +85,5 @@ export async function readFactsContext(db: Db, parts: readonly PartRead[], topic
   for (const s of rowsOf(r.seqs)) seqs[String(s.topic)] = Number(s.seq);
   const rows: ContextRows["rows"] = {};
   for (const p of parts) if (r[p.part] !== null && r[p.part] !== undefined) rows[p.part] = rowsOf(r[p.part]);
-  return { seqs, rows, extra: Object.fromEntries(extra.map((x) => [x.name, kx.columnRows(r[`x_${x.name}`])])) };
+  return { seqs, rows, extra: Object.fromEntries(extra.map((x) => [x.name, kx.columnRows(r[`x_${x.name}`])])), carried: Object.fromEntries(Object.keys(carry).map((n) => [n, r[`c_${n}`]])) };
 }

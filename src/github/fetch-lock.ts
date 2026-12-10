@@ -24,8 +24,9 @@ const ignore = (): void => {};
 /**
  * Runs `fn` while holding the lock file `path`, waiting for any other holder first. The lock only saves work, so `fn` runs
  * without it when it could not be taken: after `maxWaitMs` (60 s) of waiting, or when the file system refuses the lock file.
+ * `held` tells `fn` which: work that is safe only under the lock (removing what another fetch may still be writing) checks it.
  */
-export async function withFileLock<T>(path: string, fn: () => Promise<T>, o: FetchLockOpts = {}): Promise<T> {
+export async function withFileLock<T>(path: string, fn: (held: boolean) => Promise<T>, o: FetchLockOpts = {}): Promise<T> {
   let release: (() => Promise<void>) | null = null;
   try {
     release = await acquire(path, o);
@@ -33,7 +34,7 @@ export async function withFileLock<T>(path: string, fn: () => Promise<T>, o: Fet
     warnOnce(path, e);
   }
   try {
-    return await fn();
+    return await fn(release !== null);
   } finally {
     await release?.();
   }

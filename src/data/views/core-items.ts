@@ -1,4 +1,4 @@
-// reads: item_state, tasks, task_runs, mirror.items (and the browse facts of core-query.ts)
+// reads: item_state, tasks, task_runs, mirror.items, mirror.pr_checks (and the browse facts of core-query.ts)
 // Read models for the dashboard pages of the new core (design 8.3): the item list and its counts, a login's inbox, delayed waits,
 // per-repo counts and the task board. The state sentence itself comes from view() (src/item/view.ts); these only pick which items.
 import type { Db } from "../../db/index.ts";
@@ -113,6 +113,55 @@ function parseCursor(s: string): { at: string; repo: string; number: number } | 
   } catch {
     return null;
   }
+}
+
+/**
+ * One row of a repo's export page: the mirror columns beside what views, cards and row facts give. `title` and `body` are only
+ * filled for a pull request whose `text_refs` is not stored, so its references can be read from the text.
+ */
+export type ExportPageRow = {
+  number: number; kind: ItemKind; mergeable: string | null; closingIssues: string | null; textRefs: string | null; title: string | null; body: string | null;
+  closedAt: string | null; mergedAt: string | null;
+};
+
+/**
+ * One page of `repo`'s items for an export, by number after `after`: every item whose mirror state is OPEN, and with `since`
+ * also those closed or merged at or after it (ISO text), but none of `quiet` (PRs veiled for the reader: being picked by `since`
+ * would tell when they closed). Items without a mirror row are left out: their state is unknown. One statement; `next` is the
+ * number to page after, or null on the last page. A pull request's mergeability is the checks row's known value at the mirror
+ * head, else the mirror's.
+ */
+export async function loadExportPage(db: Db, f: { repo: string; since: string | null; quiet: readonly number[]; after: number; limit: number }): Promise<{ rows: ExportPageRow[]; next: string | null }> {
+  const q = queryDb(db);
+  // Compared without the `Z`: AutoCraft's own stamps carry milliseconds, and "…:00.400Z" sorts before "…:00Z".
+  const since = f.since?.replace(/Z$/, "") ?? null;
+  const st = q.k.selectFrom("main.item_state as s")
+    .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
+    .leftJoin("main.pr_checks as pc", (j) => j.onRef("pc.repo", "=", "s.repo").onRef("pc.number", "=", "s.number"))
+    .where("s.repo", "=", f.repo).where("s.number", ">", f.after)
+    .where((eb) => eb.or([eb("i.state", "=", "OPEN"), ...(since === null ? [] : [eb.and([
+      // A local close may have no time yet, as in mirror.listMentioning.
+      eb(eb.fn.coalesce("i.closed_at", "i.merged_at", "i.updated_at"), ">=", since),
+      kx.inList(db, "s.number", f.quiet, "bigint", true),
+    ])])]))
+    .select((eb) => {
+      const needsText = eb.and([eb("s.kind", "=", "pr"), eb("i.text_refs", "is", null)]);
+      return [
+        "s.number", "s.kind", "i.closing_issues", "i.text_refs", "i.closed_at", "i.merged_at",
+        eb.case().when(needsText).then(eb.ref("i.title")).end().as("title"),
+        eb.case().when(needsText).then(eb.ref("i.body")).end().as("body"),
+        eb.case().when(eb.and([eb("pc.head_oid", "=", eb.ref("i.head_oid")), eb("pc.mergeable", "in", ["CONFLICTING", "MERGEABLE"])])).then(eb.ref("pc.mergeable"))
+          .else(eb.ref("i.mergeable")).end().as("mergeable"),
+      ];
+    })
+    .orderBy("s.number").limit(f.limit + 1);
+  const got = await q.all(st, { label: "views.loadExportPage" });
+  const rows = got.slice(0, f.limit).map((r): ExportPageRow => ({
+    number: Number(r.number), kind: r.kind as ItemKind, mergeable: r.mergeable ?? null, closingIssues: r.closing_issues ?? null,
+    textRefs: r.text_refs ?? null, title: r.title ?? null, body: r.body ?? null, closedAt: r.closed_at ?? null, mergedAt: r.merged_at ?? null,
+  }));
+  const last = rows[rows.length - 1];
+  return { rows, next: got.length > f.limit && last ? String(last.number) : null };
 }
 
 /** Items per label over the repos; the label comes from the same function as the row's view. */

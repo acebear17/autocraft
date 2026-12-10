@@ -1,10 +1,12 @@
 // read_item reads the mirror, and with refresh or max_age_minutes asks for a read from GitHub and waits for it; search_items lists
-// what the Items page lists to the user.
+// what the Items page lists to the user; find_related_items ranks what the user may see by meaning.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
+import { toBlob } from "../src/embed/store.ts";
+import { VectorIndex } from "../src/embed/vectors.ts";
 import { readAfter } from "../src/github/read-after.ts";
 import { trackRepo } from "../src/repos.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -44,7 +46,7 @@ await db.write(async () => {
 
 /** A maintainer reads every repo; a viewer reads the public ones only. */
 const as = (login: string, role: "maintainer" | "viewer"): McpEnv => ({
-  db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0,
+  db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login, role, canWrite: async () => role !== "viewer", canRead: async (repo: string) => role !== "viewer" || repo === "photocraft" }) as never,
 });
 const call = async (name: string, args: unknown, env = as("mia", "maintainer")) => {
@@ -128,6 +130,41 @@ test("search_items shows a viewer neither a private repo nor a quiet PR's title"
   assert.equal(quiet.title, "");
   assert.equal(quiet.url, null);
   assert.doesNotMatch(JSON.stringify(all), /Quiet landing fix/);
+});
+
+test("find_related_items ranks within the given repo and shows a viewer only what it may see", async () => {
+  const at = new Date().toISOString();
+  const vec = (repo: string, number: number, v: [number, number]) => ({ repo, number, model: "test", hash: `${repo}#${number}`, vec: toBlob(new Float32Array(v)), at });
+  await db.write(async () => {
+    await db.run(db.k.insertInto("main.item_embeddings").values([
+      vec("vaultcraft", 6, [1, 0]), vec("photocraft", 5, [0.9, 0.436]), vec("photocraft", 2, [0.8, 0.6]), vec("photocraft", 1, [0.6, 0.8]), vec("photocraft", 3, [0, 1]),
+    ]));
+  });
+  // Every intent embeds to [1, 0]: vaultcraft#6 is the closest item, then the quiet photocraft#5.
+  const vectors = new VectorIndex({ id: "test", dim: 2, embed: async (texts) => texts.map(() => new Float32Array([1, 0])) });
+  const maintainer = { ...as("mia", "maintainer"), vectors };
+  const viewer = { ...as("vic", "viewer"), vectors };
+  const related = async (args: object, env: McpEnv) => {
+    const r = await call("find_related_items", { intent: "filters look wrong", ...args }, env);
+    assert.equal(r.isError, false, r.text);
+    return { text: r.text, items: (data(r.text) as { items: { item: string }[] }).items.map((x) => x.item) };
+  };
+  assert.deepEqual((await related({ repo: "photocraft", limit: 2 }, maintainer)).items, ["photocraft#5", "photocraft#2"], "ranked within the repo, though vaultcraft#6 is closer");
+  assert.deepEqual((await related({ limit: 1 }, maintainer)).items, ["vaultcraft#6"]);
+  // A viewer finds neither the private repo's item nor the quiet PR, scoped or not.
+  assert.deepEqual((await related({ repo: "photocraft", limit: 2 }, viewer)).items, ["photocraft#2", "photocraft#1"]);
+  const across = await related({ limit: 2 }, viewer);
+  assert.deepEqual(across.items, ["photocraft#2", "photocraft#1"]);
+  assert.doesNotMatch(across.text, /Quiet landing fix|Vault key rotation/);
+  // A repo the viewer may not read is refused as one AutoCraft does not track.
+  const hidden = await call("find_related_items", { intent: "keys", repo: "vaultcraft" }, viewer);
+  const untracked = await call("find_related_items", { intent: "keys", repo: "nocraft" }, viewer);
+  assert.equal(hidden.isError && untracked.isError, true);
+  assert.equal(hidden.text.replace("vaultcraft", "R"), untracked.text.replace("nocraft", "R"));
+  // A server without the index says the search is unavailable rather than finding nothing.
+  const none = await call("find_related_items", { intent: "keys" });
+  assert.equal(none.isError, true);
+  assert.match(none.text, /not available/);
 });
 
 test("read_item without a refresh asks GitHub for nothing; with max_age_minutes a copy older than that is read again", async () => {

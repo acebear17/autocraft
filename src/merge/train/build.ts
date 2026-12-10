@@ -11,6 +11,11 @@
 // layers above it wait for the next car. A PR whose pins the repin cannot move now is left out of the car and waits in the queue.
 // A PR with a car CI fix where it lands (src/merge/train/resolve.ts carFixLookup) merges with that fix: a red car whose triage made a
 // clear fix (failure.ts case 5), rebuilt, carries the commit that made it pass in the merge of its last PR.
+//
+// A PR whose head AutoCraft's clone cannot read (a fetch cut off partway can leave the commit without objects under it, and a ref on
+// the commit keeps later fetches from bringing them) has the clone repaired for that head (src/build/clone-repair.ts); one that stays
+// unreadable waits for the next car (LaterPr `unreadable`), and the car is built from the others.
+import { cloneIncompleteText, GIT_READ_ERROR, repairClone, type RepairFetch } from "../../build/clone-repair.ts";
 import { ownerOf } from "../../owners.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { BuiltCar, CarFixLookup, ResolutionLookup } from "./types.ts";
@@ -35,6 +40,8 @@ export type BuildInput = {
   repin?: CarRepinHook;
   /** A car CI fix of the PR at its head onto the commit it merges onto (carFixLookup); absent: none is looked up. */
   fix?: CarFixLookup;
+  /** How a repair of the clone fetches a PR head it cannot read (src/build/clone-repair.ts); absent: from GitHub. */
+  repairFetch?: RepairFetch;
 };
 
 /**
@@ -58,7 +65,7 @@ export type RepinStep = { kind: "none" } | { kind: "done"; tip: string } | { kin
  * A PR left out of this build that needs no new resolution: it (or its resolution) merges onto the tip of the clean layers but
  * conflicts with a resolved PR ahead of it, or its head is not in the cache. It stays in the queue for the next car.
  */
-export type LaterPr = { number: number; head: string; why: string };
+export type LaterPr = { number: number; head: string; why: string; /** Its head could not be read, even after a repair of the clone. */ unreadable?: true };
 
 /**
  * One car of a layered batch: `base` is the tip of the car below it, or the batch's base for the bottom car. `held`: its repin waits
@@ -118,6 +125,33 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
     into.push({ number: pr.number, head: pr.head, commit: cur, resolved: via !== null, ...(fixed ? { fix: fix!.id } : {}) });
   };
 
+  /**
+   * Builds one PR with `step`, which changes the car only once its git work succeeded, so it can run again. Its head missing or
+   * unreadable: the PR's LaterPr. A git error reading objects during the step has the clone repaired for the PR head and the step run
+   * once more; an error that is not the head's (the repair finds nothing missing) is thrown, as any other.
+   */
+  const readable = async (pr: BuildPr, step: () => Promise<void>): Promise<LaterPr | null> => {
+    const aside = (why: string, unreadable: boolean): LaterPr => ({ number: pr.number, head: pr.head, why, ...(unreadable ? { unreadable: true as const } : {}) });
+    const missing = await headMissing(git, input.repo, pr.head, input.repairFetch);
+    if (missing) return aside(missing.why, missing.unreadable);
+    try {
+      await step();
+      return null;
+    } catch (e) {
+      if (!readError(errorText(e))) throw e;
+      const r = await repairHead(git, input.repo, pr.head, input.repairFetch);
+      if (r === "whole") throw e;
+      if (r !== "restored") return aside(r.why, true);
+    }
+    try {
+      await step();
+      return null;
+    } catch (e) {
+      if (!readError(errorText(e))) throw e;
+      return aside(`${unreadableText(pr.head)}: ${firstLine(e)}`, true);
+    }
+  };
+
   /** One layer onto `cur`: its clean PRs (and its pin-only conflicts, merged with the car's side), the rest deferred. */
   const layerOnto = async (layer: readonly BuildPr[], noPinOnly: ReadonlySet<number>, skip: Set<number>) => {
     const merged: BurstCar["merged"] = [];
@@ -125,13 +159,14 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
     const put: BuildPr[] = [];
     for (const pr of layer) {
       if (skip.has(pr.number)) continue;
-      const missing = await headMissing(git, input.repo, pr.head);
-      if (missing) { later.push({ number: pr.number, head: pr.head, why: missing }); skip.add(pr.number); continue; }
-      const tree = await git.mergeTree(cur, pr.head);
-      if (tree) { await take(merged, pr, tree, null); continue; }
-      const pinned = repin && !noPinOnly.has(pr.number) ? await repin.pinOnly(cur, pr.head) : null;
-      if (pinned) { await take(merged, pr, pinned, null, true); carSide.add(pr.number); continue; }
-      put.push(pr);
+      const unread = await readable(pr, async () => {
+        const tree = await git.mergeTree(cur, pr.head);
+        if (tree) return await take(merged, pr, tree, null);
+        const pinned = repin && !noPinOnly.has(pr.number) ? await repin.pinOnly(cur, pr.head) : null;
+        if (pinned) { await take(merged, pr, pinned, null, true); carSide.add(pr.number); return; }
+        put.push(pr);
+      });
+      if (unread) { later.push(unread); skip.add(pr.number); }
     }
     return { merged, carSide, put };
   };
@@ -180,16 +215,19 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
     if (i === input.layers.length - 1) {
       const clean = cur;
       for (const pr of deferred) {
-        const tree = await git.mergeTree(cur, pr.head);
-        if (tree) { await take(merged, pr, tree, null); continue; }
-        const via = await input.resolution(pr.number, pr.head, cur);
-        const resolved = via ? await git.mergeTree(cur, via) : null;
-        if (via && resolved) { await take(merged, pr, resolved, via); continue; }
-        // Only a conflict with the tip of the clean layers itself needs a new resolution. A PR, or a resolution, that merges onto it
-        // conflicts only with the resolved PRs ahead of it here, and goes into the next car, built on them.
-        const ontoClean = cur !== clean && (!!await git.mergeTree(clean, pr.head) || (!!via && !!await git.mergeTree(clean, via)));
-        if (ontoClean) later.push({ number: pr.number, head: pr.head, why: "conflicts with the resolved pull requests ahead of it in the car" });
-        else unresolved.push({ number: pr.number, head: pr.head, base: clean });
+        const unread = await readable(pr, async () => {
+          const tree = await git.mergeTree(cur, pr.head);
+          if (tree) return await take(merged, pr, tree, null);
+          const via = await input.resolution(pr.number, pr.head, cur);
+          const resolved = via ? await git.mergeTree(cur, via) : null;
+          if (via && resolved) return await take(merged, pr, resolved, via);
+          // Only a conflict with the tip of the clean layers itself needs a new resolution. A PR, or a resolution, that merges onto it
+          // conflicts only with the resolved PRs ahead of it here, and goes into the next car, built on them.
+          const ontoClean = cur !== clean && (!!await git.mergeTree(clean, pr.head) || (!!via && !!await git.mergeTree(clean, via)));
+          if (ontoClean) later.push({ number: pr.number, head: pr.head, why: "conflicts with the resolved pull requests ahead of it in the car" });
+          else unresolved.push({ number: pr.number, head: pr.head, base: clean });
+        });
+        if (unread) later.push(unread);
       }
       // The resolved PRs join the car after its repin: their resolutions were made onto that tip.
     }
@@ -198,15 +236,40 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
   return { cars, unresolved, later };
 }
 
-/** Why `head` cannot be built (not in the cache and not fetched), or null when it is there. */
-async function headMissing(git: BatchGit, repo: string, head: string): Promise<string | null> {
-  if (await git.hasCommit(head)) return null;
-  try {
-    if (await git.fetchCommit(ownerOf(repo), repo, head)) return null;
-  } catch (e) {
-    return `its head ${short(head)} could not be fetched: ${String((e as Error).message ?? e).split("\n")[0]}`;
+/**
+ * Why `head` cannot be built, or null when the clone holds it: not on GitHub, its fetch failed, or its commit is here without its
+ * tree and the clone's repair did not bring it (`unreadable`).
+ */
+async function headMissing(git: BatchGit, repo: string, head: string, fetch?: RepairFetch): Promise<{ why: string; unreadable: boolean } | null> {
+  if (!await git.hasCommit(head)) {
+    try {
+      if (!await git.fetchCommit(ownerOf(repo), repo, head)) return { why: `its head ${short(head)} is not on GitHub any more`, unreadable: false };
+    } catch (e) {
+      return { why: `its head ${short(head)} could not be fetched: ${firstLine(e)}`, unreadable: false };
+    }
   }
-  return `its head ${short(head)} is not on GitHub any more`;
+  if (await git.hasTree(head)) return null;
+  const r = await repairHead(git, repo, head, fetch);
+  return typeof r === "string" ? null : { why: r.why, unreadable: true };
 }
 
+/**
+ * Repairs the clone for `head` (src/build/clone-repair.ts): `restored` when it copied missing objects in and none are left, `whole`
+ * when the head lacked nothing, else why the head stays unreadable.
+ */
+async function repairHead(git: BatchGit, repo: string, head: string, fetch?: RepairFetch): Promise<"restored" | "whole" | { why: string }> {
+  try {
+    const r = await repairClone(git, repo, head, { history: true, ...(fetch ? { fetch } : {}) });
+    if (r.missing.length) return { why: `${unreadableText(head)}: ${cloneIncompleteText(repo, head, r.missing)}` };
+    return r.restored ? "restored" : "whole";
+  } catch (e) {
+    return { why: `${unreadableText(head)}, and fetching it again failed: ${firstLine(e)}` };
+  }
+}
+
+/** git's words for an object it cannot read (a missing or broken object, GIT_READ_ERROR) or a merge that could not read one, as BatchGit's errors carry them. */
+const readError = (text: string): boolean => GIT_READ_ERROR.test(text) || /collecting merge info failed|failure to merge/i.test(text);
+const unreadableText = (head: string): string => `its head ${short(head)} could not be read`;
+const errorText = (e: unknown): string => String((e as Error)?.message ?? e);
+const firstLine = (e: unknown): string => errorText(e).split("\n")[0]!;
 const short = (sha: string): string => sha.slice(0, 8);

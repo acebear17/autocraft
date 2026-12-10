@@ -66,6 +66,23 @@ export async function publicStatus(db: Db, repo: string, number: number): Promis
   return statusOf(repo, row, () => queuePlace(queueOrder(queue), number));
 }
 
+/** publicStatus of several items, by "repo#number": the public repos and the items' rows read once. An item publicStatus gives null for is left out. */
+export async function publicStatuses(db: Db, refs: readonly { repo: string; number: number }[]): Promise<Map<string, PublicStatus>> {
+  const out = new Map<string, PublicStatus>();
+  const open = new Set(await loadPublicRepoNames(db));
+  const shown = refs.filter((r) => open.has(r.repo));
+  if (!shown.length) return out;
+  const { rows, queue } = await loadPublicStatusRows(db, shown, [...new Set(shown.map((r) => r.repo))], { withHidden: false });
+  const orders = new Map<string, number[]>();
+  const orderOf = (repo: string): number[] => orders.get(repo) ?? orders.set(repo, queueOrder(queue.filter((m) => m.repo === repo))).get(repo)!;
+  for (const row of rows) {
+    if (row.hidden) continue;
+    const s = statusOf(row.repo, row, () => queuePlace(orderOf(row.repo), row.number));
+    if (s) out.set(`${row.repo}#${row.number}`, s);
+  }
+  return out;
+}
+
 /**
  * The statuses of PRs, by "repo#number", for the PR status comment (src/prstatus), which the PR's own readers see on GitHub:
  * private repos too, and the security cases `publicStatus` leaves out get the same steps and places as any PR (the queue

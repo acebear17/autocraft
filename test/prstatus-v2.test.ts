@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { statusOf } from "../src/discord/results.ts";
+import type { Command } from "../src/commands/contract.ts";
+import { fullResult, statusOf, type ItemView } from "../src/discord/results.ts";
 import type { ItemRow, View } from "../src/item/contract.ts";
 import { publicLine, stateSaid } from "../src/item/line.ts";
 import { labelOf } from "../src/item/view.ts";
-import { MARKER, QUEUE_EXACT, statusText } from "../src/prstatus/status.ts";
+import { MARKER, partsShown, QUEUE_EXACT, statusText } from "../src/prstatus/status.ts";
 import type { Task } from "../src/task/contract.ts";
 
 const base: View = {
@@ -111,6 +112,27 @@ test("a suggested description change is cut to fit the comment: long texts are s
   const out = statusText({ ...base, parts }, o).line;
   assert.ok(out.length < 30_000, "the comment stays far below GitHub's limit");
   assert.match(out, /Edits not shown here: \d+/);
+});
+
+test("a part the open question fixes carries no follow-up tag, in the comment and on Discord; one it leaves does when a yes merges", () => {
+  const parts = [1, 2, 3].map((n) => ({ n, title: `Finding ${n}`, source: "review" as const, blocking: false, state: "listed" as const }));
+  const question = (yesRuns: Command[]): View["question"] => ({ id: 1, askedAt: "2026-12-01T00:00:00Z", kind: "recommendation", text: "Fix?", yesRuns, yesLine: "fix", options: [] });
+  const unapproved = { startedBy: "ann", approvedBy: null, heldBy: null, answeredBy: null };
+  const v: View = { ...base, state: "asking", label: "Needs answer", goal: "review", people: unapproved, parts, question: question([{ word: "fix", parts: [1, 2] }, { word: "merge", fullReview: false }]) };
+  const discord: ItemView = { ref: { repo: "acme/r", number: 7 }, key: "r#7", url: "https://x.example", status: "Needs answer.", detail: "full", head: "", state: "asking", result: { key: "q:1", asked: 1, parts, rec: "Fix 1, 2, then merge?", shown: partsShown(v) } };
+  const tagged = (text: string, n: number): boolean => new RegExp(`\\*\\*${n}\\*\\* Finding ${n} \\(follow-up\\)`).test(text);
+  for (const text of [statusText(v, o).line, fullResult(discord)]) {
+    assert.ok(!tagged(text, 1) && !tagged(text, 2), text);
+    assert.ok(tagged(text, 3), text);
+  }
+  // A fix-up of an item nobody approved for merge leaves no part for later.
+  const fixUp = statusText({ ...v, question: question([{ word: "fix", parts: null }]) }, o).line;
+  assert.ok([1, 2, 3].every((n) => !tagged(fixUp, n)), fixUp);
+  // A fix-up never fixes a part that belongs upstream: on a merging question it keeps its follow-up tag.
+  const placed = [...parts, { ...parts[2]!, n: 4, title: "Finding 4", placement: { upstream: "craft-libs", issueIn: "upstream" as const } }];
+  const merging = { ...v, parts: placed, question: question([{ word: "fix", parts: null }, { word: "merge", fullReview: false }]) };
+  const withPlacement = statusText(merging, o).line;
+  assert.ok(tagged(withPlacement, 4) && !tagged(withPlacement, 3), withPlacement);
 });
 
 test("a question whose yes carries the pull request says so in the comment, not that the reader must say what to do", () => {

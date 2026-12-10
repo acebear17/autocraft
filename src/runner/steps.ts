@@ -7,6 +7,7 @@
 // ids and GitHub logins (a commit id or login that fails its pattern is left
 // out; a login only routes a job): nothing a person types can reach a model's
 // prompt or a shell.
+import { currentScope } from "./job-scope.ts";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { envVar } from "../env.ts";
@@ -87,8 +88,11 @@ export function claimRulesOf(job: { step: string; repo: string | null; params: s
 
 export type StepContext = {
   db: Db;
-  /** `resumes`: times the job resumed after a runner stop or restart (src/runner/resuming.ts); 0 on its first run. */
-  job: { id: number; requestedBy: string; startedAt: string; resumes: number };
+  /**
+   * `resumes`: times the job resumed after a runner stop or restart (src/runner/resuming.ts); 0 on its first run.
+   * `requestedAt`: when the job was queued, where the runner knows it.
+   */
+  job: { id: number; requestedBy: string; startedAt: string; resumes: number; requestedAt?: string };
   params: Params;
   /** One line shown on the dashboard while the job runs. */
   progress(text: string): Promise<void>;
@@ -110,6 +114,8 @@ export type StepContext = {
    * Always false for a run without a runner deadline (a command-line run).
    */
   timeUp(): Promise<boolean>;
+  /** When the job's time slice ends (ms since the epoch: the moment `timeUp` turns true), or null without a runner deadline. */
+  sliceEndsAt(): number | null;
 };
 
 export type StepDef = {
@@ -238,9 +244,12 @@ export const STEPS: StepDef[] = [
     // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
     isolate: true,
     title: "Apply labels on GitHub",
-    description: "Puts the settled type label and flags of the current classification run onto the open items of one repo on GitHub, in a repo approved for labelling.",
+    description: "Puts the settled type label and flags of the current classification run, and the priority label of rated pull requests, onto the open items of one repo on GitHub, in a repo approved for labelling.",
     stage: runStage("labels-apply"),
     requires: "operator",
+    // The hourly label cap (labelRoom) is one count over every repo, read when a job starts: jobs of different repos run one at a
+    // time, so each reads the room the one before left.
+    exclusive: "labels",
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 5000, default: 500, help: "items to label in this job" },
@@ -258,7 +267,7 @@ export const STEPS: StepDef[] = [
       const limit = Number(ctx.params.limit);
       const stopAt = Date.parse(ctx.job.startedAt) + (stepDeadlineMin("labels-apply", limit) - 5) * 60_000;
       const r = await applyLabels(ctx.db, new Client(500), repo, { runId, limit, stopAt: Number.isNaN(stopAt) ? undefined : stopAt, apply: true, login: ctx.job.requestedBy, by: byOfJob(ctx.job.requestedBy), log: ctx.log, onLabeled: ctx.handled });
-      return `${repo}: labelled ${r.labeled} of ${r.planned} items in ${r.batches} batches, ${r.failed.length} failed${r.stopped ? "; stopped before the time limit, the rest go in the next job" : ""}${r.paced ? "; paused for the GitHub write budget, the rest go in the next job" : ""}${r.held ? `; ${r.held}` : ""}`;
+      return `${repo}: labelled ${r.labeled} of ${r.planned} items in ${r.batches} batches, ${r.failed.length} failed${r.stopped ? "; stopped before the time limit, the rest go in the next job" : ""}${r.paced ? "; paused for the GitHub write budget, the rest go in the next job" : ""}${r.capped ? `; ${r.capped.waiting} wait for the hourly label cap until ${r.capped.until.slice(11, 16)} UTC` : ""}${r.held ? `; ${r.held}` : ""}`;
     },
   },
   {
@@ -536,7 +545,7 @@ export const STEPS: StepDef[] = [
     params: [],
     run: async (ctx) => {
       const { itemStep } = await import("./core-steps.ts");
-      const r = await itemStep(ctx.db, new Date().toISOString(), undefined, { log: ctx.log });
+      const r = await itemStep(ctx.db, new Date().toISOString(), undefined, { log: ctx.log, timeUp: ctx.timeUp });
       ctx.acted(r.did);
       return r.note ?? `${r.did} items moved`;
     },
@@ -560,7 +569,7 @@ export const STEPS: StepDef[] = [
     run: async (ctx) => {
       const { taskStep } = await import("./core-steps.ts");
       const login = typeof ctx.params.login === "string" ? ctx.params.login : undefined;
-      const r = await taskStep(ctx.db, new Date().toISOString(), undefined, { taskId: Number(ctx.params.task), ...(login !== undefined && { login }), job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
+      const r = await taskStep(ctx.db, new Date().toISOString(), undefined, { taskId: Number(ctx.params.task), ...(login !== undefined && { login }), ...(typeof ctx.params.repo === "string" && Number.isInteger(Number(ctx.params.number)) && { item: { repo: ctx.params.repo, number: Number(ctx.params.number) } }), job: { id: ctx.job.id, resumes: ctx.job.resumes }, ...(ctx.job.requestedAt !== undefined && { queuedAt: ctx.job.requestedAt }), log: ctx.log });
       ctx.acted(r.did);
       return r.note ?? (r.did ? `task ${ctx.params.task} ran` : `task ${ctx.params.task} had nothing to run`);
     },
@@ -598,7 +607,7 @@ export const STEPS: StepDef[] = [
     params: [],
     run: async (ctx) => {
       const { mergeStep } = await import("./core-steps.ts");
-      const r = await mergeStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log, timeUp: ctx.timeUp });
+      const r = await mergeStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes, epoch: currentScope()?.lease?.epoch ?? null }, log: ctx.log, timeUp: ctx.timeUp });
       // Never ctx.handled: the daily merge limit shares this step's name and counts the items its jobs handled.
       ctx.acted(r.did);
       return r.note ?? `${r.did} CI reads and merge events`;

@@ -3,12 +3,13 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
+import { saveHalving } from "../async-seq.ts";
 import { readEnv } from "../github/read.ts";
 import { trackedNames } from "../repos.ts";
 import { ownerOf } from "../owners.ts";
 import { appNameOf, classifyAsset } from "./classify.ts";
 import * as mirror from "../data/mirror/index.ts";
-import type { ReleaseAssetIn, ReleaseState } from "../data/mirror/index.ts";
+import type { ReleaseAssetIn, ReleaseReading, ReleaseState } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 
 const run = promisify(execFile);
@@ -85,8 +86,11 @@ export const imageAssetId = (repo: string, registry: string, hostKey: string): n
  * `state` is the stored state of at least this repo (`pollReleases` loads it once for all repos).
  */
 export async function recordRepo(db: Db, repo: string, data: RepoReleases, now: number, state?: ReleaseState): Promise<void> {
-  const at = new Date(now).toISOString();
-  const known = state ?? await mirror.loadReleaseState(db, [repo]);
+  await mirror.saveReleaseReadings(db, [readingOf(repo, data, now, state ?? await mirror.loadReleaseState(db, [repo]))], new Date(now).toISOString());
+}
+
+/** recordRepo's reading of one repo, from the stored state `known` of at least this repo, to store with others in one write. */
+function readingOf(repo: string, data: RepoReleases, now: number, known: ReleaseState): ReleaseReading {
   const mine = [...known.assets].filter(([, r]) => r.repo === repo).map(([id]) => id);
   const lastRead = known.lastRead.get(repo) ?? null;
   const baseline = mine.length === 0 || (lastRead !== null && now - Date.parse(lastRead) > STALE_MS);
@@ -148,11 +152,11 @@ export async function recordRepo(db: Db, repo: string, data: RepoReleases, now: 
     }
     assets.push(row(id, host!, host!.prerelease, left, baseline || stale ? 0 : img.pulls - stored));
   }
-  await mirror.saveReleaseReadings(db, [{
+  return {
     // An image that could not be read this time keeps its stored count instead of being marked gone.
     repo, assets, gone: mine.filter((id) => !latest.has(id) && !images.has(id)),
     app: counted.length ? { name: newest ? appNameOf(newest.name, repo) : repo, stars: data.stars } : null,
-  }], at);
+  };
 }
 
 /** Folds hour buckets older than 48 hours into day buckets. */
@@ -165,25 +169,30 @@ export async function foldDeltas(db: Db, now: number): Promise<void> {
  * is read across polls. A repo that fails is logged and skipped. Returns the number of repos read.
  */
 export async function pollReleases(db: Db, fetcher: Fetcher = ghFetcher(db), now = Date.now(), log: (line: string) => void = () => {}, budgetMs = BUDGET_MS): Promise<number> {
-  const repos = await trackedNames(db);
-  const offset = repos.length ? Number((await mirror.loadSyncState(db)).releases_offset ?? 0) % repos.length : 0;
+  const [repos, sync] = await db.together(() => Promise.all([trackedNames(db), mirror.loadSyncState(db)]));
+  const offset = repos.length ? Number(sync.releases_offset ?? 0) % repos.length : 0;
   const order = [...repos.slice(offset), ...repos.slice(0, offset)];
   const state = await mirror.loadReleaseState(db, order);
   const deadline = Date.now() + budgetMs;
   let next = 0;
-  let read = 0;
+  // The readings of every repo read, stored in one write after the last read.
+  const readings: ReleaseReading[] = [];
   const worker = async (): Promise<void> => {
     while (next < order.length && Date.now() < deadline) {
       const repo = order[next++]!;
       try {
-        await recordRepo(db, repo, await fetcher(ownerOf(repo), repo), now, state);
-        read++;
+        readings.push(readingOf(repo, await fetcher(ownerOf(repo), repo), now, state));
       } catch (e) {
         log(`releases: ${repo}: ${String((e as Error)?.message ?? e).replace(/\s+/g, " ").slice(0, 200)}`);
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, order.length) }, worker));
+  // A reading the database rejects is logged and skipped; the other repos' readings are stored.
+  await saveHalving(readings, (part) => mirror.saveReleaseReadings(db, [...part], new Date(now).toISOString()), (r, e) => {
+    log(`releases: ${r.repo}: not stored: ${String((e as Error)?.message ?? e).replace(/\s+/g, " ").slice(0, 200)}`);
+  });
+  const read = readings.length;
   await mirror.saveSyncState(db, { releases_offset: repos.length ? (offset + next) % repos.length : 0, releases_polled_at: new Date(now).toISOString() });
   try {
     await foldDeltas(db, now);

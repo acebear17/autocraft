@@ -147,7 +147,7 @@ export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: s
  *   provisioner), before its `until` when it names one; a misconfigured session pool's wait while the pool is still misconfigured
  *   the same way; a wait that ends at a time on another layer while that time is ahead, the layer passes and has the same kind of
  *   check, and no new code came since it began. A deploy wait takes the full step. A wait of a task holds only while the task is
- *   queued and no pause, source size or incomplete clone holds it.
+ *   queued and no pause, source size, incomplete clone or missing packages holds it.
  * - paused: the switch, surge or breaker pause covering the wait's step is still the one the wait names.
  * - access: never: no step makes an access wait any more, so the full step leaves it.
  */
@@ -210,17 +210,20 @@ export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null,
   }
 }
 
-/** Whether a pause covers the queued `task`'s kind, or its tries hold it on a source size or an incomplete clone, or either is unknown: a tripped surge (who is outside is not read). */
+/**
+ * Whether a pause covers the queued `task`'s kind, or its tries hold it on a source size, an incomplete clone or packages its
+ * toolchain image lacks, or either is unknown: a tripped surge (who is outside is not read).
+ */
 function pausedOrHeld(row: ItemRow, task: Task, h: Holds): boolean {
   if (h.trips.has(OUTSIDE_SURGE_KEY)) return true;
   if (pausesOf({ row, repo: row.item.repo, repoOn: h.repoOn, pipelineOn: h.pipelineOn, outside: false, trips: h.trips, mergeLimit: null })[task.kind]) return true;
-  return Object.values(h.tries).some((t) => t && (t.lastSource || t.lastClone));
+  return Object.values(h.tries).some((t) => t && (t.lastSource || t.lastClone || t.lastPackages));
 }
 
 /**
  * Whether none of the holds next() (queuedHold) checks before the pod applies to the queued `task`, as far as `h` tells: no pause,
- * source size or incomplete clone (pausedOrHeld), no infra failure or AutoCraft's own fault in its tries, no backoff, and no
- * upstream pull request of an autorepin.
+ * source size, incomplete clone or missing packages (pausedOrHeld), no infra failure or AutoCraft's own fault in its tries, no
+ * backoff, and no upstream pull request of an autorepin.
  */
 function nothingEarlierHolds(row: ItemRow, task: Task, h: Holds, now: string): boolean {
   if (pausedOrHeld(row, task, h)) return false;
@@ -230,7 +233,7 @@ function nothingEarlierHolds(row: ItemRow, task: Task, h: Holds, now: string): b
 }
 
 /** Two waits alike but for their start: kind, ref, time and detail, with absent and undefined fields the same. */
-function sameWaitBody(a: Wait, b: Wait): boolean {
+export function sameWaitBody(a: Wait, b: Wait): boolean {
   const body = (w: Wait) => canonical({ kind: w.kind, ref: w.ref, until: "until" in w ? w.until : undefined, detail: w.detail });
   return body(a) === body(b);
 }

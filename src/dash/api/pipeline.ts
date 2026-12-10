@@ -134,7 +134,9 @@ export async function jobs(db: Db, req: Req) {
   const state = req.query.get("state") || undefined;
   if (state && !JOB_STATES.includes(state as JobState)) throw new HttpError(400, "unknown state");
   const hidden = await hiddenRepos(db, req);
-  const list = await listJobs(db, { step: req.query.get("step") || undefined, state: state as JobState | undefined, limit: intQuery(req, "limit"), offset: intQuery(req, "offset") }, hidden);
+  // `db=1`: each job's database statements by call site, for staff.
+  const withDb = req.query.get("db") === "1" && canSeeInternals(req);
+  const list = await listJobs(db, { step: req.query.get("step") || undefined, state: state as JobState | undefined, limit: intQuery(req, "limit"), offset: intQuery(req, "offset") }, hidden, { db: withDb });
   return { ...list, jobs: list.jobs.map(forViewer(req, hidden)) };
 }
 

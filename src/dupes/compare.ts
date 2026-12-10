@@ -12,7 +12,8 @@ import { defaultSemanticDeps, type SemanticDeps } from "../reference-lint.ts";
 import { poolRoom, takersFirst } from "../agents/call.ts";
 import { runModelStep } from "../agents/step.ts";
 import { COMPARE_ISSUES, COMPARE_PRS } from "../agents/steps.ts";
-import { add, askClaude, pool, saveUsage, type Usage } from "../classify/run.ts";
+import { add, askClaude, pool, type Usage } from "../classify/run.ts";
+import type { UsageRow } from "../data/inference/types.ts";
 import { ownerOf } from "../owners.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
@@ -25,10 +26,10 @@ import {
   GROUP_DIFF_CHARS, GROUP_MAX, prsRef, 
   type CompareIssue, type CompareIssues, type ComparePr, type ComparePrs,
 } from "./group.ts";
-import { dueSets, groupPlans, ruleOutcome, waitingGroups, type KindSet } from "./plan.ts";
+import { changedGroupRepos, dueSets, groupPlans, ruleOutcome, waitingGroups, type KindSet } from "./plan.ts";
 import { loadItems, type ItemOf } from "../data/mirror/index.ts";
 import { loadLatestReviews } from "../data/review/index.ts";
-import { loadDupeGroups, loadDupeState, markComparisonsStale, saveComparisons, saveDrops, saveDupeGroups, type ComparisonPut } from "../data/triage/index.ts";
+import { loadDupeGroups, loadDupeState, markComparisonsStale, saveDupeResults, type ComparisonPut, type DropPut } from "../data/triage/index.ts";
 import { filterSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
@@ -123,6 +124,8 @@ type Ctx = {
   items: Map<string, ItemOf<"text">>;
   reviews: Awaited<ReturnType<typeof loadLatestReviews>>;
   canon: Map<string, CanonInfo>;
+  /** The usage of the job's model calls, stored with its results at the end. */
+  usage: UsageRow[];
 };
 
 const bodyOf = (x: Ctx, repo: string, n: number) => {
@@ -208,6 +211,8 @@ async function compareChunk(x: Ctx, s: KindSet, numbers: number[], usage: { u: U
  */
 const setRefs = (s: KindSet): { repo: string; number: number }[] => (s.members.length <= GROUP_MAX ? s.members.map((m) => ({ repo: s.repo, number: m.number })) : []);
 
+const agentOf = (s: KindSet): string => `dupes-compare-${s.key.replace(/[^A-Za-z0-9]/g, "-")}`;
+
 /** Compares the whole set, in rounds when it is larger than GROUP_MAX. */
 async function compareSet(x: Ctx, s: KindSet): Promise<ComparisonPut> {
   const at = NOW_ISO(x.deps);
@@ -228,7 +233,7 @@ async function compareSet(x: Ctx, s: KindSet): Promise<ComparisonPut> {
       if (chunk.length === 1) { winners.push(chunk[0]!); continue; }
       const r = await compareChunk(x, s, chunk, usage);
       if (!r) {
-        await saveUsage(x.db, x.runId, `dupes-compare-${s.key.replace(/[^A-Za-z0-9]/g, "-")}`, "dupes", usage.model, 0, usage.u, start, NOW_ISO(x.deps));
+        x.usage.push({ runId: x.runId, agent: agentOf(s), stage: "dupes", model: usage.model, items: 0, u: usage.u, start, end: NOW_ISO(x.deps) });
         return await viaRule(x.db, s, at, "no valid answer from the model", "rule", x.canon);
       }
       winners.push(r.keep);
@@ -240,7 +245,7 @@ async function compareSet(x: Ctx, s: KindSet): Promise<ComparisonPut> {
     if (chunks.length === 1) break;
   }
   const kept = current[0]!;
-  await saveUsage(x.db, x.runId, `dupes-compare-${s.key.replace(/[^A-Za-z0-9]/g, "-")}`, "dupes", usage.model, s.members.length, usage.u, start, NOW_ISO(x.deps));
+  x.usage.push({ runId: x.runId, agent: agentOf(s), stage: "dupes", model: usage.model, items: s.members.length, u: usage.u, start, end: NOW_ISO(x.deps) });
   const others = s.members.map((m) => m.number).filter((n) => n !== kept).sort((a, b) => a - b).map((n) => {
     const l = lost.get(n)!;
     return { ...l.other, ...(l.winner !== kept ? { via: l.winner } : {}) };
@@ -251,6 +256,18 @@ async function compareSet(x: Ctx, s: KindSet): Promise<ComparisonPut> {
   }, s);
 }
 
+/** The finished sets whose results a job stores together while it runs, so a job that is stopped loses no more than these. */
+export const FLUSH_SETS = 10;
+/** The longest a finished set's result waits before the job stores it. */
+const FLUSH_MS = 120_000;
+
+/**
+ * Compares the due sets and stores the results. Reads the due sets and their members at the start; the model calls run with no
+ * statement of their own around them. The comparisons, drops and usage are stored in one write per FLUSH_SETS finished sets (or
+ * FLUSH_MS), each comparison only while its set's stored row is still the one read at the start (saveDupeResults `read`). At the end
+ * the rest is stored, the edges and stored groups are read once and the groups of the repos whose groups changed written once. A
+ * failed run still stores the comparisons it made.
+ */
 export async function runDupeCompare(db: Db, params: CompareParams = {}, log: (line: string) => void = console.log, deps?: CompareDeps): Promise<CompareSummary> {
   if (params.limit !== undefined && !(Number.isInteger(params.limit) && params.limit >= 0)) throw new Error("limit must be a whole number ≥ 0");
   const d = deps ?? defaultCompareDeps(db);
@@ -265,65 +282,84 @@ export async function runDupeCompare(db: Db, params: CompareParams = {}, log: (l
   const runId = `dupe-compare-${d.now().toISOString().replace(/[-:]/g, "").slice(0, 15)}`;
   const refs = [...new Map(sets.flatMap((set) => set.members.map((m) => [`${set.repo}#${m.number}`, { repo: set.repo, number: m.number }] as const))).values()];
   const [items, reviews, canon] = await db.together(() => Promise.all([loadItems(db, refs, "text"), loadLatestReviews(db, refs), canonInfoAll(db, refs)]));
-  const x: Ctx = { db, deps: d, log, checkouts: new Map(), runId, items, reviews, canon };
+  const x: Ctx = { db, deps: d, log, checkouts: new Map(), runId, items, reviews, canon, usage: [] };
+  const made: ComparisonPut[] = [];
+  const drops: DropPut[] = [];
+  const read = new Map([...state.comparisons].map(([key, c]) => [key, c.hash] as const));
+  let flushing: Promise<void> = Promise.resolve(), flushedAt = Date.now();
+  // The results finished so far, in one write; flushes run one after the other.
+  const flush = (): Promise<void> => (flushing = flushing.then(async () => {
+    flushedAt = Date.now();
+    const usage = x.usage.splice(0), comparisons = made.splice(0), dropped = drops.splice(0);
+    if (usage.length || comparisons.length || dropped.length) await saveDupeResults(db, { usage, comparisons, read, drops: dropped });
+  }));
   let calls: KindSet[] = [];
-  const settled: ComparisonPut[] = [];
-  for (const set of sets) {
-    const at = NOW_ISO(d);
-    const rule = ruleOutcome(set);
-    if (rule === "closed") {
-      settled.push(await viaRule(db, set, at, null, "closed", canon));
-      s.closedWins++;
-    } else if (rule === "single") {
-      settled.push(await viaRule(db, set, at, null, "single", canon));
-      s.single++;
-    } else calls.push(set);
-  }
-  await saveComparisons(db, settled);
-  if (d.querier && calls.length) {
-    // The mirror can be minutes behind: a set with a member closed or pushed since is compared on a later pass.
-    const live = new Map<string, Map<number, { state: string; head: string | null }>>();
-    try {
-      for (const repo of new Set(calls.map((c) => c.repo))) live.set(repo, await liveOf(d.querier, repo, [...new Set(calls.filter((c) => c.repo === repo).flatMap((c) => c.members.map((m) => m.number)))]));
-    } catch (e) {
-      log(`dupe-compare: live state unavailable (${String((e as Error).message ?? e)}); nothing asked`);
-      calls = [];
+  try {
+    for (const set of sets) {
+      const at = NOW_ISO(d);
+      const rule = ruleOutcome(set);
+      if (rule === "closed") {
+        made.push(await viaRule(db, set, at, null, "closed", canon));
+        s.closedWins++;
+      } else if (rule === "single") {
+        made.push(await viaRule(db, set, at, null, "single", canon));
+        s.single++;
+      } else calls.push(set);
     }
-    const asked = calls.length;
-    const drops: { repo: string; key: string; hash: string; at: string }[] = [];
-    calls = await filterSeq(calls, async (c) => {
-      const l = live.get(c.repo)!;
-      const bad = c.members.find((m) => { const v = l.get(m.number); return !v || v.state !== m.state || (m.kind === "pr" && v.head !== m.head_oid); });
-      if (bad) {
-        await jobItem(db, c.repo, bad.number, `dropped from duplicate set ${c.key}, it changed on GitHub since the last sync`, log);
-        drops.push({ repo: c.repo, key: c.key, hash: c.hash, at: NOW_ISO(d) });
+    if (d.querier && calls.length) {
+      // The mirror can be minutes behind: a set with a member closed or pushed since is compared on a later pass.
+      const live = new Map<string, Map<number, { state: string; head: string | null }>>();
+      try {
+        for (const repo of new Set(calls.map((c) => c.repo))) live.set(repo, await liveOf(d.querier, repo, [...new Set(calls.filter((c) => c.repo === repo).flatMap((c) => c.members.map((m) => m.number)))]));
+      } catch (e) {
+        log(`dupe-compare: live state unavailable (${String((e as Error).message ?? e)}); nothing asked`);
+        calls = [];
       }
-      return !bad;
-    });
-    await saveDrops(db, drops);
-    s.dropped = asked - calls.length;
-  }
-  if (params.limit !== undefined) calls = (await takersFirst(db, calls, (c) => [c.repo], setRefs, ISSUE_PROMPT.id)).slice(0, params.limit);
-  let handled = 0;
-  await pool(calls.map((set) => async () => {
-    const r = await compareSet(x, set);
-    if (r.source === "rule") {
-      const prev = state.comparisons.get(`${set.repo}\n${set.key}`);
-      r.attempts = (prev && prev.source === "rule" && prev.hash === set.hash ? prev.attempts : 0) + 1;
+      const asked = calls.length;
+      calls = await filterSeq(calls, async (c) => {
+        const l = live.get(c.repo)!;
+        const bad = c.members.find((m) => { const v = l.get(m.number); return !v || v.state !== m.state || (m.kind === "pr" && v.head !== m.head_oid); });
+        if (bad) {
+          await jobItem(db, c.repo, bad.number, `dropped from duplicate set ${c.key}, it changed on GitHub since the last sync`, log);
+          drops.push({ repo: c.repo, key: c.key, hash: c.hash, at: NOW_ISO(d) });
+        }
+        return !bad;
+      });
+      s.dropped = asked - calls.length;
     }
-    await saveComparisons(db, [r]);
-    if (r.source === "rule") {
-      s.byRule++;
-      log(`  ${set.repo} ${set.key}: no valid answer; kept #${r.kept} by rule`);
-    } else s.compared++;
-    for (const m of set.members) await jobItem(db, set.repo, m.number, `compared in duplicate set ${set.key}, keep #${r.kept}${r.source === "rule" ? " (by rule)" : ""}`, () => {});
-    params.onHandled?.(++handled);
-  }), poolRoom(db, (i) => [calls[i]!.repo], (i) => setRefs(calls[i]!), { promptId: ISSUE_PROMPT.id }));
-  // The groups with all their comparisons current, and the role of each member: the signal the other stages read.
+    if (params.limit !== undefined) calls = (await takersFirst(db, calls, (c) => [c.repo], setRefs, ISSUE_PROMPT.id)).slice(0, params.limit);
+    let handled = 0;
+    await pool(calls.map((set) => async () => {
+      const r = await compareSet(x, set);
+      if (r.source === "rule") {
+        const prev = state.comparisons.get(`${set.repo}\n${set.key}`);
+        r.attempts = (prev && prev.source === "rule" && prev.hash === set.hash ? prev.attempts : 0) + 1;
+      }
+      made.push(r);
+      if (r.source === "rule") {
+        s.byRule++;
+        log(`  ${set.repo} ${set.key}: no valid answer; kept #${r.kept} by rule`);
+      } else s.compared++;
+      for (const m of set.members) await jobItem(db, set.repo, m.number, `compared in duplicate set ${set.key}, keep #${r.kept}${r.source === "rule" ? " (by rule)" : ""}`, () => {});
+      params.onHandled?.(++handled);
+      if (made.length >= FLUSH_SETS || Date.now() - flushedAt >= FLUSH_MS) await flush();
+    }), poolRoom(db, (i) => [calls[i]!.repo], (i) => setRefs(calls[i]!), { promptId: ISSUE_PROMPT.id }));
+  } catch (e) {
+    try {
+      await flush();
+    } catch (e2) {
+      log(`dupe-compare: results not stored: ${String((e2 as Error).message ?? e2)}`);
+    }
+    throw e;
+  }
+  await flush();
+  // The groups with all their comparisons current, and the role of each member: the signal the other stages read. The edges are
+  // read again, as pairs may have been added while the calls ran, and the comparisons as stored, this run's among them.
   const [after, stored] = await db.together(() => Promise.all([loadDupeState(db, { repo: params.repo }), loadDupeGroups(db, { repo: params.repo })]));
   const plans = groupPlans(after);
   const groups = [...plans, ...waitingGroups(after, stored)];
-  for (const repo of new Set([...after.edges, ...stored].map((e) => e.repo))) await saveDupeGroups(db, repo, groups.filter((g) => g.repo === repo));
+  const repos = changedGroupRepos([...after.edges, ...stored].map((e) => e.repo), stored, groups);
+  await saveDupeResults(db, { groups: { repos, groups } });
   log(`dupe-compare: ${s.compared} compared by a model, ${s.byRule} by rule, ${s.closedWins} won by a closed member, ${s.single} single, ${s.dropped} dropped; ${plans.length} groups`);
   return s;
 }

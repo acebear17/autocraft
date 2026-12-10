@@ -122,12 +122,17 @@ test("a changing count, runner or time leaves the public form as it is", () => {
     car: (u) => ({ kind: "ci", ref: "batch:4", since, detail: { head, running: 0, total: 0, batch: 4, held: "GitHub refused the push", until: u, car: { index: 2, of: 3, minutesLeft: 15 } } } as Wait),
     merge: (u) => ({ kind: "backoff", ref: "item:r#2", since, until: u, detail: { merge: "GitHub said try later" } } as Wait),
     ci: (u) => ({ kind: "backoff", ref: "item:r#2", since, until: u, detail: { ci: "The build could not run" } } as Wait),
+    changesRequestedProof: (u) => ({ kind: "github", ref: "item:r#2", since, detail: { what: "changes-requested", reviewer: "dana", takeoverAt: u, proof: true } } as Wait),
   };
-  const generic = publicLine(stateSaid(row({ state: "waiting", wait: { kind: "backoff", ref: "task:1", since, until, detail: { taskId: 1, infraFailures: 1 } } as Wait }), none));
+  const genericBackoff = publicLine(stateSaid(row({ state: "waiting", wait: { kind: "backoff", ref: "task:1", since, until, detail: { taskId: 1, infraFailures: 1 } } as Wait }), none));
+  const genericGithub = publicLine(stateSaid(row({ state: "waiting", wait: { kind: "github", ref: "rate-limit", since, detail: { what: "rate-limit" } } as Wait }), none));
   for (const [name, wait] of Object.entries(retries)) {
     const [before, after] = ["2026-11-23T15:00:00.000Z", "2026-11-23T15:10:00.000Z"].map((u) => stateSaid(row({ state: "waiting", wait: wait(u) }), none));
     assert.equal(publicLine(before!), publicLine(after!), name);
     assert.notEqual(headline(before!), headline(after!), name);
-    assert.notEqual(publicLine(before!), generic, name);
+    assert.notEqual(publicLine(before!), wait("2026-11-23T15:00:00.000Z").kind === "github" ? genericGithub : genericBackoff, name);
   }
+  const proofWait = stateSaid(row({ state: "waiting", wait: retries.changesRequestedProof!("2026-11-23T15:00:00.000Z") }), none);
+  const plainChangesRequested = stateSaid(row({ state: "waiting", wait: { kind: "github", ref: "item:r#2", since, detail: { what: "changes-requested", reviewer: "dana" } } }), none);
+  assert.equal(publicLine(proofWait), publicLine(plainChangesRequested));
 });

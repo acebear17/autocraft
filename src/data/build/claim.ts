@@ -9,7 +9,8 @@ import { loadStartedRefs } from "../control/started.ts";
 import { ENV_COLUMNS, hasPatchExpr, TASK_COLUMNS, toEnv, toEnvTask, toTask, type EnvDbRow, type RunningRow, type TaskDbRow } from "./rows.ts";
 import { loadSizings, loadWarmFacts } from "./sizes.ts";
 import { loadWorkerUpdate } from "./build-state.ts";
-import type { ClaimInputs, EnvPassState, EnvTask, EnvTasks, NewPodRun, PodRun, PodRunPatch, TaskRecord } from "./types.ts";
+import { loadStaleTasks } from "./tasks-write.ts";
+import type { ClaimInputs, EnvPassState, EnvRecord, EnvTask, EnvTasks, NewPodRun, PodRun, PodRunPatch, TaskRecord, WarmImage } from "./types.ts";
 import { WARM_STEP } from "./types.ts";
 
 /** The most queued tasks a claim looks at, in `priority desc, id` order. */
@@ -19,32 +20,35 @@ export const CLAIM_CANDIDATES = 500;
  * Everything one claim pass reads, in two waves whatever the queue length: wave 1 the environment and its running count, the queued
  * candidates (without patches: `hasPatch` tells, `loadTasks` with `patch` reads the picked ones), the other enabled environments, the
  * tracked repos and the pending worker update; wave 2 what depends on the candidates: sizings, the warm
- * facts of the warm candidates' repos (when `warm` names the writer's image), the refs started in the candidates' repos and the merge
+ * facts of the warm candidates' repos (when `warm` names the writer's image), the refs of people's work in the candidates' repos (started, or with a task a person asked for) and the merge
  * batches and car repins of the candidate tasks. Feature switches come from `config(db)`. 14 statements at most.
  */
-export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warm?: { version: string; rev: number; image: string | null }): Promise<ClaimInputs> {
+export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warmOf?: WarmImage | ((env: EnvRecord | null) => WarmImage | undefined), o: { stale?: boolean } = {}): Promise<ClaimInputs> {
   const q = queryDb(db);
-  const [envRows, running, queued, others, tracked, update] = await db.together(async () => await Promise.all([
+  const [envRows, running, queued, others, tracked, update, stale] = await db.together(async () => await Promise.all([
     q.all(q.k.selectFrom("build_envs as e").select(ENV_COLUMNS).where("e.id", "=", envId), { label: "build.loadClaimInputs" }),
     q.get(q.k.selectFrom("build_tasks").select((eb) => eb.fn.countAll<number>().as("n")).where("env_id", "=", envId).where("state", "in", ["claimed", "running"]), { label: "build.loadClaimInputs" }),
     q.all(q.k.selectFrom("build_tasks as t").select((eb) => [...TASK_COLUMNS, hasPatchExpr(eb)]).where("t.state", "=", "queued").orderBy("t.priority", "desc").orderBy("t.id").limit(CLAIM_CANDIDATES), { label: "build.loadClaimInputs" }),
     q.all(q.k.selectFrom("build_envs as e").select(ENV_COLUMNS).where("e.enabled", "=", 1).where("e.id", "!=", envId).orderBy("e.created_at").orderBy("e.id"), { label: "build.loadClaimInputs" }),
     loadTrackedRepos(db),
     loadWorkerUpdate(db),
+    o.stale ? loadStaleTasks(db, nowMs) : Promise.resolve(undefined),
   ]));
+  const env = envRows[0] ? toEnv(envRows[0] as EnvDbRow, [], nowMs) : null;
+  const warm = typeof warmOf === "function" ? warmOf(env) : warmOf;
   const candidates = (queued as TaskDbRow[]).map(toTask);
   const repos = [...new Set(candidates.map((t) => t.repo))];
   const warmRepos = [...new Set(candidates.filter((t) => t.step === WARM_STEP).map((t) => t.repo))];
   const [sizings, warmFacts, started, batches, repinMovers] = await db.together(async () => await Promise.all([
     repos.length ? loadSizings(db, repos) : Promise.resolve(new Map()),
     warm?.image && warmRepos.length ? loadWarmFacts(db, warmRepos, { version: warm.version, rev: warm.rev, image: warm.image }) : Promise.resolve(new Map()),
-    repos.length ? loadStartedRefs(db, { repos }) : Promise.resolve(new Set<string>()),
+    repos.length ? loadStartedRefs(db, { repos, asked: true }) : Promise.resolve(new Set<string>()),
     candidates.length ? loadBatchesByTask(db, candidates.map((t) => t.id)) : Promise.resolve(new Map()),
     candidates.length ? loadRepinMoversByTask(db, candidates.filter((t) => t.step === "merge-repin").map((t) => t.id)) : Promise.resolve(new Map<number, number[]>()),
   ]));
   return {
-    env: envRows[0] ? toEnv(envRows[0] as EnvDbRow, [], nowMs) : null, running: Number(running?.n ?? 0), candidates, otherEnvs: (others as EnvDbRow[]).map((r) => toEnv(r, [], nowMs)),
-    sizings, warm: warmFacts, startedRefs: started, batches, repinMovers, tracked, pendingUpdate: update.pending,
+    env, running: Number(running?.n ?? 0), candidates, otherEnvs: (others as EnvDbRow[]).map((r) => toEnv(r, [], nowMs)),
+    sizings, warm: warmFacts, startedRefs: started, batches, repinMovers, tracked, pendingUpdate: update.pending, ...(stale && { stale }),
   };
 }
 

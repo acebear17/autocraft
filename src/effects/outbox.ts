@@ -1,13 +1,14 @@
 // The outbox worker (design 3.6): sends due effects through src/github/write.ts, idempotently, retried by the infra rule. T1.7.
 import type { Db } from "../db/index.ts";
-import { claimEffects, clearEffectError, dueEffects, insertEffects, ORDERED_KINDS, recordEffectFailed, releaseEffects, settleEffect } from "../data/effects/index.ts";
-import { atomically, retryRows } from "../db/rows.ts";
+import { claimEffectIn, claimEffects, clearEffectError, dueEffects, insertEffects, ORDERED_KINDS, recordEffectFailed, releaseEffects, settleEffect } from "../data/effects/index.ts";
+import { retryRows } from "../db/rows.ts";
+import { noteUnits } from "../db/path-meter.ts";
 import { loadItemRow, loadItemRows, lockItemRow, writeItemRow } from "../data/item/index.ts";
 import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
 import { loadRepoGuards, setting, SETTINGS } from "../data/control/index.ts";
 import { guardReads, type GuardReads } from "../github/guard.ts";
 import { loadStatusCommentIds } from "../data/github/index.ts";
-import { flushHeld, releaseHeld, withEffectSend, writeBudget, writeHeld, type BudgetTarget, type HeldWrites, type WriteBudget } from "../github/write.ts";
+import { flushHeld, releaseHeld, withEffectSend, writeBudget, writeHeld, type BudgetTarget, type EffectClaim, type HeldWrites, type WriteBudget } from "../github/write.ts";
 import { followUpCapHold, onPostMergeFinding } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 import { pacedBy, pacedResultOf } from "./paced.ts";
@@ -17,8 +18,9 @@ import { itemDomain } from "../db/domains.ts";
 
 /**
  * What one outbox run shares with the writers it calls for one read of due rows (a round): those rows, and `memo`, which runs a
- * load once for them under its key (a load that fails is run again by the next writer that asks). A writer reads what must be
- * current for its own write itself; a shared load is for what the run's rows need alike. `reads`: what the item core's grant
+ * load once for them under its key (a load that fails is run again by the next writer that asks). A shared load is for what the
+ * round's rows need alike and may be as old as the round (a page of due rows): what a write sent over a row that changed meanwhile
+ * would get wrong for good, a writer reads itself. `reads`: what the item core's grant
  * reads (src/github/guard.ts guardCoreEffect), once for the round: the core switch, the rows' item rows and their repos' gates.
  * `budget`: the round's GitHub write budget (src/github/write.ts writeBudget).
  */
@@ -112,10 +114,17 @@ export const EFFECTS_AT_ONCE = 4;
  */
 export const OUTBOX_BUDGET_MS = 6 * 60_000;
 
+/**
+ * Kinds whose writer reads only, before its first GitHub write, so their claim can go with that write's audit row (EffectClaim):
+ * the claim and the row are one round trip. Another run that claimed the row first makes that write refuse, before GitHub is
+ * written. A send that begins no write takes its claim before it settles.
+ */
+const CLAIMED_WITH_WRITE: readonly EffectKind[] = ["merge-check", "status-comment"];
+
 /** Kinds that no longer make sense once the item is waiting on a person or parked. */
 const RUN_KINDS: readonly EffectKind[] = ["approve-runs", "rerun-failed", "restart-ci", "build-check"];
 
-type Tally = { sent: number; failed: number; retried: number; paced: number; left: number; /** Follow-ups the daily cap held for the next day. */ capped?: number };
+type Tally = { /** The ids of the rows sent, kept while a run goes on for the `effects` round (src/db/path-meter.ts); not in the result. */ ids?: number[]; /** The items of the round's rows GitHub's limit began or stopped holding back (recheckHeld); not in the result. */ held?: Map<string, ItemKey>; sent: number; failed: number; retried: number; paced: number; left: number; /** Follow-ups the daily cap held for the next day. */ capped?: number };
 
 /**
  * Sends the due effects, each claimed first (a lease on next_at) so overlapping runs send a row once. Up to `atOnce` items'
@@ -151,43 +160,56 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
   const had = new Set<number>();
   // The core switch the run read just now holds for its first round; each later round reads it once.
   let core: boolean | undefined = true;
-  while (!over()) {
-    // A row this run had waits for the next run, and so do its item's newer rows: they must not go out before it.
-    const waiting = new Set<string>();
-    const due = (await dueEffects(db, clock(), o?.limit ?? 50, o?.kinds)).filter((r) => {
-      if (had.has(r.id)) waiting.add(itemId(r.effect.item));
-      return !waiting.has(itemId(r.effect.item));
-    });
-    if (!due.length) break;
-    const batch = outboxBatch(due, db, { core });
-    core = undefined;
-    const items = new Map<string, EffectRow[]>();
-    for (const r of due) {
-      had.add(r.id);
-      const k = itemId(r.effect.item);
-      (items.get(k) ?? items.set(k, []).get(k)!).push(r);
-    }
-    const queue = [...items.values()];
-    let next = 0;
-    // A failure stops the other workers taking new items; the run ends once those they have are done, with the first failure.
-    let failure: { e: unknown } | undefined;
-    try {
-      await Promise.all(Array.from({ length: Math.min(o?.atOnce ?? EFFECTS_AT_ONCE, queue.length) }, async () => {
-        while (!failure && next < queue.length && !over()) {
-          try {
-            await sendItem(db, queue[next++]!, now, clock(), (d, row) => send(d, row, batch), stop, out, batch.budget);
-          } catch (e) {
-            failure ??= { e };
+  // How long each row taken had waited since it came due, by id.
+  const waited = new Map<number, number>();
+  try {
+    while (!over()) {
+      // A row this run had waits for the next run, and so do its item's newer rows: they must not go out before it.
+      const waiting = new Set<string>();
+      const due = (await dueEffects(db, clock(), o?.limit ?? 50, o?.kinds)).filter((r) => {
+        if (had.has(r.id)) waiting.add(itemId(r.effect.item));
+        return !waiting.has(itemId(r.effect.item));
+      });
+      if (!due.length) break;
+      const t = Date.parse(clock());
+      for (const r of due) waited.set(r.id, t - Date.parse(r.nextAt));
+      const batch = outboxBatch(due, db, { core });
+      core = undefined;
+      const items = new Map<string, EffectRow[]>();
+      for (const r of due) {
+        had.add(r.id);
+        const k = itemId(r.effect.item);
+        (items.get(k) ?? items.set(k, []).get(k)!).push(r);
+      }
+      const queue = [...items.values()];
+      let next = 0;
+      // A failure stops the other workers taking new items; the run ends once those they have are done, with the first failure.
+      let failure: { e: unknown } | undefined;
+      try {
+        await Promise.all(Array.from({ length: Math.min(o?.atOnce ?? EFFECTS_AT_ONCE, queue.length) }, async () => {
+          while (!failure && next < queue.length && !over()) {
+            try {
+              await sendItem(db, queue[next++]!, now, clock(), (d, row) => send(d, row, batch), stop, out, batch, send === sendEffect);
+            } catch (e) {
+              failure ??= { e };
+            }
           }
-        }
-      }));
-    } finally {
-      // The round's writes count through their own audit rows now.
-      await batch.budget?.release().catch((e) => console.error(`core: the outbox round's write budget was not released: ${e instanceof Error ? e.message : String(e)}`));
+        }));
+      } finally {
+        // The round's writes count through their own audit rows now.
+        await batch.budget?.release().catch((e) => console.error(`core: the outbox round's write budget was not released: ${e instanceof Error ? e.message : String(e)}`));
+        await recheckHeld(db, out, now);
+      }
+      if (failure) throw failure.e;
+      // Items no worker took before the time was over: never claimed.
+      out.left += queue.slice(next).reduce((n, rows) => n + rows.length, 0);
     }
-    if (failure) throw failure.e;
-    // Items no worker took before the time was over: never claimed.
-    out.left += queue.slice(next).reduce((n, rows) => n + rows.length, 0);
+  } finally {
+    // For the round this run is part of (the `effects` path, src/db/path-meter.ts): the effects sent, aged from when each came due.
+    const ids = out.ids ?? [];
+    delete out.ids;
+    delete out.held;
+    noteUnits(ids.length, { ages: ids.flatMap((id) => (waited.has(id) ? [waited.get(id)!] : [])) });
   }
   return out;
 }
@@ -197,8 +219,12 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
  * run holds that one) is given back, and so is the rest once the run's time is over (`stop`), or an ordered kind (ORDERED_KINDS)
  * after an older one of its kind that stayed pending.
  */
-async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: string, send: EffectSender, stop: () => Promise<boolean>, out: Tally, budget?: WriteBudget): Promise<void> {
+async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: string, send: EffectSender, stop: () => Promise<boolean>, out: Tally, batch: OutboxBatch, writers: boolean): Promise<void> {
   const leaseUntil = new Date(Date.parse(at) + EFFECT_LEASE_MS).toISOString();
+  // The writers' rows (CLAIMED_WITH_WRITE) are claimed one by one, each with its send's first write: none is claimed before it is
+  // sent, so none is given back. Only sendEffect's writers are known to read only before their writes; any other sender's rows
+  // are claimed here.
+  if (writers && rows.every((r) => CLAIMED_WITH_WRITE.includes(r.effect.kind))) return await sendEach(db, rows, now, at, leaseUntil, send, stop, out, batch);
   const claimed = await claimEffects(db, rows.map((r) => r.id), at, leaseUntil);
   const gap = rows.findIndex((r) => !claimed.has(r.id));
   const mine = gap < 0 ? rows : rows.slice(0, gap);
@@ -211,13 +237,13 @@ async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: str
       if (pendingKinds.has(row.effect.kind)) { giveBack.push(row); continue; }
       if (await stop()) { giveBack.push(row); out.left++; continue; }
       if (RUN_KINDS.includes(row.effect.kind)) {
-        const it = await loadItemRow(db, row.effect.item);
+        const it = batch.reads ? await batch.reads.itemRow(row.effect.item) : await loadItemRow(db, row.effect.item);
         if (it && (it.state === "parked" || it.state === "asking")) {
-          if (await settleDone(db, row, now, { skipped: `item is ${it.state}` })) out.sent++;
+          if (await settleDone(db, row, now, { skipped: `item is ${it.state}` })) { out.sent++; (out.ids ??= []).push(row.id); }
           continue;
         }
       }
-      if (!(await sendOne(db, row, now, send, out, budget)) && ORDERED_KINDS.includes(row.effect.kind)) pendingKinds.add(row.effect.kind);
+      if (!(await sendOne(db, row, now, send, out, batch.budget)) && ORDERED_KINDS.includes(row.effect.kind)) pendingKinds.add(row.effect.kind);
     }
   } finally {
     // A row given back is due again at once, as if never claimed; one the release misses is due when its lease ends. After a
@@ -225,6 +251,23 @@ async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: str
     giveBack.push(...mine.slice(i + 1));
     await releaseEffects(db, giveBack.map((r) => ({ id: r.id, nextAt: r.nextAt })), leaseUntil)
       .catch((e) => console.error(`core: effects ${giveBack.map((r) => r.id).join(", ")} not given back: ${e instanceof Error ? e.message : String(e)}`));
+  }
+}
+
+/**
+ * sendItem over rows whose claim goes with their send's first write (CLAIMED_WITH_WRITE), in order: a row another run claimed
+ * first ends the item's turn, and so does the run's time (`stop`) or an ordered kind after an older one that stayed pending. The
+ * rows not reached were never claimed and stay due.
+ */
+async function sendEach(db: Db, rows: readonly EffectRow[], now: string, at: string, leaseUntil: string, send: EffectSender, stop: () => Promise<boolean>, out: Tally, batch: OutboxBatch): Promise<void> {
+  const pendingKinds = new Set<EffectKind>();
+  for (const row of rows) {
+    if (pendingKinds.has(row.effect.kind)) continue;
+    if (await stop()) { out.left++; continue; }
+    const claim: EffectClaim = { take: () => claimEffectIn(db, row.id, at, leaseUntil), state: "open" };
+    const settled = await sendOne(db, row, now, send, out, batch.budget, claim);
+    if (claim.state === "lost") return;
+    if (!settled && ORDERED_KINDS.includes(row.effect.kind)) pendingKinds.add(row.effect.kind);
   }
 }
 
@@ -239,7 +282,7 @@ export const FOLLOW_UP_CAPPED_RESEND = "over the daily follow-up cap, after an e
  * The send runs with its context (src/github/write.ts EffectSend): whether an earlier send may have reached GitHub, the round's
  * write budget, and the writes it made, whose audit rows are finished in the write that settles it.
  */
-async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, out: Tally, budget?: WriteBudget): Promise<boolean> {
+async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, out: Tally, budget?: WriteBudget, claim?: EffectClaim): Promise<boolean> {
   if (row.effect.kind === "open-issue") {
     const until = await followUpCapHold(db, row, now);
     if (until !== null) {
@@ -252,19 +295,27 @@ async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, 
   }
   const held: HeldWrites = [];
   try {
-    return await sendHeld(db, row, now, send, out, { mayHaveSent: mayHaveSent(row), ...(budget && { budget }), held });
+    return await sendHeld(db, row, now, send, out, { mayHaveSent: mayHaveSent(row), ...(budget && { budget }), held, ...(claim && { claim }) });
   } finally {
     // A send whose settle did not run, or failed, records its writes on their own.
     if (held.length) await flushHeld(db, held).catch((e) => console.error(`core: the writes of effect ${row.id} were not recorded: ${e instanceof Error ? e.message : String(e)}`));
   }
 }
 
-async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender, out: Tally, ctx: { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites }): Promise<boolean> {
+async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender, out: Tally, ctx: { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites; claim?: EffectClaim }): Promise<boolean> {
   const writes = ctx.held;
+  const claim = ctx.claim;
+  // Whether the row is this send's to settle. A claim no write took is taken now (one statement): another run may hold the row.
+  // A lost one means another run claimed it first, its write was not made, and the row is that run's to settle.
+  const owns = async (): Promise<boolean> => {
+    if (claim?.state === "open") claim.state = await retryRows(db, () => db.write(() => claim.take(), { rows: true })) ? "taken" : "lost";
+    return claim?.state !== "lost";
+  };
   let outcome: EffectOutcome;
   try {
     outcome = await withEffectSend(ctx, () => send(db, row));
   } catch (e) {
+    if (!(await owns())) return false;
     // GitHub's write budget or rate limit held it back: no try counted, pending until the limit frees, and the limit named
     // for the items whose next step waits on it (src/item/next.ts pacedHold).
     const paced = pacedBy(e, Date.parse(now));
@@ -273,12 +324,13 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
       if (await settleWith(db, writes, 1, () => settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt, error: paced.reason, result: { paced: { ref: paced.ref, reason: paced.reason } } }))) {
         out.paced++;
         // The item's step reads the limit now: its wait names it instead of the step it holds back.
-        if (!wasPaced(row)) await recheckHeld(db, row, now);
+        if (!wasPaced(row)) noteHeld(out, row);
       }
       return false;
     }
     outcome = { ok: false, error: e instanceof Error ? e.message : String(e), retry: true };
   }
+  if (!(await owns())) return false;
   // What a filed issue starts is done before the row settles: a send that stops in between is sent again, finds the issue
   // by its marker, and repeats this, which is safe to repeat.
   if (outcome.ok && row.effect.kind === "open-issue") {
@@ -291,6 +343,7 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
   if (outcome.ok) {
     if (await settleDone(db, row, now, outcome.result ?? null, writes)) {
       out.sent++;
+      (out.ids ??= []).push(row.id);
       // A write the limit held went through: the limit freed, so every item waiting on it is re-checked.
       const held = pacedResultOf(row.result);
       if (held) await emit(db, { kind: "github-budget", ref: held.ref, at: now, keys: [{ kind: "github", ref: held.ref }] });
@@ -303,7 +356,7 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
     const nextAt = new Date(Date.parse(now) + EFFECT_BACKOFF_MS[tries - 1]).toISOString();
     if (await settleWith(db, writes, 1, () => settleEffect(db, row.id, { state: "pending", tries, nextAt, error, ...(wasPaced(row) ? { result: null } : {}) }))) {
       out.retried++;
-      if (wasPaced(row)) await recheckHeld(db, row, now);
+      if (wasPaced(row)) noteHeld(out, row);
     }
     return false;
   }
@@ -318,7 +371,7 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
   releaseHeld(writes);
   if (failed) {
     out.failed++;
-    if (wasPaced(row)) await recheckHeld(db, row, now);
+    if (wasPaced(row)) noteHeld(out, row);
   }
   return true;
 }
@@ -332,10 +385,11 @@ const wasPaced = (row: EffectRow): boolean => pacedResultOf(row.result) !== null
 async function settleWith<T>(db: Db, held: HeldWrites, statements: number, settle: () => Promise<T>): Promise<T> {
   // A lone settleEffect is a write of its own.
   if (statements + held.length <= 1) return await settle();
-  const r = await retryRows(db, () => atomically(db, statements + held.length, async () => {
+  // Pipelined: the held writes and the settle are predictable writes (deferred), so the transaction goes out as one message.
+  const r = await retryRows(db, () => db.write(async () => {
     await writeHeld(db, held);
     return await settle();
-  }));
+  }, { rows: true, pipeline: true }));
   releaseHeld(held);
   return r;
 }
@@ -368,14 +422,29 @@ async function carryFailed(db: Db, e: Extract<Effect, { kind: "carry-pr" }>, err
 /** Kinds no next() wait sends (bookkeeping, often in bulk): their holding back changes no item's step. */
 const NOT_WAITED_ON: readonly EffectKind[] = ["status-comment", "comment-edit", "merge-check", "notify", "assignment"];
 
+/** Notes the item of an effect that GitHub's limit began or stopped holding back, for the round's recheckHeld. A write no wait sends needs no step. */
+function noteHeld(out: Tally, row: EffectRow): void {
+  if (NOT_WAITED_ON.includes(row.effect.kind)) return;
+  (out.held ??= new Map()).set(itemId(row.effect.item), row.effect.item);
+}
+
 /**
- * The item of an effect that GitHub's limit began or stopped holding back: a waiting item's step reads the change at once
- * (src/item/next.ts pacedHold). A write no wait sends, or an item that is not waiting, needs no step.
+ * Re-checks the items noted in the round (noteHeld) together, once its sends are done: a waiting item's step reads the change
+ * (src/item/next.ts pacedHold). An item that is not waiting needs no step. A failure is logged; the sweep re-runs such items.
  */
-async function recheckHeld(db: Db, row: EffectRow, now: string): Promise<void> {
-  if (NOT_WAITED_ON.includes(row.effect.kind) || (await loadItemRow(db, row.effect.item))?.state !== "waiting") return;
-  const { recheckItem } = await import("../item/reduce.ts");
-  await recheckItem(db, row.effect.item, now, "recheck", { event: "github-budget" }).catch((e) => console.error(`core: ${itemId(row.effect.item)} not re-checked after a GitHub limit: ${e instanceof Error ? e.message : String(e)}`));
+async function recheckHeld(db: Db, out: Tally, now: string): Promise<void> {
+  const items = [...(out.held?.values() ?? [])];
+  out.held?.clear();
+  if (!items.length) return;
+  try {
+    const rows = await loadItemRows(db, items);
+    const waiting = items.filter((item) => rows.get(itemId(item))?.state === "waiting");
+    if (!waiting.length) return;
+    const { recheckItems } = await import("../item/reduce.ts");
+    for (const [id, r] of await recheckItems(db, waiting, now, "github-budget")) if (!r.ok) console.error(`core: ${id} not re-checked after a GitHub limit: ${r.error instanceof Error ? r.error.message : String(r.error)}`);
+  } catch (e) {
+    console.error(`core: ${items.map(itemId).join(", ")} not re-checked after a GitHub limit: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 /**

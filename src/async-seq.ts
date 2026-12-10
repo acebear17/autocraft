@@ -150,3 +150,20 @@ export async function allOf<T extends Record<string, Promise<unknown>>>(o: T): P
   const values = await Promise.all(keys.map((k) => o[k]));
   return Object.fromEntries(keys.map((k, i) => [k, values[i]])) as { [K in keyof T]: Awaited<T[K]> };
 }
+
+/**
+ * Stores `rows` with one call of `save`; when it throws, stores each half the same way, until the rows it rejects stand alone,
+ * and hands each of those to `rejected` with its error. One bad row among n costs about 2·log2(n) calls, and the other rows are
+ * stored. An error from `rejected` reaches the caller.
+ */
+export async function saveHalving<T>(rows: readonly T[], save: (rows: readonly T[]) => Promise<void>, rejected: (row: T, e: unknown) => void | Promise<void>): Promise<void> {
+  if (!rows.length) return;
+  try {
+    await save(rows);
+  } catch (e) {
+    if (rows.length === 1) return await rejected(rows[0]!, e);
+    const half = Math.ceil(rows.length / 2);
+    await saveHalving(rows.slice(0, half), save, rejected);
+    await saveHalving(rows.slice(half), save, rejected);
+  }
+}
