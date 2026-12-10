@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aheadOf, claimClass, claimOrder, ownRunner, type AheadView, passRouter, placeIn, slotBudgetOf, type SlotBudget, pendingOf, reasonText, routeOn, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
+import { aheadOf, queuedCandsOf, claimClass, claimOrder, ownRunner, type AheadView, passRouter, placeIn, slotBudgetOf, type SlotBudget, pendingOf, reasonText, routeOn, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, readerRoom, nearQuota, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
 import { waitLine } from "../src/item/line.ts";
 import { takesEverything } from "../src/remote/interactive-slots.ts";
 import { rng, type Rng } from "./sim/generate.ts";
@@ -123,15 +123,15 @@ test("with strict people-first off the score orders people's and automatic work 
   assert.deepEqual(routed(v(), urgent, longWaited), { 2: "mira" });
 });
 
-test("the merge path claims first: a conflict of a PR approved for merge binds before a heavier review, the rule's after a person's", () => {
+test("the merge path claims first in people's work, and people's work before the automatic merge rule's", () => {
   const waits = { state: "waiting" as const, wait: { kind: "runner" as const, ref: "repo:app" as const, since: T, detail: { task: "review" as const } } };
   const review = { task: task(1, "review"), row: row(1, { goal: "review", approved: null, weight: 10, ...waits }) };
   const conflict = { task: task(2, "conflict"), row: row(2, { weight: 2, ...waits }) };
   const ruleConflict = { task: task(3, "conflict"), row: row(3, { ...auto, weight: 2, ...waits }) };
   const one = () => view([runner("lee", { slots: 2 })]);
   assert.deepEqual(routed(one(), review, conflict), { 2: "lee" });
-  assert.deepEqual(routed(one(), review, ruleConflict), { 3: "lee" });
-  assert.deepEqual(routed(view([runner("lee", { slots: 3 })]), review, ruleConflict, conflict), { 2: "lee", 3: "lee" });
+  assert.deepEqual(routed(one(), review, ruleConflict), { 1: "lee" });
+  assert.deepEqual(routed(view([runner("lee", { slots: 3 })]), review, ruleConflict, conflict), { 1: "lee", 2: "lee" });
   // The state lines agree: the review reads the hold the conflict leaves it, and so does a new review of an item as heavy.
   const a = aheadOf(one(), [review, conflict]);
   const routeOf = (id: number, r: ItemRow, kind: TaskKind) => runnerRoute(viewFor(a, `app#${id}`, r), { row: r, repo: "app", kind }).ready;
@@ -724,4 +724,48 @@ test("full shared runners: one at Max calls at once makes the wait say so, slots
   assert.deepEqual([held.r.sharedAtLimit, held.r.sharedHeld], [undefined, true]);
   assert.doesNotMatch(held.line, /all slots busy/);
   assert.match(lineOf(view([busy, mira])).line, /all slots busy/);
+});
+
+test("the reader's room counts only the runners the routing's own gates let take the work, and measures the reader's own over every repo they see", () => {
+  const room = (rs: RunnerRow[], repos: string[], denied: string[] = []) => {
+    const v = view(rs);
+    for (const d of denied) (v.snapshot.denied as Set<string>).add(d);
+    return readerRoom(v, "mae", repos);
+  };
+  // Another user's runner that is connected and ready but has no model of the tier, or no write permission, is no shared room.
+  assert.equal(room([runner("rowan")], ["app"]).shared[0]?.runners, 1);
+  assert.deepEqual(room([runner("rowan", { models: { mid: "claude-sonnet-4" } })], ["app"]).shared, []);
+  assert.deepEqual(room([runner("rowan")], ["app"], ["rowan\napp"]).shared, []);
+  // A full shared runner counts, with no free slot: the line says so rather than that the work runs there.
+  const full = room([runner("rowan", { slots: 2, leased: 2 })], ["app"]).shared[0]!;
+  assert.deepEqual([full.runners, full.free], [1, 0]);
+  // The reader's own runner is read where its gates pass, not on the first repo alone.
+  const own = room([runner("mae")], ["priv", "app"], ["mae\npriv"]).own;
+  assert.equal(own.connected, 1);
+  assert.ok(own.runners === 1 && own.slots > 0, "the repo the reader may write to measures it");
+  assert.equal(room([runner("mae")], ["priv"], ["mae\npriv"]).own.runners, 0, "no repo where it may run: no ready runner counted");
+  assert.equal(room([runner("mae")], []).own.slots, 0);
+});
+
+test("a runner is near its plan limit when a window is within a margin of the reserve its user keeps, and not when none is", () => {
+  const keep = { fiveHour: 20, weekly: 20 };
+  const used = (fiveHour: number, weekly = 0) => ({ usage: { fiveHour: { usedPercent: fiveHour }, weekly: { usedPercent: weekly } } as unknown as RunnerRow["usage"], reserve: null });
+  assert.equal(nearQuota(used(10), keep), false);
+  assert.equal(nearQuota(used(95), keep), true);
+  assert.equal(nearQuota(used(10, 95), keep), true, "either window");
+  assert.equal(nearQuota({ usage: null, reserve: null }, keep), false, "no usage reported");
+  assert.equal(nearQuota({ ...used(75), reserve: { fiveHour: 0, weekly: 0 } }, keep), false, "the runner's own reserve counts, not the user's default");
+  assert.equal(nearQuota({ ...used(75), reserve: { fiveHour: 40, weekly: 40 } }, keep), true);
+});
+
+test("on an item that asks, a person's pushing task routes and AutoCraft's own waits for the answer", () => {
+  const asking = { state: "asking" as const };
+  const person = { task: task(1, "conflict", { requestedBy: by("mira"), trigger: { update: "github:mira:1" } as Task["trigger"] }), row: row(1, asking), sched: { rank: null, kept: false } };
+  const own = { task: task(2, "conflict"), row: row(2, asking), sched: { rank: null, kept: false } };
+  const rule = { task: task(3, "conflict", { requestedBy: by(AUTO_RULE) }), row: row(3, asking), sched: { rank: null, kept: false } };
+  const cands = queuedCandsOf([person, own, rule], T, new Map([["app", { on: true }]]), true, new Set());
+  assert.deepEqual(cands.map((c) => c.task.id), [1]);
+  const a = aheadOf(view([runner("mira")]), [person, own, rule]);
+  assert.deepEqual(a.order.map((e) => e.item), ["app#1"]);
+  assert.ok(a.order[0]!.route, "the person's task is bound to a runner");
 });

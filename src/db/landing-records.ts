@@ -9,6 +9,9 @@ import { atomically, retryRows } from "./rows.ts";
 /** settings key: every task with an id up to it had ended when the records were last copied. */
 export const LANDING_RECORDS_MARK = "landing_records_through";
 
+/** The task kinds whose results carry landing records. */
+const LANDING_KINDS = ["update", "conflict", "ci-fix"];
+
 type Old = { summary?: string; forkWorkflows?: string[]; pushDenied?: string; resolution?: { commit: string | null; base?: string; remote?: string; branch?: string } };
 
 const parse = (text: string | null): Old | null => {
@@ -16,8 +19,9 @@ const parse = (text: string | null): Old | null => {
 };
 
 /**
- * Copies the records of finished tasks past the mark, oldest first, and moves the mark up to the oldest live task (or the newest
- * task). A resolution is keyed by its task; a refusal at a head is replaced only by one of a later task. Returns how many tasks it
+ * Copies the records of finished tasks past the mark, oldest first, and moves the mark up to the oldest live task of a kind that
+ * carries them (or the newest task): a live task of another kind never holds it back, which would copy the same records again at
+ * every open. A resolution is keyed by its task; a refusal at a head is replaced only by one of a later task. Returns how many tasks it
  * read records from.
  * The mark needs no stream lock on task inserts although item writes insert tasks alongside each other (writer-lock domains), so a
  * task can commit after one with a larger id: the records it copies come only from older releases, whose writes take the writer
@@ -28,10 +32,10 @@ export async function copyLandingRecords(db: Db): Promise<number> {
   const mark = Number((await q.get(q.k.selectFrom("settings").select("value").where("key", "=", LANDING_RECORDS_MARK)))?.value ?? 0) || 0;
   const [rows, live, newest] = await Promise.all([
     q.all(q.k.selectFrom("tasks").select(["id", "repo", "number", "head_at_start", "result", "ended_at", "created_at"])
-      .where("id", ">", mark).where("kind", "in", ["update", "conflict", "ci-fix"]).where("state", "=", "done").where("head_at_start", "is not", null)
+      .where("id", ">", mark).where("kind", "in", LANDING_KINDS).where("state", "=", "done").where("head_at_start", "is not", null)
       .where((eb) => eb.or([eb("result", "like", '%"resolution"%'), eb("result", "like", '%"forkWorkflows"%'), eb("result", "like", '%"pushDenied"%')]))
       .orderBy("id")),
-    q.get(q.k.selectFrom("tasks").select((eb) => eb.fn.min("id").as("id")).where("id", ">", mark).where("state", "in", ["queued", "running"])),
+    q.get(q.k.selectFrom("tasks").select((eb) => eb.fn.min("id").as("id")).where("id", ">", mark).where("kind", "in", LANDING_KINDS).where("state", "in", ["queued", "running"])),
     q.get(q.k.selectFrom("tasks").select((eb) => eb.fn.max("id").as("id"))),
   ]);
   const through = live?.id != null ? Number(live.id) - 1 : Number(newest?.id ?? mark);

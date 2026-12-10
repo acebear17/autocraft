@@ -3,7 +3,7 @@
 // (requested by `cli`, so counted toward the limits and visible on the Pipeline page), and the runner's exec child, whose
 // output is shown here. The writer is an operator (CLI_BY): the guard skips the global switch, the approvals still apply.
 // Commands not listed in CLI_STEPS, and runs with options a step has no parameter for, keep their own direct path.
-import { copyLogs, JOB_LOG_FLUSH_MS, JobLogCopy } from "./job-log.ts";
+import { JOB_LOG_FLUSH_MS, JobLogCopy, JobLogs } from "./job-log.ts";
 import { spawn } from "node:child_process";
 import { closeSync, createWriteStream, mkdirSync, openSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -71,7 +71,8 @@ export async function runCliJob(db: Db, req: CliRequest): Promise<number> {
   closeSync(openSync(logPath, "a"));
   const log = createWriteStream(logPath, { flags: "a" });
   const logCopy = JobLogCopy.open(id, logPath);
-  const copying = setInterval(() => void copyLogs(db, [logCopy]).catch(() => { /* the next copy reads the lines again */ }), JOB_LOG_FLUSH_MS);
+  const logs = new JobLogs();
+  const copying = setInterval(() => void logs.copy(db, [logCopy]).catch(() => { /* the next copy reads the lines again */ }), JOB_LOG_FLUSH_MS);
   const child = spawn(process.execPath, [fileURLToPath(new URL("../cli.ts", import.meta.url)), "runner", "exec", String(id)], {
     stdio: ["ignore", "pipe", "pipe"], env: dbEnv(dbTarget()),
   });
@@ -85,7 +86,7 @@ export async function runCliJob(db: Db, req: CliRequest): Promise<number> {
   clearInterval(copying);
   await new Promise<void>((resolve) => log.end(resolve));
   const r = await endJob(db, id, code, signal, spawnError);
-  await copyLogs(db, [logCopy], true).catch((e: Error) => console.error(`job ${id}: log not stored: ${e.message}`));
+  await logs.copy(db, [logCopy], true).catch((e: Error) => console.error(`job ${id}: log not stored: ${e.message}`));
   console.error(`job ${id}: ${r?.state ?? "ended"}${r?.error ? `: ${r.error}` : ""}`);
   return r?.state === "done" ? 0 : 1;
 }

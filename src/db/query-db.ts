@@ -1,7 +1,7 @@
 // The handle's query surface, for the data modules (src/data/**) and infra (src/db/**) only. Feature code holds a `Db`.
 import type { Compilable, Kysely } from "kysely";
 import type { DatabaseSync } from "node:sqlite";
-import type { BatchResult, DB, Db, QueryOpts, RunResult, Statement, WriteOptions } from "./index.ts";
+import type { BatchResult, DB, Db, QueryOpts, Row, RunResult, Statement, WriteOptions } from "./index.ts";
 
 export type { QueryOpts };
 
@@ -22,6 +22,12 @@ export interface QueryDb extends Db {
    * their own or the open one. A deadlock under domains runs the batch again, as `write` does.
    */
   batch(qs: readonly Compilable<unknown>[], opts?: WriteOptions & { commit?: boolean }): Promise<BatchResult[]>;
+  /**
+   * Queues a write in the open pipelined transaction (defers() must hold): it goes out with the transaction's next message,
+   * after the statements already gathered for it, or with its COMMIT. A write whose result the caller predicts checks it in
+   * its own SQL and raises when it differs (deferredCheck). `onRows` gets the statement's rows once it was sent, before the transaction's next statement settles.
+   */
+  defer(q: Compilable<unknown>, o?: { onRows?: (rows: Row[]) => void }): Promise<void>;
   /** Runs several statements with no parameters (schema scripts, PRAGMAs). */
   script(text: string): Promise<void>;
   /**

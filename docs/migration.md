@@ -117,7 +117,7 @@ Steps marked **admin** need a person with access to the secrets or to DNS and th
      --security-opt seccomp=unconfined --security-opt systempaths=unconfined IMAGE runner
    ```
 
-   Start the sync and backup schedules last (`IMAGE sync` every minute, `IMAGE backup daily 7` daily, or the `periodic` container of the Kubernetes manifest).
+   Start the periodic process last (`docker run -d --name autocraft-periodic $RUN --stop-timeout 30 IMAGE periodic`, or the `periodic` container of the Kubernetes manifest): it reads webhook items again, polls, reconciles, runs the chores and takes the daily `backup daily 7` snapshot. A schedule of one-shot `IMAGE sync` runs does not replace it: the runner no longer reads webhook items again.
 9. **Check**, with the pipeline still off:
    - `GET /healthz` and `/readyz` answer 200 on the dashboard (3005) and on the runner's worker API (8981).
    - The logs show `dashboard listening` and `runner: started on N steps`.
@@ -170,7 +170,7 @@ A StatefulSet pod holds the ReadWriteOnce claims, so nothing else can mount them
 
 ## VPS with Docker Compose
 
-`deploy/compose/compose.yaml` runs the dashboard, the runner and the `periodic` container (`autocraft-server periodic`: sync every minute and `backup daily 7` daily, from `deploy/periodic.sh`) on one host. Copy `deploy/compose/container.env.example` to `container.env` next to it (mode 0600) and fill it in. `GH_TOKEN` and the settings of the table in the introduction go there; the file is read by all three services. `AUTOCRAFT_IMAGE` (shell or `.env`) names the image; the default is the local `autocraft`.
+`deploy/compose/compose.yaml` runs the dashboard, the runner and the `periodic` container (`autocraft-server periodic`: one long-lived process with the sync lanes and the daily `backup daily 7`) on one host. Copy `deploy/compose/container.env.example` to `container.env` next to it (mode 0600) and fill it in. `GH_TOKEN` and the settings of the table in the introduction go there; the file is read by all three services. `AUTOCRAFT_IMAGE` (shell or `.env`) names the image; the default is the local `autocraft`.
 
 | Item | Value |
 |---|---|

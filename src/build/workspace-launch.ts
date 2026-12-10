@@ -110,6 +110,11 @@ export const NODE_LOST_MS = 5 * 60_000;
 const KEPT_RETRY_MS = 10_000;
 /** The longest a workspace takes from requested (or parked) to ready before the launcher fails it; a minute more covers its pass interval. */
 export const READY_LIMIT_MS = PENDING_LIMIT_MS + SEED_LIMIT_MS + 60_000;
+/**
+ * A wait for a workspace to be ready that its wake ends (the workspace leaving its start, src/data/build/workspaces.ts
+ * moveWorkspaces) reads the row again this long after the last read, for a wake that was missed.
+ */
+export const READY_FALLBACK_MS = 60_000;
 /** While the bound remote call is leased, the idle time is counted from at most this long ago, so it parks only after the lease ends. */
 const LEASE_TOUCH_MS = 60_000;
 /** A bound call back in the queue (its Task Runner was lost) gets a fresh checkpoint for the next session's prompt, tried this often. */
@@ -1141,8 +1146,18 @@ export async function sourceBytes(repo: string, sha: string, o: RepairOpts = {})
   return (await measured(repo, sha, o)).bytes;
 }
 
-/** `fetch`: how a clone repair fetches the commit (src/build/clone-repair.ts; default from GitHub). */
-export type RepairOpts = { fetch?: RepairFetch };
+/**
+ * `fetch`: how a clone repair fetches the commit (src/build/clone-repair.ts; default from GitHub). `commitFetch`: how a commit the
+ * clone lacks is fetched into it as `refs/workspace/<ref>` (cloneWith; default from GitHub); it throws when the fetch fails.
+ */
+export type RepairOpts = { fetch?: RepairFetch; commitFetch?: CommitFetch };
+/** Fetches commit `sha` of `repo` into AutoCraft's clone `g` as `refs/workspace/<ref>`. */
+export type CommitFetch = (g: Git, repo: string, sha: string, ref: string) => Promise<void>;
+
+/** The commit fetch of AutoCraft's clones: the commit alone from GitHub. */
+const githubCommitFetch: CommitFetch = async (g, repo, sha, ref) => {
+  await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${sha}:refs/workspace/${ref}`]);
+};
 
 /**
  * The clone with `sha` and the size of its tar. A tree the clone cannot read whole (ls-tree fails, as for a missing tree, or a
@@ -1150,7 +1165,7 @@ export type RepairOpts = { fetch?: RepairFetch };
  * missing after it throw CloneIncompleteError.
  */
 async function measured(repo: string, sha: string, o: RepairOpts): Promise<{ g: Git; bytes: number }> {
-  const g = await cloneWith(repo, sha);
+  const g = await cloneWith(repo, sha, "base", o.commitFetch);
   let r = await treeBytes(g, sha);
   if (typeof r !== "number") {
     const repaired = await repairClone(g, repo, sha, o);
@@ -1221,9 +1236,11 @@ export async function sourceArchive(repo: string, sha: string, limit: SourceLimi
  * Runs `send` with the tar of `sha` (sourceArchive, with its refusals). When the stream's git archive failed (`send` threw or
  * returned), AutoCraft's clone is repaired once (repairClone) and `send` runs again with a new tar: the objects it lacked are
  * fetched again, or another caller's repair made the clone whole meanwhile. Objects still missing after the repair throw
- * CloneIncompleteError; a second stream that fails throws its SourceArchiveError (git's reason).
+ * CloneIncompleteError; a second stream that fails throws its SourceArchiveError (git's reason). When `canResend()` says `send` cannot
+ * run again (a response already partly sent), the clone is still repaired, for the next caller, and the first stream's
+ * SourceArchiveError is thrown without measuring the source again.
  */
-export async function withArchive<T>(repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}): Promise<T> {
+export async function withArchive<T>(repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}, canResend: () => boolean = () => true): Promise<T> {
   const first = await sourceArchive(repo, sha, limit, o);
   let out: T;
   try {
@@ -1235,6 +1252,7 @@ export async function withArchive<T>(repo: string, sha: string, limit: SourceLim
   if (!failure) return out!;
   const repaired = await repairClone(new Git(exec, fixupDir(), repo), repo, sha, o);
   if (repaired.missing.length) throw new CloneIncompleteError(repo, sha, repaired.missing);
+  if (!canResend()) throw failure;
   const again = await sourceArchive(repo, sha, limit, o);
   let second: T;
   try {
@@ -1248,12 +1266,10 @@ export async function withArchive<T>(repo: string, sha: string, limit: SourceLim
 }
 
 /** AutoCraft's clone of `repo`, with `sha` fetched (as refs/workspace/<ref>) when it lacks it. */
-async function cloneWith(repo: string, sha: string, ref = "base"): Promise<Git> {
+async function cloneWith(repo: string, sha: string, ref = "base", fetchCommit: CommitFetch = githubCommitFetch): Promise<Git> {
   const g = new Git(exec, fixupDir(), repo);
   await g.init();
-  if ((await g.git(["cat-file", "-e", `${sha}^{commit}`])).code !== 0) {
-    await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${sha}:refs/workspace/${ref}`]);
-  }
+  if ((await g.git(["cat-file", "-e", `${sha}^{commit}`])).code !== 0) await fetchCommit(g, repo, sha, ref);
   return g;
 }
 

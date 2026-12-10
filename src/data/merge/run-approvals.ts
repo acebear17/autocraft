@@ -15,6 +15,13 @@ import type { HeadRef, RunApproval, RunResult, RunsInput, WaitingRun } from "./t
  */
 export const RUNS_DENIED = "denied";
 
+/**
+ * The key in a row's `failed` map that marks a run GitHub answered 'not waiting for approval' for. Unlike `approved`, which a checks sync
+ * empties after its TTL, `failed` stays until the head moves, so the run is not approved again at this head, and the item core does not
+ * count it as waiting there (a check suite can keep a stale `action_required`).
+ */
+export const notWaitingKey = (id: number): string => `gone:${id}`;
+
 /** A non-zero number that stands for a set of waiting runs, so a later reading can tell whether they changed. */
 export function runsSig(runs: readonly { id: number }[]): number {
   let h = 7;

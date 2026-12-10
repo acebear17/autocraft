@@ -11,6 +11,17 @@ export function isLockTimeout(e: unknown): boolean {
   return (typeof errcode === "number" && (errcode & 0xff) === 5) || pgCode(e) === "55P03";
 }
 
+/**
+ * Whether `e` is the database refusing the data itself: Postgres's data exception (class 22) or integrity constraint violation
+ * (class 23), SQLite's SQLITE_TOOBIG, SQLITE_CONSTRAINT or SQLITE_MISMATCH. Writing the same rows again fails the same way.
+ */
+export function isDataError(e: unknown): boolean {
+  const errcode = (e as { errcode?: unknown } | null)?.errcode;
+  if (typeof errcode === "number") return [18, 19, 20].includes(errcode & 0xff);
+  const c = pgCode(e);
+  return typeof c === "string" && /^2[23][0-9A-Z]{3}$/.test(c);
+}
+
 /** Whether `e` is a Postgres serialization failure (40001) or deadlock (40P01): the transaction may succeed if run again. */
 export function isConflict(e: unknown): boolean {
   const c = pgCode(e);
@@ -23,6 +34,21 @@ export function isConflict(e: unknown): boolean {
  */
 export function isStatementTimeout(e: unknown): boolean {
   return pgCode(e) === "57014";
+}
+
+/**
+ * A deferred write of a pipelined write transaction (WriteOptions.pipeline) whose result was not the one it predicted: the
+ * transaction rolled back, and Db.write runs it again without the pipeline. `cause` is the server's error.
+ */
+export class DeferredMismatch extends Error {}
+
+/** The text a deferred write's check raises with (kx.deferredCheck, src/db/kx.ts; src/db/postgres.ts matches it), inside Postgres's invalid-integer error (22P02). */
+export const DEFERRED_MARK = "ac-deferred:";
+
+/** Whether `e`, or an error it was caused by, is a DeferredMismatch. */
+export function isDeferredMismatch(e: unknown): boolean {
+  for (let x = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) if (x instanceof DeferredMismatch) return true;
+  return false;
 }
 
 /** The error a statement fails with when its answer did not come within the limit (src/db/postgres.ts answerWithin): the connection is closed. */

@@ -3,6 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { retryRows } from "../../db/rows.ts";
 import { parallelRuns } from "../../build/pods.ts"; // value import of a pure function, only called inside loadCiStop
 import { loadLogTails } from "./artifacts.ts";
 import { byteLen } from "./rows.ts";
@@ -94,6 +95,23 @@ export async function insertCiRun(db: Db, r: { repo: string; number: number; hea
   return out[0] ? Number(out[0].id) : null;
 }
 
+/**
+ * Inserts runs, each active and with nothing posted, keyed `repo#number@head` to their ids. A run already at a head is left as it
+ * is and has no id here. 1 statement per batch of rows.
+ */
+export async function insertCiRuns(db: Db, rows: readonly { repo: string; number: number; head: string; at: string }[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (!rows.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.batches([...rows])) {
+    const made = await q.all(q.k.insertInto("ci_runs").values(part.map((r) => ({
+      repo: r.repo, number: r.number, head: r.head, task_id: null, attempts: 0, state: "active", created_at: r.at, posted_bytes: 0,
+    }))).onConflict((oc) => oc.columns(["repo", "number", "head"]).doNothing()).returning(["id", "repo", "number", "head"]));
+    for (const m of made) out.set(ciRunKey({ repo: m.repo, number: Number(m.number), head: m.head }), Number(m.id));
+  }
+  return out;
+}
+
 export type CiRunPatch = Partial<Pick<CiRunRow, "taskId" | "attempts" | "state" | "conclusion" | "summary" | "superseded" | "checkId" | "posted" | "postedBytes" | "postedTitle" | "postedAt" | "endedAt">>;
 
 /**
@@ -101,7 +119,17 @@ export type CiRunPatch = Partial<Pick<CiRunRow, "taskId" | "attempts" | "state" 
  * Returns whether the run changed. 1 statement.
  */
 export async function updateCiRun(db: Db, id: number, p: CiRunPatch, when?: Pick<CiRunRow, "taskId" | "createdAt">): Promise<boolean> {
-  const set: Record<string, unknown> = {};
+  const set = columnsOf(p);
+  if (!Object.keys(set).length) return true;
+  const q = queryDb(db);
+  let u = q.k.updateTable("ci_runs").set(set).where("id", "=", id);
+  if (when) u = u.where("task_id", when.taskId === null ? "is" : "=", when.taskId).where("created_at", "=", when.createdAt);
+  return (await q.run(u)).changes > 0;
+}
+
+/** A patch as the columns it sets. */
+function columnsOf(p: CiRunPatch): Record<string, string | number | null> {
+  const set: Record<string, string | number | null> = {};
   if (p.taskId !== undefined) set.task_id = p.taskId;
   if (p.attempts !== undefined) set.attempts = p.attempts;
   if (p.state !== undefined) set.state = p.state;
@@ -114,19 +142,63 @@ export async function updateCiRun(db: Db, id: number, p: CiRunPatch, when?: Pick
   if (p.postedTitle !== undefined) set.posted_title = p.postedTitle;
   if (p.postedAt !== undefined) set.posted_at = p.postedAt;
   if (p.endedAt !== undefined) set.ended_at = p.endedAt;
-  if (!Object.keys(set).length) return true;
+  return set;
+}
+
+const BIGINT_COLS: ReadonlySet<string> = new Set(["task_id", "attempts", "superseded", "posted_bytes"]);
+
+/**
+ * updateCiRun of many runs, each only while its task and start are those of its `when`: one statement per set of columns the
+ * patches set (UPDATE … FROM the patches' rows), all of them in one write. Returns the ids of the runs that changed.
+ */
+export async function updateCiRuns(db: Db, patches: readonly { id: number; patch: CiRunPatch; when: Pick<CiRunRow, "taskId" | "createdAt"> }[]): Promise<Set<number>> {
+  const groups = new Map<string, { cols: string[]; rows: Record<string, string | number | null>[] }>();
+  const out = new Set<number>();
+  for (const x of patches) {
+    const set = columnsOf(x.patch);
+    const cols = Object.keys(set);
+    if (!cols.length) { out.add(x.id); continue; }
+    const key = cols.join(",");
+    const g = groups.get(key) ?? groups.set(key, { cols, rows: [] }).get(key)!;
+    g.rows.push({ ...set, w_id: x.id, w_task: x.when.taskId, w_created: x.when.createdAt });
+  }
+  if (!groups.size) return out;
   const q = queryDb(db);
-  let u = q.k.updateTable("ci_runs").set(set).where("id", "=", id);
-  if (when) u = u.where("task_id", when.taskId === null ? "is" : "=", when.taskId).where("created_at", "=", when.createdAt);
-  return (await q.run(u)).changes > 0;
+  const one = async (g: { cols: string[]; rows: Record<string, string | number | null>[] }): Promise<number[]> => {
+    const types = Object.fromEntries([...g.cols.map((c) => [c, BIGINT_COLS.has(c) ? "bigint" : "text"] as const), ["w_id", "bigint"], ["w_task", "bigint"], ["w_created", "text"]]) as Record<string, kx.ElemType>;
+    const ids: number[] = [];
+    for (const part of kx.chunks(g.rows)) {
+      const v = kx.valuesTable(db, part, types, "v");
+      const rows = await q.all((q.k as any).updateTable("ci_runs").from(v)
+        .set((eb: any) => Object.fromEntries(g.cols.map((c) => [c, eb.ref(`v.${c}`)])))
+        .where((eb: any) => eb.and([
+          eb("ci_runs.id", "=", eb.ref("v.w_id")), eb("ci_runs.created_at", "=", eb.ref("v.w_created")),
+          eb.or([eb.and([eb("v.w_task", "is", null), eb("ci_runs.task_id", "is", null)]), eb("ci_runs.task_id", "=", eb.ref("v.w_task"))]),
+        ]))
+        .returning("ci_runs.id"), { label: "build.updateCiRuns" }) as { id: number }[];
+      ids.push(...rows.map((r) => Number(r.id)));
+    }
+    return ids;
+  };
+  const list = [...groups.values()];
+  const changed = list.length === 1 ? await one(list[0]!) : (await retryRows(db, () => db.write(() => Promise.all(list.map(one)), { rows: true, pipeline: true }))).flat();
+  for (const id of changed) out.add(id);
+  return out;
 }
 
 /** A run that ended at a head and is run again there (the head came back): a fresh start with no task and nothing posted. 1 statement. */
 export async function restartCiRun(db: Db, id: number, at: string): Promise<void> {
+  await restartCiRuns(db, [id], at);
+}
+
+/** restartCiRun of many runs. 1 statement per 10,000 runs. */
+export async function restartCiRuns(db: Db, ids: readonly number[], at: string): Promise<void> {
   const q = queryDb(db);
-  await q.run(q.k.updateTable("ci_runs").set({
-    task_id: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: 0, check_id: null, posted: null, posted_bytes: 0, posted_title: null, posted_at: null, created_at: at, ended_at: null,
-  }).where("id", "=", id));
+  for (const part of kx.chunks([...ids])) {
+    await q.run(q.k.updateTable("ci_runs").set({
+      task_id: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: 0, check_id: null, posted: null, posted_bytes: 0, posted_title: null, posted_at: null, created_at: at, ended_at: null,
+    }).where(kx.inList(db, "id", part, "bigint")));
+  }
 }
 
 /**
@@ -214,10 +286,12 @@ export async function saveCiCheckDenied(db: Db, repo: string, at: string): Promi
   await q.run(q.k.insertInto("lane_state").values({ ...DENIED, repo, value: at, job_id: null, at }).onConflict((oc) => oc.columns(["kind", "step", "repo"]).doNothing()));
 }
 
-/** Clears the repo's mark: a write of its check went through. 1 statement. */
-export async function clearCiCheckDenied(db: Db, repo: string): Promise<void> {
+/** Clears the repos' marks: a write of their check went through. 1 statement. */
+export async function clearCiCheckDenied(db: Db, repos: string | readonly string[]): Promise<void> {
+  const list = typeof repos === "string" ? [repos] : [...new Set(repos)];
+  if (!list.length) return;
   const q = queryDb(db);
-  await q.run(q.k.deleteFrom("lane_state").where("kind", "=", DENIED.kind).where("step", "=", DENIED.step).where("repo", "=", repo));
+  await q.run(q.k.deleteFrom("lane_state").where("kind", "=", DENIED.kind).where("step", "=", DENIED.step).where(kx.inList(db, "repo", list)));
 }
 
 /** The repos where GitHub refuses the AutoCraft CI check's writes for the app's missing Checks permission, with since when, oldest first. 1 statement. */

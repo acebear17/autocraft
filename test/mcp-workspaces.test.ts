@@ -13,7 +13,7 @@ import { MAX_PATCH_BYTES } from "../src/build/tasks.ts";
 import { getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import type { WorkspaceToolResult } from "../src/build/workspace-tools.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
-import { createToken, loadToken } from "../src/dash/mcp/tokens.ts";
+import { createToken, isRestricted, loadToken } from "../src/dash/mcp/tokens.ts";
 import { connect } from "../src/db.ts";
 import { WORKSPACES_OFF_DONE, workspacesOffSqlite } from "../src/db/workspaces-off.ts";
 import type { Role } from "../src/dash/types.ts";
@@ -32,7 +32,7 @@ async function fresh(k8s = true): Promise<World> {
 }
 
 const envOf = (w: World, role: Role, login = role === "operator" ? OPERATOR : "maint", canWrite = true, canAnswer = true, mayUseWorkspaces = true): McpEnv => ({
-  db: w.db, baseUrl: null, credential: "connector", canAnswer, mayUseWorkspaces, expensive: () => 0,
+  db: w.db, baseUrl: null, credential: "connector", canAnswer, mayUseWorkspaces, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login, role, canWrite: async () => canWrite, canRead: async () => true }),
 });
 
@@ -628,7 +628,11 @@ test("maintainers have the workspaces permission by default; turning it off clos
   const w = await fresh();
   await addLogin(w.db, OPERATOR, "maint", "maintainer", null);
   await addLogin(w.db, OPERATOR, "viewer1", "viewer", null);
-  const may = async (login: string) => (await loadToken(w.db, (await createToken(w.db, login, "t", { canAnswer: true })).token))!.mayUseWorkspaces;
+  const may = async (login: string) => {
+    const caller = await loadToken(w.db, (await createToken(w.db, login, "t", { canAnswer: true })).token);
+    assert.ok(caller && !isRestricted(caller), "a connector token loads as an MCP caller");
+    return caller.mayUseWorkspaces;
+  };
   assert.equal(await may("maint"), true, "a maintainer without a grant has it by default");
   assert.equal(await may("viewer1"), false, "a viewer does not");
   const maint = envOf(w, "maintainer", "maint", true, true, await may("maint"));

@@ -13,7 +13,7 @@ import { plainSchema, SCOPED_SCHEMA } from "./scoped.ts";
 import { fenceSql, jobFenceSessionSql } from "./fence.ts";
 import { CHANNEL, listensViaParent, parentListener } from "./ipc-listener.ts";
 import { DOMAINS_SETTING, DOMAINS_TTL_MS, classOf, domainLockSql, domainLocks, domainSessionLockSql, domainSettingGeneration, parseDomainClasses, type DomainClass } from "./domains.ts";
-import { AnswerTimeout, ConnectionLost, isConflict, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
+import { AnswerTimeout, ConnectionLost, DEFERRED_MARK, DeferredMismatch, isConflict, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
 import { noteSerialFailure, noteSerialRetry } from "./lock-stats.ts";
 import { defaultWriteMode, gateSql, parseWriteMode, SERIAL_TRIES, serialBackoffMs, SerializationGaveUp, WRITE_GATE, WRITE_MODE_SETTING, type WriteMode } from "./write-mode.ts";
 import { COLUMNS } from "./types.ts";
@@ -236,16 +236,36 @@ export const LOST_RETRY_MS = [200, 500, 1_000];
 const quoteLiteral = (s: string): string => `'${s.replaceAll("'", "''")}'`;
 
 /**
+ * The most statement timeouts a message's answer limit counts beyond its BEGIN's lock wait. The limit is there to find a dead
+ * connection, not to time statements (statement_timeout does that on the server): a BEGIN's waits end by lock_timeout, and the
+ * reads and writes sent after it are short, so a few statement timeouts leave them room while a dead connection is still found.
+ */
+const ANSWER_STATEMENTS_MAX = 3;
+
+/** The answer limit of a message in flight that replaces several round trips (boundAnswer), by the text sent. */
+const answerBounds = new Map<string, { ms: number; n: number }>();
+
+/** Gives the message `sent` the answer limit `ms` (none when 0: the client's own) until the returned function is called. */
+function boundAnswer(sent: string, ms: number): () => void {
+  if (ms <= 0) return () => {};
+  const e = answerBounds.get(sent) ?? { ms, n: 0 };
+  e.n++;
+  answerBounds.set(sent, e);
+  return () => { if (--e.n === 0) answerBounds.delete(sent); };
+}
+
+/**
  * Bounds every round trip on `client`: an answer missing after `ms` fails the statement with an AnswerTimeout and closes
  * the connection, since a late answer would be read as the answer to the next statement. The pool drops the closed client
  * once it is released. Nothing is bounded when `ms` is 0.
  */
-function answerWithin(client: Pg.PoolClient, ms: number): void {
-  if (ms <= 0) return;
+function answerWithin(client: Pg.PoolClient, base: number): void {
+  if (base <= 0) return;
   const query = client.query.bind(client) as (...a: unknown[]) => unknown;
   (client as { query: unknown }).query = (...a: unknown[]): unknown => {
     const r = query(...a);
     if (!(r instanceof Promise)) return r;
+    const ms = typeof a[0] === "string" ? answerBounds.get(a[0])?.ms ?? base : base;
     let t: NodeJS.Timeout | undefined;
     const late = new Promise<never>((_, reject) => {
       t = setTimeout(() => {
@@ -270,11 +290,16 @@ const markBroken = (e: unknown): boolean => {
   if (broken) brokenConnection.add(e);
   return broken;
 };
-/** Whether `e`, or an error it was caused by, is a marked driver error. */
-const fromBrokenConnection = (e: unknown): boolean => {
-  for (let x = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) if (typeof x === "object" && brokenConnection.has(x)) return true;
-  return false;
+/** The marked driver error `e` is or was caused by (a labelled read wraps it), if any. */
+const brokenError = (e: unknown): object | undefined => {
+  for (let x = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) if (typeof x === "object" && brokenConnection.has(x)) return x;
+  return undefined;
 };
+/** Whether `e`, or an error it was caused by, is a marked driver error. */
+const fromBrokenConnection = (e: unknown): boolean => brokenError(e) !== undefined;
+
+/** What a lone transaction's statement answers when it is to go out as any other statement (its BEGIN sent). */
+const SENT_IN_TURN = Symbol("sent in turn");
 
 /** Heads the text of a batch (Engine.batch): its client answers with the results of all its statements (batchResults). */
 const BATCH_MARK = "/* batch */ ";
@@ -415,7 +440,10 @@ function observeClient(client: Pg.PoolClient, ctx: EngineContext): void {
   (client as { query: unknown }).query = (...a: unknown[]): unknown => {
     const text = a[0];
     const m = ctx.meter();
+    // The round trip and its time also count under the site that sent it (DbStats.sites).
+    const at = m && ctx.meterSite(typeof text === "string" ? text : "");
     if (m) m.roundTrips++;
+    if (at) at.roundTrips++;
     const observed = ctx.observed();
     if ((!m && !observed) || typeof text !== "string" || typeof a.at(-1) === "function") return query(...a);
     const site = observed && ctx.sites() ? (ctx.site() ?? callSite(siteError())) : "";
@@ -423,13 +451,16 @@ function observeClient(client: Pg.PoolClient, ctx: EngineContext): void {
     return (query(...a) as Promise<Pg.QueryResult | Pg.QueryResult[]>).then((r) => {
       const ms = performance.now() - t0;
       if (m) m.ms += ms;
+      if (at) at.ms += ms;
       if (!observed) return r;
       // A script with several statements answers with one result per statement.
       const rows = (Array.isArray(r) ? r : [r]).flatMap((x) => x.rows ?? []);
       ctx.emit({ kind: "query", sql: observedText(text), rows: rows.length, bytes: rows.length ? Buffer.byteLength(JSON.stringify(rows)) : 0, ms, site });
       return r;
     }, (e: unknown) => {
-      if (m) m.ms += performance.now() - t0;
+      const ms = performance.now() - t0;
+      if (m) m.ms += ms;
+      if (at) at.ms += ms;
       throw e;
     });
   };
@@ -488,6 +519,13 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const lockTimeout = (tx: Tx | undefined) => Math.max(1, Math.floor(tx?.lockTimeoutMs ?? opts.busyTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS));
   const statementTimeout = opts.statementTimeoutMs ?? DEFAULT_STATEMENT_TIMEOUT_MS;
   const answerMs = statementTimeout > 0 ? statementTimeout + Math.min(ANSWER_MARGIN_MS, statementTimeout) : 0;
+  /**
+   * The answer limit of a message that replaces `trips` round trips (a BEGIN, statements, a COMMIT): the time they had, a
+   * statement timeout each, which also bounds each statement's lock waits on the server, and one margin.
+   */
+  const answerFor = (trips: number, tx: Tx | undefined): number => statementTimeout > 0
+    ? Math.min(Math.max(1, trips) * statementTimeout, lockTimeout(tx) + ANSWER_STATEMENTS_MAX * statementTimeout) + Math.min(ANSWER_MARGIN_MS, statementTimeout)
+    : 0;
   const pool = new pg.Pool({
     connectionString: pgConnectionString(opts.scope ? scopedUrl(url, opts.scope) : url),
     max: POOL_MAX[opts.role],
@@ -658,6 +696,11 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       const inTx = inTransaction.has(conn);
       const tx = ctx.tx();
       if (inTx && tx?.committed && tx.conn === conn) throw new Error("db: a statement after its transaction's batch committed it");
+      const pipe = inTx && tx?.conn === conn ? pipes.get(tx) : undefined;
+      if (pipe) {
+        const r = await piped<R>(conn, tx!, pipe, q);
+        if (r !== SENT_IN_TURN) return r;
+      }
       if (inTx || !writesRows(q.sql) || (opts.rowWrites && !fenceSql())) {
         try {
           return await run<R>(q);
@@ -705,6 +748,219 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   };
 
   const UNLOCK = "SELECT pg_advisory_unlock_all()";
+
+  // ---- pipelined writes (WriteOptions.pipeline, and a `rows` write's lone statement, WriteOptions.lone) ----
+  // A pipelined write's BEGIN text waits to head its first message. Statements the code issues without awaiting each other are
+  // gathered until the next macrotask and sent as one simple-query message (parameters inlined, as Engine.batch sends a batch),
+  // a locking read moved before the plain reads gathered since the last write; deferred writes (Engine.defer) go with the
+  // next message, after the statements already gathered for it (at its head when none is), or with the COMMIT. A part whose parameters cannot be inlined sends the message's parts one by one.
+  type Part = { sql: string; params: readonly unknown[]; onRows?: (rows: Row[]) => void; resolve?: (r: K.QueryResult<any>) => void; reject?: (e: unknown) => void };
+  type Pipe = { begin: string | null; deferred: Part[]; gather: Part[]; scheduled: boolean; issued: number; sending: Promise<void> };
+  /** The most macrotasks a gathered message waits for more statements. */
+  const GATHER_TURNS = 4;
+  const pipes = new WeakMap<Tx, Pipe>();
+  const isLocking = (text: string): boolean => STATEMENT_HEAD.exec(text)?.[1]?.toLowerCase() === "select" && /\bfor\s+(?:no\s+key\s+)?(?:update|share)\b/i.test(text);
+  /** The gathered parts in the order they go: each locking read before the plain reads gathered since the last write. */
+  const lockFirst = (parts: readonly Part[]): Part[] => {
+    const out: Part[] = [];
+    let at = 0;
+    for (const p of parts) {
+      if (isLocking(p.sql)) out.splice(at++, 0, p);
+      else {
+        out.push(p);
+        if (!readsOnly(p.sql)) at = out.length;
+      }
+    }
+    return out;
+  };
+  const resultOf = (r: Pg.QueryResult): K.QueryResult<any> => {
+    const c = r.command;
+    return c === "INSERT" || c === "UPDATE" || c === "DELETE" || c === "MERGE" ? { rows: r.rows ?? [], numAffectedRows: BigInt(r.rowCount ?? 0) } : { rows: r.rows ?? [] };
+  };
+  /** A failure of a pipelined message as the caller sees it: a deferred write's check as a DeferredMismatch. */
+  const pipeError = (tx: Tx, e: unknown, safe: boolean): unknown => {
+    markBroken(e);
+    safeIf(e, safe);
+    if (isConflict(e) && tx.conflict === undefined) tx.conflict = e;
+    const m = e instanceof Error ? e.message : "";
+    const err = (e as { code?: unknown } | null)?.code === "22P02" && m.includes(DEFERRED_MARK) ? new DeferredMismatch(`db: a deferred write did not do what it predicted (${m})`, { cause: e }) : e;
+    // The server aborted the transaction: the error fails it even when the code whose statement got it catches it (#transaction).
+    tx.pipeFailure ??= err;
+    return err;
+  };
+  /**
+   * The ms of the BATCH_CLOCK result at `i` of a message's results: the BEGIN text holds several statements, so the clock marks
+   * where they end; a result there that is not the clock means the message's statements were miscounted.
+   */
+  const clockMs = (all: readonly Pg.QueryResult[], i: number): number => {
+    const ms = (all[i]?.rows?.[0] as { ms?: unknown } | undefined)?.ms;
+    if (i < 0 || ms === undefined) throw new Error(`db: a pipelined message's results do not line up with its statements (${all.length} results)`);
+    return Number(ms);
+  };
+  /** A COMMIT the server answered with another tag (ROLLBACK: the transaction had failed) committed nothing. */
+  const committed = (r: Pg.QueryResult | undefined): void => {
+    if (r?.command !== "COMMIT") throw new Error(`db: the transaction did not commit (the server answered ${r?.command ?? "nothing"} to its COMMIT)`);
+  };
+  /**
+   * Sends what `pipe` holds, then `tail` (COMMIT and the session-lock release): one message, or one statement at a time when a
+   * part's parameters cannot be inlined. Settles each gathered part; throws the message's error after rejecting them with it.
+   */
+  const flushPipe = async (conn: K.DatabaseConnection, tx: Tx, pipe: Pipe, tail: readonly string[]): Promise<void> => {
+    const run = rawRuns.get(conn) ?? conn.executeQuery.bind(conn);
+    const begin = pipe.begin;
+    pipe.begin = null;
+    const deferred = pipe.deferred.splice(0);
+    const gather = lockFirst(pipe.gather.splice(0));
+    // After a failed message the transaction is aborted: nothing more goes, and above all no COMMIT.
+    if (tx.pipeFailure !== undefined) {
+      for (const p of gather) p.reject?.(tx.pipeFailure);
+      throw tx.pipeFailure;
+    }
+    const parts = [...deferred, ...gather];
+    let texts: string[] | null = [];
+    try { for (const p of parts) texts.push(inlineParams(p.sql, p.params)); } catch { texts = null; }
+    try {
+      if (texts) {
+        // The clock after BEGIN tells how long its locks took (Tx.lockWaitMs), and marks where the parts' results start.
+        const head = begin !== null ? [begin, BATCH_CLOCK] : [];
+        const body = [...head, ...texts, ...tail];
+        if (!body.length) return;
+        const text = BATCH_MARK + body.join(";\n");
+        const done = showBatchAs(text, BATCH_MARK + [...head, ...parts.map((p) => p.sql), ...tail].join(";\n"));
+        const unbound = boundAnswer(text, answerFor((begin !== null ? 1 : 0) + parts.length + tail.length, tx));
+        let all: Pg.QueryResult[];
+        try {
+          all = (await run(raw(text))).rows as unknown as Pg.QueryResult[];
+        } finally {
+          done();
+          unbound();
+        }
+        // BEGIN's text holds several statements: the parts' results are counted from the end.
+        const start = all.length - tail.length - parts.length;
+        // The COMMIT's tag first: once it committed, a miscount is reported, not thrown, as the write is done.
+        if (tail.length) committed(all[all.length - tail.length]);
+        let lined = true;
+        try {
+          if (begin !== null) tx.lockWaitMs = clockMs(all, start - 1);
+          else if (start !== 0) throw new Error(`db: a pipelined message answered ${all.length} results for ${parts.length + tail.length} statements`);
+        } catch (e) {
+          if (!tail.length) throw e;
+          lined = false;
+          console.error(`${e instanceof Error ? e.message : String(e)} (committed)`);
+        }
+        // Committed: the write is done, so what follows must not fail it nor run its rollback hooks.
+        if (tail.length) tx.committed = true;
+        // Results that do not line up with the parts (a part with no result or several) are not given to any of them.
+        if (lined) {
+          parts.forEach((p, i) => {
+            const r = all[start + i]!;
+            p.onRows?.((r.rows ?? []) as Row[]);
+            p.resolve?.(resultOf(r));
+          });
+        }
+        return;
+      }
+      if (begin !== null) {
+        const sent = performance.now();
+        await run(raw(begin));
+        tx.lockWaitMs = performance.now() - sent;
+      }
+      for (const p of parts) {
+        const r = await run(raw(p.sql, [...p.params]));
+        p.onRows?.([...r.rows] as Row[]);
+        p.resolve?.(r);
+      }
+      if (tail.length) committed(((await run(raw(BATCH_MARK + tail.join(";\n")))).rows as unknown as Pg.QueryResult[])[0]);
+    } catch (e) {
+      // As at a BEGIN of its own: a lost connection before any COMMIT went out committed nothing, and the transaction may run
+      // again on a fresh one; with the COMMIT in the message, only one the driver never sent.
+      const err = pipeError(tx, e, tail.length ? neverSent(e) : begin !== null);
+      for (const p of gather) p.reject?.(err);
+      throw err;
+    }
+  };
+  /** Sends what `pipe` holds now, after any message under way. */
+  const drainPipe = async (conn: K.DatabaseConnection, tx: Tx, pipe: Pipe, tail: readonly string[] = []): Promise<void> => {
+    await pipe.sending;
+    if (pipe.begin !== null || pipe.deferred.length || pipe.gather.length || tail.length) await flushPipe(conn, tx, pipe, tail);
+  };
+  /**
+   * A statement of a transaction with a pipe: a `rows` write's lone write statement goes out with BEGIN and COMMIT; a pipelined
+   * transaction's joins the next message. SENT_IN_TURN: a lone transaction's statement that goes out as any other (its BEGIN sent).
+   */
+  const piped = async <R>(conn: K.DatabaseConnection, tx: Tx, pipe: Pipe, q: K.CompiledQuery): Promise<K.QueryResult<R> | typeof SENT_IN_TURN> => {
+    if (!tx.pipeline) {
+      pipes.delete(tx);
+      const begin = pipe.begin;
+      if (begin === null) return SENT_IN_TURN;
+      let text: string | null = null;
+      try { text = inlineParams(q.sql, q.parameters); } catch { /* sent with its parameters, after the BEGIN */ }
+      const run = rawRuns.get(conn) ?? conn.executeQuery.bind(conn);
+      if (text === null || !writesRows(q.sql)) {
+        try {
+          const at = performance.now();
+          await run(raw(begin));
+          tx.lockWaitMs = performance.now() - at;
+        } catch (e) {
+          throw pipeError(tx, e, true);
+        }
+        return SENT_IN_TURN;
+      }
+      const unlock = holding.has(tx);
+      const tail = unlock ? ["COMMIT", UNLOCK] : ["COMMIT"];
+      const sent = BATCH_MARK + [begin, BATCH_CLOCK, text, ...tail].join(";\n");
+      const done = showBatchAs(sent, BATCH_MARK + [begin, BATCH_CLOCK, q.sql, ...tail].join(";\n"));
+      const unbound = boundAnswer(sent, answerFor(2 + tail.length, tx));
+      let all: Pg.QueryResult[];
+      // Marked before it is sent: a second statement issued while the message is in flight is refused (lockWrites), not queued
+      // behind its COMMIT.
+      tx.committed = true;
+      try {
+        all = (await run(raw(sent))).rows as unknown as Pg.QueryResult[];
+      } catch (e) {
+        tx.committed = false;
+        throw pipeError(tx, e, neverSent(e));
+      } finally {
+        done();
+        unbound();
+      }
+      try {
+        committed(all[all.length - tail.length]);
+      } catch (e) {
+        tx.committed = false;
+        throw e;
+      }
+      try {
+        tx.lockWaitMs = clockMs(all, all.length - tail.length - 2);
+      } catch (e) {
+        console.error(`${e instanceof Error ? e.message : String(e)} (committed)`);
+      }
+      if (unlock) holding.delete(tx);
+      return resultOf(all[all.length - 1 - tail.length]!) as K.QueryResult<R>;
+    }
+    return await new Promise<K.QueryResult<R>>((resolve, reject) => {
+      pipe.gather.push({ sql: q.sql, params: q.parameters, resolve, reject });
+      pipe.issued++;
+      if (pipe.scheduled) return;
+      pipe.scheduled = true;
+      // The timer that sends the message has none of the caller's frames: the site observers see is taken now, from the statement
+      // that began the message.
+      const site = ctx.observed() && ctx.sites() ? ctx.site() ?? callSite(siteError()) : undefined;
+      // The message goes once a macrotask passed with no statement added (at most GATHER_TURNS of them): the reads a step issues
+      // together reach the driver after different numbers of hops.
+      const wait = (turns: number, seen: number): void => void setImmediate(() => {
+        if (pipe.issued !== seen && turns < GATHER_TURNS) return wait(turns + 1, pipe.issued);
+        pipe.scheduled = false;
+        // A statement left running when its transaction ended goes nowhere.
+        if (pipes.get(tx) !== pipe) {
+          for (const p of pipe.gather.splice(0)) p.reject?.(new Error("db: a statement after its transaction ended"));
+          return;
+        }
+        pipe.sending = pipe.sending.then(() => ctx.withSite(site, () => flushPipe(conn, tx, pipe, []))).catch(() => undefined);
+      });
+      wait(1, pipe.issued);
+    });
+  };
   /** Transactions whose session locks (Tx.sessionLocks) are not released yet. */
   const holding = new WeakSet<Tx>();
   /**
@@ -763,7 +1019,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       }
     }
 
-    // One round trip opens the transaction: BEGIN, its settings and, for a write, its locks. A write runs READ COMMITTED
+    // BEGIN, its settings and, for a write, its locks go in one round trip; a pipelined or lone write only stores that text, which
+    // goes out with its first message (pipes), so no round trip opens it here. A write runs READ COMMITTED
     // under the one writer lock, so writes see each other's commits in order as on SQLite, or SERIALIZABLE
     // (src/db/write-mode.ts); a read is one REPEATABLE READ snapshot that refuses writes.
     override async beginTransaction(conn: K.DatabaseConnection, settings: K.TransactionSettings): Promise<void> {
@@ -772,6 +1029,13 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       const gate = tx?.mode === "write" && settings.accessMode !== "read only" ? await shapeWrite(tx, (q) => conn.executeQuery(q)) : false;
       inTransaction.add(conn);
       const text = settings.accessMode === "read only" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : sessionFirst(tx) + beginWrite(tx, gate);
+      // A pipelined write, and a `rows` write of one statement, send their BEGIN with their first statement.
+      if (tx?.mode === "write" && settings.accessMode !== "read only" && (tx.pipeline || tx.lone)) {
+        // A transaction run again on a fresh connection (retryLost) starts with no failure.
+        tx.pipeFailure = undefined;
+        pipes.set(tx, { begin: text, deferred: [], gather: [], scheduled: false, issued: 0, sending: Promise.resolve() });
+        return;
+      }
       try {
         const sent = performance.now();
         await conn.executeQuery(raw(text));
@@ -790,8 +1054,20 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     // locks taken before BEGIN go with the COMMIT or ROLLBACK, in its round trip.
     override async commitTransaction(conn: K.DatabaseConnection): Promise<void> {
       const tx = ctx.tx();
+      const pipe = tx ? pipes.get(tx) : undefined;
+      if (tx && pipe) pipes.delete(tx);
       try {
-        if (tx?.committed) await unlockSession(conn, tx);
+        if (tx && pipe && !tx.committed) {
+          await pipe.sending;
+          // Nothing was sent: no transaction was opened on the server, and no session lock taken.
+          if (pipe.begin !== null && !pipe.deferred.length && !pipe.gather.length) holding.delete(tx);
+          else {
+            const unlock = holding.has(tx);
+            await flushPipe(conn, tx, pipe, unlock ? ["COMMIT", UNLOCK] : ["COMMIT"]);
+            if (unlock) holding.delete(tx);
+          }
+        }
+        else if (tx?.committed) await unlockSession(conn, tx);
         else if (tx && holding.has(tx)) await endUnlocking(conn, tx, "COMMIT");
         else await super.commitTransaction(conn);
       } finally { inTransaction.delete(conn); }
@@ -799,6 +1075,24 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
 
     override async rollbackTransaction(conn: K.DatabaseConnection): Promise<void> {
       const tx = ctx.tx();
+      const pipe = tx ? pipes.get(tx) : undefined;
+      if (tx && pipe) {
+        pipes.delete(tx);
+        await pipe.sending;
+        // Its BEGIN was never sent: there is nothing to roll back on the server.
+        if (pipe.begin !== null) {
+          holding.delete(tx);
+          inTransaction.delete(conn);
+          return;
+        }
+      }
+      // A message broke its connection (the server ended the session and what it held), also a lone write's, whose pipe is
+      // gone by then: a ROLLBACK on the dead client would only fail, in place of the error that is safe to retry.
+      if (tx && fromBrokenConnection(tx.pipeFailure)) {
+        holding.delete(tx);
+        inTransaction.delete(conn);
+        return;
+      }
       try {
         // A failed COMMIT whose release ended the connection: a ROLLBACK there would only fail, in place of the COMMIT's error.
         if (ended.has(conn)) return;
@@ -880,7 +1174,24 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       if (op === "all") return [...r.rows];
       return withoutInsertId(Number(r.numAffectedRows ?? 0n));
     },
-    script: async (text, tx) => void (await on(tx, (conn) => conn.executeQuery(raw(rewriteScriptForPostgres(text, opts.scope))))),
+    script: async (text, tx) => void (await on(tx, async (conn) => {
+      // A script holds several statements: it goes by itself, after what a pipelined transaction holds.
+      const pipe = tx ? pipes.get(tx) : undefined;
+      if (!tx || !pipe) return await conn.executeQuery(raw(rewriteScriptForPostgres(text, opts.scope)));
+      // Rolling back to a savepoint after a failure: nothing can be sent before it, and what waits was issued in the aborted part.
+      if (tx.pipeFailure !== undefined && /^\s*rollback\s+to\b/i.test(text)) {
+        await pipe.sending;
+        for (const p of pipe.gather.splice(0)) p.reject?.(tx.pipeFailure);
+      } else await drainPipe(conn, tx, pipe);
+      return await (rawRuns.get(conn) ?? conn.executeQuery.bind(conn))(raw(rewriteScriptForPostgres(text, opts.scope)));
+    })),
+    defer: (statement, tx, o) => {
+      const pipe = pipes.get(tx);
+      if (!pipe) throw new Error("db.defer: the transaction is not pipelined");
+      if (tx.committed) throw new Error("db.defer: a deferred write after its transaction's batch committed it");
+      // After statements already gathered for the next message it takes its place among them, in the order it was issued.
+      (pipe.gather.length ? pipe.gather : pipe.deferred).push({ sql: statement.sql, params: statement.parameters, ...(o.onRows ? { onRows: o.onRows } : {}) });
+    },
     // One simple-query message: a failed statement skips the rest, COMMIT included, and leaves an open transaction aborted.
     batch: async (statements, tx, o) => {
       const body = statements.map((c) => inlineParams(c.sql, c.parameters));
@@ -889,17 +1200,39 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         const text = BATCH_MARK + parts.join(";\n");
         let i = 0;
         const done = showBatchAs(text, BATCH_MARK + parts.map((p) => (p === body[i] ? statements[i++]!.sql : p)).join(";\n"));
+        // In a pipelined transaction the batch goes by itself, after what the pipe holds (drainPipe): as one gathered part its
+        // several results would be read as one statement's.
+        const exec = pipes.has(tx) ? rawRuns.get(conn) ?? conn.executeQuery.bind(conn) : conn.executeQuery.bind(conn);
+        const unbound = boundAnswer(text, answerFor(parts.length, tx));
         try {
-          return (await conn.executeQuery(raw(text))).rows as unknown as Pg.QueryResult[];
+          return (await exec(raw(text))).rows as unknown as Pg.QueryResult[];
+        } catch (e) {
+          if (pipes.has(tx)) throw pipeError(tx, e, false);
+          throw e;
         } finally {
           done();
+          unbound();
         }
       };
       if (tx.state === "open") {
         if (!tx.conn) throw new Error("db: transaction has no connection");
+        const pipe = pipes.get(tx);
+        // What was issued while the pipe drained goes first too: nothing is left in it once the batch is sent.
+        if (pipe) do await drainPipe(tx.conn, tx, pipe); while (pipe.deferred.length || pipe.gather.length);
+        if (pipe && tx.pipeFailure !== undefined) throw tx.pipeFailure;
         // Session locks taken before BEGIN go with the COMMIT, in its round trip: no statement may follow it (lockWrites).
         const unlock = o.commit && holding.has(tx);
-        const all = await send(tx.conn, o.commit ? [...body, "COMMIT", ...(unlock ? [UNLOCK] : [])] : body);
+        // In a pipelined transaction (its message goes past lockWrites' guard) marked before it is sent: a statement or deferred
+        // write issued while the message is in flight is refused, not queued behind the COMMIT.
+        const early = !!o.commit && !!pipe;
+        if (early) tx.committed = true;
+        let all: Pg.QueryResult[];
+        try {
+          all = await send(tx.conn, o.commit ? [...body, "COMMIT", ...(unlock ? [UNLOCK] : [])] : body);
+        } catch (e) {
+          if (early) tx.committed = false;
+          throw e;
+        }
         if (o.commit) tx.committed = true;
         if (unlock) holding.delete(tx);
         return all.slice(0, statements.length).map(batchResult);
@@ -964,7 +1297,9 @@ function retryLost(executor: K.QueryExecutor, retrySafe: WeakSet<object>): void 
         return await provide(consumer, o);
       } catch (e) {
         if (e instanceof ConnectionLost || !fromBrokenConnection(e)) throw e;
-        if (!retrySafe.has(e as object) || tries >= LOST_RETRY_MS.length) throw new ConnectionLost(e);
+        // The driver's error may sit under a wrapper (a labelled read): the mark is on it.
+        const broken = brokenError(e);
+        if (!broken || !retrySafe.has(broken) || tries >= LOST_RETRY_MS.length) throw new ConnectionLost(e);
         await new Promise((r) => setTimeout(r, LOST_RETRY_MS[tries]));
       }
     }

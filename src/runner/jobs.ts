@@ -1,15 +1,15 @@
 // The jobs table: requests from the dashboard, the CLI and the autopilot, state written by the runner. Shared by the API,
 // the runner and the CLI. Reads and writes go through src/data/jobs; how a job ends, resumes or is cancelled is in lifecycle.ts.
 import { closeSync, fstatSync, openSync, readSync, unlinkSync } from "node:fs";
-import type { Job, JobDetail, JobFilter, JobList, JobParams, JobState, JobUsage } from "../../web/src/api/types.ts";
+import type { Job, JobDb, JobDetail, JobFilter, JobList, JobParams, JobState, JobUsage } from "../../web/src/api/types.ts";
 import type { HiddenRepos } from "../data/control/index.ts";
-import { enqueueJobs, listJobs as loadJobPage, loadJobDetail, loadJobs, loadPrunable, removeJobs, type JobRow } from "../data/jobs/index.ts";
+import { enqueueJobs, listJobs as loadJobPage, loadJobDetail, loadJobs, loadPrunable, parseDbSites, removeJobs, type JobRow } from "../data/jobs/index.ts";
 import { trackedNames } from "../repos.ts";
 import { knownStep, loadSteps, modelsOf, ParamError, validateParams, type StepDef } from "./steps.ts";
 import { cancelJob, JobError } from "./lifecycle.ts";
 import { scrub } from "./scrub.ts";
 import { parkedLine } from "./park.ts";
-import { storedLogTail } from "./job-log.ts";
+import { copiedPath, storedLogTail } from "./job-log.ts";
 import { blankIfHidden } from "../dash/api/visible.ts";
 import type { Db } from "../db/index.ts";
 
@@ -61,9 +61,17 @@ export async function getJob(db: Db, id: number): Promise<Job> {
   return (await toJobs(db, [r]))[0]!;
 }
 
-export async function listJobs(db: Db, f: JobFilter = {}, hidden: HiddenRepos = []): Promise<JobList> {
+/** `o.db`: each job with what it cost the database by call site (Job.db), for staff readers. */
+export async function listJobs(db: Db, f: JobFilter = {}, hidden: HiddenRepos = [], o: { db?: boolean } = {}): Promise<JobList> {
   const { rows, total } = await loadJobPage(db, { step: f.step, state: f.state, limit: f.limit ?? 50, offset: f.offset ?? 0, hidden });
-  return { jobs: await toJobs(db, rows), total };
+  const jobs = await toJobs(db, rows);
+  return { jobs: o.db ? jobs.map((j, i) => ({ ...j, db: jobDb(rows[i]!) })) : jobs, total };
+}
+
+/** What a job cost the database over its runs: its counts and its statements by call site (jobs.db_sites). */
+export function jobDb(r: JobRow): JobDb {
+  const sites = parseDbSites(r.db_sites).map((s) => ({ ...s, ms: Math.round(s.ms) }));
+  return { statements: Number(r.db_statements ?? 0), roundTrips: Number(r.db_round_trips ?? 0), ms: Number(r.db_ms ?? 0), sites };
 }
 
 async function stepOf(name: unknown): Promise<StepDef> {
@@ -120,9 +128,9 @@ export async function pruneJobs(db: Db, nowMs: number = Date.now()): Promise<num
     const rows = await loadPrunable(db, before, 1000);
     if (!rows.length) return n;
     for (const r of rows) {
-      if (r.log_path) {
+      for (const path of r.log_path ? [r.log_path, copiedPath(r.log_path)] : []) {
         try {
-          unlinkSync(r.log_path);
+          unlinkSync(path);
         } catch {
           // already gone
         }
@@ -170,6 +178,7 @@ export function logTail(path: string | null, bytes = LOG_TAIL_BYTES): { log: str
  * `hidden`: the repos the viewer may not see. A job of such a repo is not found.
  * `logs` false (viewers) leaves the log out: its lines can name hidden items and carry command output. For other readers the lines
  * that name a hidden repo are left out (a job without a repo, or a step that reads other repos, logs items of every repo it worked).
+ * What the job cost the database (`db`, its statements by call site) goes with the log: to readers that see it.
  */
 export async function jobDetail(db: Db, id: number, view: { hidden?: HiddenRepos; logs?: boolean } = {}): Promise<JobDetail> {
   const hidden = view.hidden ?? [];
@@ -177,7 +186,7 @@ export async function jobDetail(db: Db, id: number, view: { hidden?: HiddenRepos
   if (!d) throw new JobError(404, `no job ${id}`);
   const items = d.items.map((i) => ({ repo: i.repo, number: i.number, ...(d.shown.get(`${i.repo}#${i.number}`) ?? { kind: null, state: null, title: null }), outcome: i.outcome }));
   const job = (await toJobs(db, [d.row]))[0]!;
-  if (view.logs === false) return { ...job, items, log: null, logTruncated: false, canCancel: false };
+  if (view.logs === false) return { ...job, items, log: null, logTruncated: false, canCancel: false, db: null };
   const tail = await jobLogTail(db, id, d.row.log_path);
-  return { ...job, items, canCancel: false, ...tail, log: tail.log && hidden.length ? tail.log.split("\n").filter((l) => !l || blankIfHidden(l, hidden)).join("\n") : tail.log };
+  return { ...job, items, canCancel: false, db: jobDb(d.row), ...tail, log: tail.log && hidden.length ? tail.log.split("\n").filter((l) => !l || blankIfHidden(l, hidden)).join("\n") : tail.log };
 }

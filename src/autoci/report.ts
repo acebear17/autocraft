@@ -8,6 +8,7 @@ import type { TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import { OWN_CI_RERUNS } from "../item/contract.ts";
 import { LOCKED_REFUSAL } from "../task/lint/index.ts";
 import { LOCK_SOURCE_EXIT, SOURCE_REFUSED } from "../worker/node.ts";
+import { parsePackagesMissing } from "../build/pods.ts";
 
 export const CI_CHECK_NAME = "AutoCraft CI";
 /** What a failing AutoCraft CI check stands for among a head's failing workflow run ids (src/item/facts.ts ciSummary): the run a `rerun-failed` effect reruns there (src/autoci rerunCi). */
@@ -158,7 +159,7 @@ export function finalOutput(t: Pick<TaskRecord, "state" | "results" | "summary" 
   if (t.state === "done") return { conclusion: "success", title: "All steps passed", summary: `All steps passed.${steps}`, ...(stepsText ? { text: stepsText } : {}) };
   const failed = failedSteps(t.results);
   const bad = failed[0];
-  if (!bad) return { conclusion: "timed_out", title: "The build could not run", summary: `The build could not run${t.summary ? `: ${t.summary.slice(0, 500)}` : "."}${steps}` };
+  if (!bad) return { conclusion: "timed_out", title: "The build could not run", summary: `The build could not run${t.summary ? `: ${notRunText(t.summary)}` : "."}${steps}` };
   // A parallel run's pod that was evicted with no step to blame: the task's own limits did it, so it is a failure of no one step.
   const blameless = stoppedStep(bad) && !!runOf(t.plan, bad.step);
   const named = failed.filter((r) => !stoppedStep(r));
@@ -176,6 +177,15 @@ export function finalOutput(t: Pick<TaskRecord, "state" | "results" | "summary" 
     summary: `${blameless ? `The build failed: ${t.summary?.slice(0, 500) ?? "its pod was stopped"}` : named.map((r) => `The ${r.step} step ${how(r)}.`).join(" ")}${steps}`,
     ...(logs.some((l) => l.text.trim()) ? { text: logText(logs, failed.map((r) => r.step)) } : failedTail.trim() ? { text: fenced(failedTail) } : {}), ...(annotations.length ? { annotations } : {}),
   };
+}
+
+/**
+ * Why a build ran no step, as the public check says it: the task's summary, except that packages its toolchain image lacks are
+ * named without the image reference, which is AutoCraft's own registry (the item's wait names it to staff).
+ */
+function notRunText(summary: string): string {
+  const p = parsePackagesMissing(summary);
+  return p ? `the ${p.toolchain} build image lacks packages the repo's CI gate installs (${p.packages.join(", ")}${p.more ? ` (and ${p.more} more)` : ""}); build pods cannot install packages` : summary.slice(0, 500);
 }
 
 /** A path as the checked-out tree names it: the pod's checkout directory and file URLs removed; null for a path outside it. */

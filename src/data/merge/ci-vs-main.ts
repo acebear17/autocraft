@@ -1,6 +1,8 @@
 // The failing tests and locations of the default branch's red heads (`main_ci_failures`) and of PR heads (`pr_head_failures`).
 // The rule is src/mainci/no-new.ts.
+import type { Selectable } from "kysely";
 import type { Db } from "../../db/index.ts";
+import type { DB } from "../../db/types.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 
@@ -58,12 +60,32 @@ export const failuresKey = (repo: string, sha: string): string => `${repo}@${sha
 /** The stored failures of default-branch heads `pairs` (repo, sha): loadMainFailures' statement over a set. */
 export const mainFailuresQuery = (db: Db, pairs: readonly (readonly [string, string])[]) => queryDb(db).k.selectFrom("main_ci_failures as f")
   .select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"]).where(kx.tupleIn(db, ["f.repo", "f.head_sha"], pairs, ["text", "text"]));
+/** The stored failures of default-branch heads `pairs` (repo, sha), by failuresKey. */
+export async function loadMainFailuresOf(db: Db, pairs: readonly (readonly [string, string])[]): Promise<Map<string, MainFailures>> {
+  return failuresFrom<MainFailures>(await queryDb(db).all(mainFailuresQuery(db, pairs), { label: "merge.loadMainFailuresOf" }));
+}
 /** The stored failures of PR heads `pairs` (repo, sha): loadPrHeadFailures' statement over a set. */
 export const prHeadFailuresQuery = (db: Db, pairs: readonly (readonly [string, string])[]) => queryDb(db).k.selectFrom("pr_head_failures as f")
   .select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"]).where(kx.tupleIn(db, ["f.repo", "f.head_sha"], pairs, ["text", "text"]));
 /** The rows of mainFailuresQuery or prHeadFailuresQuery by failuresKey, as their one-head loaders give them. */
 export function failuresFrom<F extends MainFailures | PrHeadFailures>(rows: readonly unknown[]): Map<string, F> {
   return new Map((rows as FailuresRow[]).map((r) => [failuresKey(r.repo, r.head_sha), failuresOf<F>(r)]));
+}
+
+/** A default-branch head as main_ci keeps it, without its check list. */
+export type MainHead = Omit<Selectable<DB["main_ci"]>, "checks">;
+
+/**
+ * Every default-branch head main_ci keeps for `repo` (at most its newest 50; without their check lists) and the stored failures of
+ * each, read together: the inputs of a comparison with the default branch (src/mainci/no-new.ts). One round trip on Postgres.
+ */
+export async function loadMainCiView(db: Db, repo: string): Promise<{ heads: MainHead[]; failures: Map<string, MainFailures> }> {
+  const q = queryDb(db);
+  const [heads, failures] = await db.together(() => Promise.all([
+    q.all(q.k.selectFrom("main.main_ci as m").select(kx.cols("main_ci", "m").filter((c) => c !== "m.checks")).where("m.repo", "=", repo)) as Promise<MainHead[]>,
+    q.all(q.k.selectFrom("main_ci_failures as f").select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"]).where("f.repo", "=", repo)),
+  ]));
+  return { heads, failures: new Map(failures.map((r) => [r.head_sha, failuresOf<MainFailures>(r)])) };
 }
 
 /** Stores the failures of a default-branch head; rows of the repo's heads main_ci no longer keeps go. */

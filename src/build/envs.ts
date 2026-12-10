@@ -7,7 +7,7 @@ import { parseSettings, settingsOf } from "./pods.ts";
 import type { Db } from "../db/index.ts";
 import { authenticateEnv, createEnv as saveNewEnv, helloEnv, loadEnvs, loadEnvTasks, reportKubeEnv, rotateEnvKey, saveEnv, StatusError, touchEnv } from "../data/build/index.ts";
 import type { EnvRecord } from "../data/build/index.ts";
-import { podsReady } from "./core-events.ts";
+import { podsReady, toolchainImageChanged } from "./core-events.ts";
 import type { VolumeStall } from "./volumes.ts";
 
 export class BuildError extends Error {
@@ -58,6 +58,26 @@ export const slotsOf = (r: { slots: number; reported_slots: number | null }): nu
 export const envSettings = (r: Pick<EnvRecord, "settings">): ReturnType<typeof settingsOf> => settingsOf(r.settings === null || r.settings === undefined ? null : JSON.stringify(r.settings));
 
 /**
+ * Each toolchain's image references in the enabled kubernetes environments of `envs` that take a repo's builds (not a warm
+ * writer), unique and sorted: what a hold on packages a toolchain image lacks compares with (FactsBase.toolchainImages). Pure.
+ */
+export function toolchainImagesOf(envs: readonly Pick<EnvRecord, "kind" | "enabled" | "settings">[]): Record<string, string[]> {
+  const out: Record<string, Set<string>> = {};
+  for (const e of envs) {
+    if (e.kind !== "kubernetes" || !e.enabled) continue;
+    const s = envSettings(e);
+    if (s.warmWriter) continue;
+    for (const [t, img] of Object.entries(s.toolchainImages)) if (img) (out[t] ??= new Set()).add(img);
+  }
+  return Object.fromEntries(Object.entries(out).map(([t, imgs]) => [t, [...imgs].sort()]));
+}
+
+/** The toolchains whose image references differ between `before` and `after` (as toolchainImagesOf gives them). Pure. */
+export function changedToolchains(before: Record<string, string[]>, after: Record<string, string[]>): string[] {
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((t) => (before[t] ?? []).join(" ") !== (after[t] ?? []).join(" ")).sort();
+}
+
+/**
  * The environment's workspace pool size now: under cluster capacity what the workspace launcher last found fits
  * (`reportedWorkspaceSlots`), with the `workspaceSlots` setting as the ceiling; the setting itself otherwise.
  */
@@ -74,8 +94,11 @@ const toEnv = (r: EnvRecord): BuildEnv => ({
 
 /** Every environment, in the order they were registered. */
 export async function listEnvs(db: Db, nowMs: number = Date.now()): Promise<BuildEnv[]> {
-  return (await loadEnvs(db, { nowMs })).map(toEnv);
+  return buildEnvsOf(await loadEnvs(db, { nowMs }));
 }
+
+/** The environments of loadEnvs' records, as listEnvs gives them. Pure. */
+export const buildEnvsOf = (records: readonly EnvRecord[]): BuildEnv[] => records.map(toEnv);
 
 export async function getEnv(db: Db, id: string, nowMs: number = Date.now()): Promise<BuildEnv | null> {
   const r = (await loadEnvs(db, { ids: [id], nowMs }))[0];
@@ -124,6 +147,9 @@ export async function createEnv(db: Db, input: unknown, by: string): Promise<{ e
   await saveNewEnv(db, [{ id, label, kind: o.kind as EnvKind, slots, confidential, keyHash: kube ? UNUSABLE_HASH : hashKey(key), settings: kube ? parseSettings(o.settings) : undefined }], by)
     .catch(rethrow);
   await podsReady(db);
+  // A new environment that gives a toolchain an image ends the waits of items held on a different image of it, as updateEnv does.
+  const created = (await loadEnvs(db, { ids: [id] }))[0];
+  if (created) await toolchainImageChanged(db, changedToolchains({}, toolchainImagesOf([created])));
   return { env: (await getEnv(db, id))!, key: kube ? null : key };
 }
 
@@ -149,6 +175,9 @@ export async function updateEnv(db: Db, id: unknown, input: unknown, by: string)
   }], by).catch(rethrow);
   // What may start where changed: the item core re-checks the items waiting for pods or the workspace layer.
   if (o.enabled !== undefined || o.slots !== undefined || settings) await podsReady(db);
+  const after = (await loadEnvs(db, { ids: [before.id] }))[0];
+  // A toolchain image that changed here ends the waits of items whose last build found the image lacking packages.
+  if (after && (o.enabled !== undefined || settings)) await toolchainImageChanged(db, changedToolchains(toolchainImagesOf([before]), toolchainImagesOf([after])));
   return (await getEnv(db, before.id))!;
 }
 

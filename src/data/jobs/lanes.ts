@@ -40,11 +40,11 @@ export async function loadLaneInputs(db: Db, nowMs: number): Promise<LaneInputs>
   // The PR of a job of a per-item lane, null for every other job: each PR's jobs keep their own ends and streaks.
   const laneNumber = (eb: kx.AnyEb) => eb.case().when(perItemOf(db, eb)).then(numberOf(db)).end().as("lane_number");
   const windowStart = (eb: kx.AnyEb) => eb(eb.selectFrom("jobs as mx").select((e) => e.fn.max<number>("mx.id").as("m")), "-", STREAK_WINDOW);
-  const recent = q.k.selectFrom("jobs").select((eb) => ["step", "repo", "id", "state", "error", "ended_at", laneNumber(eb)])
+  const recent = q.k.selectFrom("jobs").select((eb) => ["step", "repo", "id", "state", "error", "ended_at", "items", "acted", "items_before", "acted_before", laneNumber(eb)])
     .where("id", ">", windowStart)
     .where("requested_by", "=", PIPELINE_USER).where("state", "in", ["done", "failed"])
     .where((eb) => eb.and([notStopped(eb), notPaced(db, eb)]));
-  const ranked = q.k.selectFrom(recent.as("j")).select((eb) => ["j.step", "j.repo", "j.id", "j.state", "j.error", "j.ended_at", "j.lane_number",
+  const ranked = q.k.selectFrom(recent.as("j")).select((eb) => ["j.step", "j.repo", "j.id", "j.state", "j.error", "j.ended_at", "j.items", "j.acted", "j.items_before", "j.acted_before", "j.lane_number",
     eb.fn.agg<number>("row_number").over((o) => o.partitionBy(["j.step", "j.repo", "j.lane_number"]).orderBy("j.id", "desc")).as("rn"),
     eb.fn.max<number | null>(eb.case().when("j.state", "=", "done").then(eb.ref("j.id")).end()).over((o) => o.partitionBy(["j.step", "j.repo", "j.lane_number"])).as("last_ok")]);
   const [live, used, ends, streaks, fps, resets, heldLeaseKeys, marks] = await db.together(() => Promise.all([
@@ -54,7 +54,7 @@ export async function loadLaneInputs(db: Db, nowMs: number): Promise<LaneInputs>
       .where("id", "in", (eb) => eb.selectFrom(eb.selectFrom("jobs").select((e) => ["id", "step", "repo", "requested_by", laneNumber(e)])
         // A per-item job's end counts only within the streak window: there is one per PR ever worked, and the checks that read ends are about recent runs.
         .where((e) => e.and([e("ended_at", "is not", null), notStopped(e), e.or([e.not(perItemOf(db, e)), e("id", ">", windowStart(e))])])).as("e")).select((e) => e.fn.max<number>("e.id").as("m")).groupBy(["e.step", "e.repo", "e.requested_by", "e.lane_number"]))),
-    q.all(q.k.selectFrom(ranked.as("r")).select(["r.step", "r.repo", "r.id", "r.state", "r.error", "r.ended_at", "r.lane_number"]).$narrowType<{ state: JobState }>()
+    q.all(q.k.selectFrom(ranked.as("r")).select(["r.step", "r.repo", "r.id", "r.state", "r.error", "r.ended_at", "r.items", "r.acted", "r.items_before", "r.acted_before", "r.lane_number"]).$narrowType<{ state: JobState }>()
       .where("r.rn", "<=", STREAK_ROWS).where((eb) => eb.or([eb("r.last_ok", "is", null), eb("r.id", ">=", eb.ref("r.last_ok"))])).orderBy("r.step").orderBy("r.repo").orderBy("r.id", "desc")),
     q.all(q.k.selectFrom("lane_state").select(["step", "repo", "value", "job_id"]).where("kind", "=", "fp")
       .where((eb) => eb.or([eb.not(itemFp(db, eb)), eb("job_id", ">", windowStart(eb))]))),
@@ -66,7 +66,7 @@ export async function loadLaneInputs(db: Db, nowMs: number): Promise<LaneInputs>
     live,
     usedToday: new Map(used.map((r) => [r.step, Number(r.n)])),
     ends: (ends as EndedJob[]).map((e) => ({ ...e, lane_number: laneNum(e.lane_number) })),
-    streaks: (streaks as StreakRow[]).map((r) => ({ ...r, lane_number: laneNum(r.lane_number) })),
+    streaks: (streaks as StreakRow[]).map((r) => ({ ...r, items: laneNum(r.items), acted: laneNum(r.acted), items_before: laneNum(r.items_before), acted_before: laneNum(r.acted_before), lane_number: laneNum(r.lane_number) })),
     fps: new Map(fps.map((r): [string, FpRecord] => [`${r.step}|${r.repo}`, { job: r.job_id, fp: r.value }])),
     resets: new Map(resets.map((r) => [r.step, r.reset_at!])),
     heldLeaseKeys,

@@ -3,6 +3,7 @@
 import type { SandboxInfo } from "./environment.ts";
 import type { Capabilities, ClaimResponse, StepResult } from "./types.ts";
 import type { PodTask } from "../build/tasks.ts";
+import type { CloneSourceAnswer } from "./tarball.ts";
 
 export class ApiError extends Error {
   status: number;
@@ -59,6 +60,42 @@ export class WorkerApi {
       throw err;
     }
     return (text ? JSON.parse(text) : {}) as T;
+  }
+
+  /**
+   * The tar of a task's commit from the coordinator's clone, for a task whose `source` is `clone` (src/build/clone-source.ts): its
+   * body on 200, else the coordinator's answer (CloneSourceAnswer). A rate limit (429) is waited out as #patient does; a network
+   * failure throws. The body must be read within 10 minutes.
+   */
+  async source(id: number): Promise<{ ok: true; body: ReadableStream<Uint8Array> } | ({ ok: false } & CloneSourceAnswer)> {
+    const path = `/worker/tasks/${id}/source`;
+    for (let n = 1; ; n++) {
+      let res: Response;
+      try {
+        res = await this.#fetch(`${this.#base}${path}`, { headers: { authorization: `Bearer ${this.#key}` }, signal: AbortSignal.timeout(10 * 60_000), redirect: "error" });
+      } catch (e) {
+        throw new Error(`${path}: ${(e as Error).name}: ${(e as Error).message}`.replaceAll(this.#key, "***"));
+      }
+      if (res.ok && res.body) return { ok: true, body: res.body };
+      const text = (await res.text().catch(() => "")).replaceAll(this.#key, "***");
+      if (res.status === 429 && n < 4) {
+        const header = res.headers.get("retry-after");
+        const secs = header === null || header.trim() === "" ? 1 : Number(header);
+        await new Promise((r) => setTimeout(r, (Number.isFinite(secs) && secs >= 0 ? Math.min(secs, 5) : 1) * 1000));
+        continue;
+      }
+      let o: Record<string, unknown> = {};
+      try {
+        const v = JSON.parse(text) as unknown;
+        if (v && typeof v === "object" && !Array.isArray(v)) o = v as Record<string, unknown>;
+      } catch { /* not JSON: the text is the error */ }
+      const error = typeof o.error === "string" ? o.error : text.slice(0, 200);
+      return {
+        ok: false, status: res.status, error,
+        ...(o.refused === "missing" || o.refused === "size" ? { refused: o.refused } : {}),
+        ...(typeof o.bytes === "number" ? { bytes: o.bytes } : {}), ...(typeof o.limitBytes === "number" ? { limitBytes: o.limitBytes } : {}),
+      };
+    }
   }
 
   /** A build pod's task (pod keys only). */

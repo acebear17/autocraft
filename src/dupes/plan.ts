@@ -67,3 +67,16 @@ export function waitingGroups(state: DupeState, stored: DupeGroupPut[]): DupeGro
   }
   return out;
 }
+
+/** A repo's groups as text that is equal when the groups are: ids, sources and members in one order, a later duplicate replacing an earlier one. */
+function groupsText(groups: readonly DupeGroupPut[]): string {
+  const byId = new Map(groups.map((g) => [g.id, g]));
+  return JSON.stringify([...byId.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map((g) => [g.id, g.source,
+    [...new Map(g.items.map((i) => [i.number, i])).values()].sort((a, b) => a.number - b.number).map((i) => [i.number, i.kind, i.role, i.target, i.detail])]));
+}
+
+/** The repos of `repos` whose groups in `next` differ from the `stored` ones: the only ones a write of the groups has to replace. */
+export function changedGroupRepos(repos: Iterable<string>, stored: readonly DupeGroupPut[], next: readonly DupeGroupPut[]): string[] {
+  const of = (gs: readonly DupeGroupPut[], repo: string) => groupsText(gs.filter((g) => g.repo === repo));
+  return [...new Set(repos)].filter((repo) => of(stored, repo) !== of(next, repo));
+}

@@ -8,7 +8,7 @@
 import type { Db } from "../../db/index.ts";
 import type { KindModule, RunEnd, SessionInput, SessionReport, Task, TaskResult } from "../contract.ts";
 import { t } from "../../i18n/index.ts";
-import { followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
+import { followUpsOf, protectedCannot, questionOf, unreadQuestionEnd } from "./report.ts";
 import { turnText } from "./prompt-text.ts";
 import { AUTOREPIN_INSTRUCTION, autorepinInstruction, repinDeps, repinPin, repinTarget, type RepinDeps } from "./autorepin.ts";
 import { runTask } from "../session.ts";
@@ -96,8 +96,11 @@ function end(task: Task, r: SessionReport): RunEnd {
       if (!question) return unreadQuestionEnd(r, base);
       return { end: "outcome", outcome: "needs-decision", result: { ...base, question } };
     }
-    case "failed":
-      return { end: "outcome", outcome: "failed", why: r.summary, result: base, ...(r.cannot && { cannot: r.cannot }) };
+    case "failed": {
+      // Only a protected file the change needs asks a person (protectedCannot); any other cannot is a plain failed try.
+      const cannot = protectedCannot(r);
+      return { end: "outcome", outcome: "failed", why: r.summary, result: base, ...(cannot && { cannot }) };
+    }
   }
 }
 

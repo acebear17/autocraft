@@ -55,7 +55,8 @@ export const REGULAR_ID = 7;
 export type IssueOpts = { label?: string; flags?: string[]; title?: string; body?: string; impact?: string };
 
 export async function world() {
-  const db: Db = await connectDb(join(tmpdir("world"), "t.db"));
+  const file = join(tmpdir("world"), "t.db");
+  const db: Db = await connectDb(file);
   // The world's repo "app" is known under its owner from the start; repo() tracks it.
   await putRepos(db, { name: "app", visibility: "public", default_branch: "main" });
   process.env.AUTOCRAFT_ARTIFACT_DIR = tmpdir("artifacts");
@@ -103,6 +104,8 @@ export async function world() {
   });
   const w = {
     db,
+    /** The SQLite path the database was opened on (on Postgres, the suite maps it to the same database). */
+    file,
     gh: {
       writes,
       writesOf: (kind: Write["kind"]) => writes.filter((x) => x.kind === kind),

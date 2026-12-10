@@ -3,7 +3,7 @@
 // whose green head already descends from main's tip, with the train empty, lands with no new run. A PR a writer's changes-requested review holds, read live right
 // before the push, does not land.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
-import { openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars } from "../../data/merge/index.ts";
+import { keepMergeLane, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars, type MergeCheckRow } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, type Writer } from "../../github/write.ts";
@@ -106,7 +106,7 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
   }
   // Cleanup only: a failure here never ends the pass.
   try {
-    await reopenUnlanded(ctx, mainHead);
+    await reopenUnlanded(ctx, mainHead, top < 0 ? ctx.early?.openChecks : undefined);
   } catch (e) {
     ctx.log(`merge ${ctx.repo}: the "${MERGE_CHECK_NAME}" checks left as success were not all put back in progress: ${String((e as Error).message ?? e).slice(0, 160)}; tried again next pass`);
   }
@@ -117,10 +117,10 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
  * Puts back in progress each of the repo's merge checks left as success (src/data/merge/checks.ts openSuccessMergeChecks) whose
  * commit is not on the default branch: no landing in a pass runs now, so none of them is about to be pushed. A commit already on
  * the default branch landed (its PR may only wait for the mirror to show it merged) and is left alone. A write that fails is logged
- * and left for the next pass.
+ * and left for the next pass. `read`: the checks as the pass read them, when nothing it did since changed them.
  */
-async function reopenUnlanded(ctx: PassCtx, mainHead: string): Promise<void> {
-  const open = await openSuccessMergeChecks(ctx.db, ctx.repo);
+async function reopenUnlanded(ctx: PassCtx, mainHead: string, read?: MergeCheckRow[]): Promise<void> {
+  const open = read ?? await openSuccessMergeChecks(ctx.db, ctx.repo);
   if (!open.length) return;
   const repo = ctx.repo;
   const left: typeof open = [];
@@ -255,6 +255,10 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     }
     let r: Awaited<ReturnType<typeof ghFastForward>>;
     try {
+      // The repo's lane is still this pass's job's, or another job's pass of the repo may run beside it: no push then.
+      if (ctx.lane !== undefined && !(await keepMergeLane(ctx.db, repo, ctx.lane, new Date(ctx.deps.now().getTime() + MERGE_LANE_LEASE_MS).toISOString()))) {
+        throw new MergeLaneLost(repo, ctx.lane, topCar.branch);
+      }
       for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
       r = await ghFastForward(w, g, ctx.git, { repo, branch: await branchOf(ctx.db, repo), expected: plan.expected, tip }, { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) });
     } catch (e) {

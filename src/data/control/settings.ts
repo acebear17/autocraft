@@ -3,7 +3,7 @@
 // typed properties of `config(db)` and never key strings. The functions after the registry are the string-keyed reads.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "../../db/index.ts";
-import { onSettingsWrite } from "../../db/handle.ts";
+import { onControlWrite } from "../../db/handle.ts";
 import { parseDomainClasses } from "../../db/domains.ts";
 import { parseWriteMode, type WriteMode } from "../../db/write-mode.ts";
 import { parsePoolSteps, poolStepsText } from "../../runner/pool-steps.ts";
@@ -12,6 +12,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
 import { loadStageLimits } from "./limits.ts";
 import { loadTrackedRepos } from "./repos.ts";
+import { dropHeld, holdSettings, processSettings, readingMark, type Held } from "./held.ts";
 import { loadTrips } from "./trips.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../task/contract.ts";
@@ -185,6 +186,11 @@ export const SETTINGS = {
   schedStrictPeopleFirst: reg("sched_strict_people_first", "bool", true, { live: true, owner: "core", shown: false }, (r) => r !== "off"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
+  /**
+   * A time-due re-check that stopped at its job's deadline (src/runner/core-steps.ts itemStep): `<now> <item>`, its `now` and the id
+   * of the last item it tried; the next item step goes on from there before it moves core_due_at. Empty or absent: none.
+   */
+  coreDuePart: reg<string | null>("core_due_part", "text", null, { live: true, owner: "core", shown: false }, (r) => r || null),
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */
   coreHealth: reg<string | null>("core_health", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
 
@@ -246,9 +252,13 @@ export const SETTINGS = {
   discordReactEmoji: reg<string | null>("discord_react_emoji", "text", null, { owner: "discord" }, (r) => (r ? r : null)),
   discordReact: reg("discord_react", "bool", true, { owner: "discord" }, (r) => r !== "off"),
   discordContact: reg("discord_contact", "text", "", { owner: "discord" }, (r) => r ?? ""),
+  /** The reviews one person may start from Discord review channels in 24 hours (src/discord/review-channel.ts); 0 starts none. */
+  discordReviewsPerDay: reg("discord_reviews_per_day", "int", 20, { owner: "discord" }, (r) => intIn(r, 0, 1000, 20)),
   /** The raw `remote_models` object (model families per tier and effort floors); the runners module checks and applies it. */
   remoteModels: reg<Record<string, unknown>>("remote_models", "json", {}, { owner: "runners" }, (r) => { const v = jsonOf(r); return v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}; }),
   remotePickMinutes: reg("remote_pick_minutes", "int", 15, { owner: "runners" }, (r) => intIn(r, 0, 24 * 60, 15)),
+  /** The most calls one restricted Task Runner (src/remote/restricted.ts) holds at once, whatever Max calls at once it reports. */
+  restrictedRunnerMaxCalls: reg("restricted_runner_max_calls", "int", 4, { owner: "runners" }, (r) => intIn(r, 1, 20, 4)),
   /** An item session's turn is stopped after this long without progress (src/task/contract.ts SESSION_LIMIT_DEFAULTS). */
   sessionIdleMinutes: reg("session_idle_minutes", "int", SESSION_LIMIT_DEFAULTS.idleMinutes, { owner: "core" }, (r) => intIn(r, 1, 24 * 60, SESSION_LIMIT_DEFAULTS.idleMinutes)),
   /** The hard cap of an item session's turn, however it progresses. */
@@ -314,7 +324,7 @@ export const STATE_SETTINGS = [
   "warm_report", "warm_bytes", "warm_gc_at", "warm_trimmed_publish", "warm_rebuild", "worker_update_pending", "worker_update_failures", "worker_update_attempts", "org_high_water", "full_sync_cursor", "classify_run",
   "liveness_at", "liveness_open", "runner_heartbeat", "main_ci_polled_at", "releases_polled_at", "releases_offset", "search_catchup_at", "repos_refreshed_at", "pipeline_planned_at",
   "pipeline_seqs_seen", "pipeline_wake_at", "pipeline_status", "pipeline_review_cursor", "pipeline_verify_cursor", "review_stale", "review_rerun", "review_fail", "mergeable_unknown",
-  "author_ids_error", "author_ids_backfilled", "jev_unavailable", "security_poll_at", "diff_facts_built", "leader:runner:endpoint", "app_install_sweep_at", "tracking_started_at",
+  "author_ids_error", "author_ids_backfilled", "jev_unavailable", "jev_rate_limit", "security_poll_at", "diff_facts_built", "leader:runner:endpoint", "app_install_sweep_at", "tracking_started_at",
   "sync_rate_remaining", "sync_rate_reset_at", "choices_converted", "discord_role_channel", "discord_role_id", "discord_role_panel",
 ] as const;
 
@@ -372,7 +382,9 @@ function makeConfig(get: Get): Config {
 // ---- the snapshot ------------------------------------------------------------------------------------------------------
 
 type Store = {
-  db: Db; map: Map<string, string | null>; live: ReadonlySet<string>; watch: boolean; dirty: boolean; reread?: Promise<void>; at: number;
+  db: Db; map: Map<string, string | null>; live: ReadonlySet<string>; watch: boolean; maxAgeMs: number; dirty: boolean; reread?: Promise<void>; at: number;
+  /** The process's held reading (src/data/control/held.ts) `map` is a copy of, when it is one. */
+  from?: Held<ReadonlyMap<string, string | null>>;
   /** Writes of the table seen on the handle. */
   writes: number;
   /** The reading of each open transaction that found the snapshot due, for that transaction alone; `writes` as of that reading. */
@@ -382,9 +394,12 @@ type Store = {
 /** The snapshot of the pass running in the current async context, for the handle it was read on. */
 const pass = new AsyncLocalStorage<Store>();
 
-// A watching snapshot (a job's) reads the table again after any write to it on its handle, whoever issues the write,
-// so a step reads back what it wrote. A planner pass writes its cursors through writeSetting, which keeps its map current.
-onSettingsWrite((db) => {
+// A write of the settings or the tracked repos on a handle, whoever issues it, drops the process's held readings on it (held.ts).
+// A watching snapshot (a job's) reads the settings again after any write to them on its handle, so a step reads back what it
+// wrote. A planner pass writes its cursors through writeSetting, which keeps its map current.
+onControlWrite((db, table) => {
+  dropHeld(db);
+  if (table !== "settings") return;
   const s = pass.getStore();
   if (s?.watch && s.db === db) {
     s.dirty = true;
@@ -404,7 +419,16 @@ const MAX_AGE_MS = 5000;
 const snapshotOf = async (db: Db, ...keys: string[]): Promise<Map<string, string | null> | undefined> => {
   const s = pass.getStore();
   if (s?.db !== db || keys.some((k) => s.live.has(k))) return undefined;
-  if (s.watch && Date.now() - s.at > MAX_AGE_MS) s.dirty = true;
+  if (s.watch && !s.dirty && Date.now() - s.at > s.maxAgeMs) {
+    // The process's reading stands in for a read of the table while no notification or write changed it since.
+    const held = processSettings(db, keys);
+    if (!held) s.dirty = true;
+    else if (held !== s.from) {
+      s.map = new Map(held.value);
+      s.from = held;
+      s.at = held.at;
+    }
+  }
   const read = (): Promise<SettingsSnapshot> => db.fresh(() => readSettingsSnapshot(db));
   const tx = db.transaction();
   if (tx) {
@@ -420,7 +444,7 @@ const snapshotOf = async (db: Db, ...keys: string[]): Promise<Map<string, string
   while (s.dirty || s.reread) {
     if (!s.reread) {
       s.dirty = false;
-      s.reread = read().then((m) => { s.map = m; s.at = Date.now(); }, (e) => { s.dirty = true; throw e; }).finally(() => { s.reread = undefined; });
+      s.reread = read().then((m) => { s.map = m; s.at = Date.now(); s.from = undefined; }, (e) => { s.dirty = true; throw e; }).finally(() => { s.reread = undefined; });
     }
     await s.reread;
   }
@@ -448,6 +472,8 @@ export interface SnapshotOptions {
   live?: readonly string[];
   /** Read the table again after a write to it on this handle, from any code path. */
   watchWrites?: boolean;
+  /** How old a watching snapshot may get before it is read again (default MAX_AGE_MS). A test that counts statements passes Infinity, so its count does not depend on how long the run takes. */
+  maxAgeMs?: number;
 }
 
 /**
@@ -461,28 +487,62 @@ export async function withSettingsSnapshot<T>(db: Db, fn: () => Promise<T>, read
     await snapshotOf(db);
     return await fn();
   }
-  return await pass.run({ db, map: await (read ?? readSettingsSnapshot(db)), live: new Set(opts.live), watch: !!opts.watchWrites, dirty: false, at: Date.now(), writes: 0, tx: new WeakMap() }, fn);
+  const map = await (read ?? settingsReading(db));
+  // A copy of the process's held reading is as old as that reading.
+  const from = copies.get(map);
+  return await pass.run({ db, map, live: new Set(opts.live), watch: !!opts.watchWrites, maxAgeMs: opts.maxAgeMs ?? MAX_AGE_MS, dirty: false, at: from?.at ?? Date.now(), from, writes: 0, tx: new WeakMap() }, fn);
 }
 
 export type SettingsSnapshot = Map<string, string | null>;
 
-/** One reading of the table for withSettingsSnapshot, so a caller can start it alongside its other reads. */
+/** One reading of the table for withSettingsSnapshot, so a caller can start it alongside its other reads; the process holds it (held.ts). */
 export async function readSettingsSnapshot(db: Db): Promise<SettingsSnapshot> {
   const q = queryDb(db);
-  return new Map((await q.all(q.k.selectFrom("main.settings").select(["key", "value"]))).map((r) => [r.key, r.value]));
+  const mark = readingMark(db);
+  const map = new Map((await q.all(q.k.selectFrom("main.settings").select(["key", "value"]))).map((r) => [r.key, r.value]));
+  holdSettings(db, mark, map);
+  return map;
 }
+
+/** The held reading each copy settingsReading handed out was made from. */
+const copies = new WeakMap<SettingsSnapshot, Held<ReadonlyMap<string, string | null>>>();
+
+/** The settings rows: a copy of the process's held reading while it is current (no statement), else readSettingsSnapshot. */
+export async function settingsReading(db: Db): Promise<SettingsSnapshot> {
+  const held = processSettings(db);
+  if (!held) return await readSettingsSnapshot(db);
+  const copy = new Map(held.value);
+  copies.set(copy, held);
+  return copy;
+}
+
+/**
+ * The snapshot's map, else the process's held reading when it is current for `keys` (a live key too: a held reading is as fresh as a
+ * read of the table); undefined when neither serves them.
+ */
+const servedOf = async (db: Db, keys: readonly string[]): Promise<ReadonlyMap<string, string | null> | undefined> =>
+  (await snapshotOf(db, ...keys)) ?? processSettings(db, keys)?.value;
 
 /** The stored value, undefined when the key has no row. */
 export async function setting(db: Db, key: string): Promise<string | undefined> {
-  const snap = await snapshotOf(db, key);
+  const snap = await servedOf(db, [key]);
   if (snap) return snap.get(key) ?? undefined;
+  const q = queryDb(db);
+  return (await q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", key)))?.value ?? undefined;
+}
+
+/**
+ * The stored value read from the table itself, never from a snapshot: for a read-modify-write inside a write transaction, which a
+ * snapshot taken earlier (or by another connection's write) would make stale.
+ */
+export async function settingFresh(db: Db, key: string): Promise<string | undefined> {
   const q = queryDb(db);
   return (await q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", key)))?.value ?? undefined;
 }
 
 /** The stored values of `keys` in one read; keys without a row are left out. */
 export async function settings(db: Db, keys: string[]): Promise<Map<string, string>> {
-  const snap = await snapshotOf(db, ...keys);
+  const snap = await servedOf(db, keys);
   if (snap) return new Map(keys.flatMap((k) => { const v = snap.get(k); return v == null ? [] : [[k, v] as const]; }));
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", keys)));
@@ -491,7 +551,7 @@ export async function settings(db: Db, keys: string[]): Promise<Map<string, stri
 
 /** The rows of `keys` in one read, NULL values kept; keys without a row are left out. */
 export async function settingRows(db: Db, keys: string[]): Promise<Map<string, string | null>> {
-  const snap = await snapshotOf(db, ...keys);
+  const snap = await servedOf(db, keys);
   if (snap) return new Map(keys.flatMap((k) => snap.has(k) ? [[k, snap.get(k)!] as const] : []));
   const q = queryDb(db);
   return new Map((await q.all(q.k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", keys)))).map((r) => [r.key, r.value] as const));
@@ -499,7 +559,7 @@ export async function settingRows(db: Db, keys: string[]): Promise<Map<string, s
 
 /** True when the key has a row. */
 export async function hasSetting(db: Db, key: string): Promise<boolean> {
-  const snap = await snapshotOf(db, key);
+  const snap = await servedOf(db, [key]);
   if (snap) return snap.has(key);
   const q = queryDb(db);
   return !!await q.get(q.k.selectFrom("main.settings").select("key").where("key", "=", key));
@@ -547,7 +607,7 @@ export async function readConfig(db: Db, keys: readonly string[]): Promise<Confi
 
 /** All settings rows, tracked repos with their switches, active trips and limits. */
 export async function loadControl(db: Db): Promise<ControlSnapshot> {
-  const [settings, tracked, trips, limits] = await db.together(() => Promise.all([readSettingsSnapshot(db), loadTrackedRepos(db), loadTrips(db, { active: true }), loadStageLimits(db)]));
+  const [settings, tracked, trips, limits] = await db.together(() => Promise.all([settingsReading(db), loadTrackedRepos(db), loadTrips(db, { active: true }), loadStageLimits(db)]));
   return { settings, tracked, trips, limits };
 }
 
@@ -564,8 +624,13 @@ export const heldSettings = (db: Db, ...keys: string[]): Promise<Map<string, str
 /** The rows of `keys`, for a statement that reads them beside its own; configOf reads them. */
 export const settingsQuery = (db: Db, keys: readonly string[]) => queryDb(db).k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", [...keys]));
 
-/** Bypasses the snapshot, for the checks that guard a GitHub write; `keys` are stored keys (repo keys as `<name>:<repo>`). */
+/**
+ * Bypasses the snapshot, for the checks that guard a GitHub write; `keys` are stored keys (repo keys as `<name>:<repo>`). The process's
+ * held reading serves them while no notification or write changed it since it was read (held.ts): that is as fresh as a read.
+ */
 export async function freshConfig(db: Db, keys: readonly SettingKey[]): Promise<Config> {
+  const held = processSettings(db, keys)?.value;
+  if (held) return makeConfig((k) => held.get(k) ?? undefined);
   const q = queryDb(db);
   const rows = new Map((await q.all(q.k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", [...keys])))).map((r) => [r.key, r.value] as const));
   return makeConfig((k) => rows.get(k) ?? undefined);
@@ -575,16 +640,22 @@ const LIVE_KEYS = [...new Set(Object.values(SETTINGS).filter((d) => d.live).map(
 const LIVE_TTL_MS = 2000;
 const liveCache = new WeakMap<Db, { at: number; value: Promise<LiveConfig> }>();
 
-/** The live keys only, cached 2 s per process. */
+const liveOf = (get: Get): LiveConfig => {
+  const c = makeConfig(get);
+  return { pipelineEnabled: c.pipelineEnabled, drain: c.pipelineDraining, changedBy: c.pipelineChangedBy, changedAt: c.pipelineChangedAt, jevParallel: c.jevParallel, stepParallel: c.stepParallel };
+};
+
+/** The live keys only: from the process's held reading while it is current (held.ts), else read and cached 2 s per process. */
 export function loadLiveConfig(db: Db): Promise<LiveConfig> {
+  const held = processSettings(db, LIVE_KEYS)?.value;
+  if (held) return Promise.resolve(liveOf((k) => held.get(k) ?? undefined));
   const hit = liveCache.get(db);
   if (hit && Date.now() - hit.at < LIVE_TTL_MS) return hit.value;
   const q = queryDb(db);
   // Shared by every job of the process for 2 s: read as no job's (src/runner/job-scope.ts).
   const value = outsideJob(() => q.all(q.k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", LIVE_KEYS)))).then((rows) => {
     const m = new Map(rows.map((r) => [r.key, r.value] as const));
-    const c = makeConfig((k) => m.get(k) ?? undefined);
-    return { pipelineEnabled: c.pipelineEnabled, drain: c.pipelineDraining, changedBy: c.pipelineChangedBy, changedAt: c.pipelineChangedAt, jevParallel: c.jevParallel, stepParallel: c.stepParallel };
+    return liveOf((k) => m.get(k) ?? undefined);
   });
   liveCache.set(db, { at: Date.now(), value });
   void value.catch(() => { if (liveCache.get(db)?.value === value) liveCache.delete(db); });
@@ -627,7 +698,9 @@ export async function saveSettingsIfAbsent(db: Db, rows: { key: string; value: s
 /** Read model for the admin settings page: every stored row with its registry entry (null for a key the registry does not carry). `shown` keeps the rows the page lists. */
 export async function listSettings(db: Db, f?: { scope?: "instance" | "repo"; shown?: boolean }): Promise<SettingRow[]> {
   const q = queryDb(db);
-  const rows = (await q.all(q.k.selectFrom("main.settings").select(["key", "value"]).orderBy("key"))).map((r): SettingRow => {
+  const held = processSettings(db, "all")?.value;
+  const stored = held ? [...held].map(([key, value]) => ({ key, value })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)) : await q.all(q.k.selectFrom("main.settings").select(["key", "value"]).orderBy("key"));
+  const rows = stored.map((r): SettingRow => {
     const d = defOf(r.key);
     return { key: r.key, repo: d?.repo ?? null, value: r.value, def: d?.def ?? null };
   });

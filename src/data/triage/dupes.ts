@@ -1,15 +1,17 @@
 // Duplicate pairs, scans, comparisons, drops and groups (M09 triage-b).
 import type { Selectable } from "kysely";
 import type { Db } from "../../db/index.ts";
-import { atomically, retryRows } from "../../db/rows.ts";
+import { retryRows } from "../../db/rows.ts";
 import type { DB } from "../../db/types.ts";
 import * as kx from "../../db/kx.ts";
-import { streamDomain } from "../../db/domains.ts";
+import { domainLocks, streamDomain } from "../../db/domains.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { retiredColumns } from "../../db/retired-names.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import type { Ref } from "../keys.ts";
 import { addAudit } from "../control/audit.ts";
+import { usageUpserts } from "../inference/usage.ts";
+import type { UsageRow } from "../inference/types.ts";
 import { setting, writeSetting } from "../control/settings.ts";
 import { loadItems, loadMergedClosures } from "../mirror/index.ts";
 import { dupeEdgeRows, dupeMemberRows, onEdgeExpr, uncheckedCountRows, uncheckedPairRows } from "./cross.ts";
@@ -143,75 +145,112 @@ export async function loadDupeState(db: Db, o: { repo?: string } = {}): Promise<
   };
 }
 
-/** Upsert, 500 rows per statement; each row carries the sizes and heads its comparison read, so no member is read again. */
-export async function saveComparisons(db: Db, rows: ComparisonPut[]): Promise<void> {
-  if (!rows.length) return;
-  const q = queryDb(db), k = q.k as any;
-  const last = new Map(rows.map((r) => [`${r.repo}\n${r.key}`, r]));
-  await db.write(async () => {
-    for (const chunk of kx.batches([...last.values()])) {
-      await q.run(k.insertInto("dupe_comparisons").values(chunk.map((c) => ({
-        repo: c.repo, key: c.key, kind: c.kind, members: JSON.stringify(c.members), hash: c.hash, kept: c.kept, source: c.source, model: c.model, reason: c.reason,
-        result: c.result ? JSON.stringify(c.result) : null, error: c.error, attempts: c.attempts, at: c.at, summary: c.summary, why: c.why,
-        sizes: c.kind === "pr" ? JSON.stringify(c.sizes ?? {}) : null, heads: c.kind === "pr" ? JSON.stringify(c.heads ?? {}) : null,
-      }))).onConflict((oc: any) => oc.columns(["repo", "key"]).doUpdateSet(kx.excluded(["kind", "members", "hash", "kept", "source", "model", "reason", "result", "error", "attempts", "at", "summary", "why", "sizes", "heads"]))));
-    }
+/** Text without NUL characters, which Postgres text refuses: one stray character in a model's answer must not fail the job's write. */
+const noNul = (t: string | null): string | null => (t === null ? null : t.replace(/\u0000/g, ""));
+
+/** The stored row of a comparison. */
+const comparisonRow = (c: ComparisonPut): Selectable<DB["dupe_comparisons"]> => ({
+  repo: c.repo, key: c.key, kind: c.kind, members: JSON.stringify(c.members), hash: c.hash, kept: c.kept, source: c.source, model: noNul(c.model), reason: noNul(c.reason),
+  result: c.result ? JSON.stringify(c.result) : null, error: noNul(c.error), attempts: c.attempts, at: c.at, summary: noNul(c.summary), why: noNul(c.why),
+  sizes: c.kind === "pr" ? JSON.stringify(c.sizes ?? {}) : null, heads: c.kind === "pr" ? JSON.stringify(c.heads ?? {}) : null,
+});
+
+const COMPARISON_SET = ["kind", "members", "hash", "kept", "source", "model", "reason", "result", "error", "attempts", "at", "summary", "why", "sizes", "heads"] as const;
+
+/** `repo\nkey`, the key of a comparison in DupeState.comparisons. */
+const comparisonKey = (c: { repo: string; key: string }): string => `${c.repo}\n${c.key}`;
+
+/**
+ * The upserts of comparisons, 500 rows per statement; of two rows of one set the last wins. With
+ * `read` (the stored hash of each set as the writer read it, absent or null where it read no row) a row is written only while the
+ * stored one is still the one read: a set marked for another comparison since (markComparisonsStale), or stored by another writer,
+ * keeps its row.
+ */
+function comparisonUpserts(db: Db, rows: readonly ComparisonPut[], read?: ReadonlyMap<string, string | null>) {
+  const k = queryDb(db).k as any;
+  const last = [...new Map(rows.map((r) => [comparisonKey(r), r])).values()];
+  return kx.batches(last).map((chunk) => {
+    const seen = read ? chunk.flatMap((r) => { const h = read.get(comparisonKey(r)); return h === undefined || h === null ? [] : [{ repo: r.repo, key: r.key, hash: h }]; }) : [];
+    return k.insertInto("dupe_comparisons").values(chunk.map(comparisonRow))
+      .onConflict((oc: any) => {
+        const set = oc.columns(["repo", "key"]).doUpdateSet(kx.excluded([...COMPARISON_SET]));
+        if (!read) return set;
+        // No row read: a row stored since is another writer's, and stays.
+        if (!seen.length) return set.where((eb: any) => eb.lit(false));
+        return set.where((eb: any) => eb.exists(eb.selectFrom(kx.valuesTable(db, seen, { repo: "text", key: "text", hash: "text" }, "rh")).select(eb.lit(1).as("one"))
+          .whereRef("rh.repo", "=", "dupe_comparisons.repo").whereRef("rh.key", "=", "dupe_comparisons.key").whereRef("rh.hash", "=", "dupe_comparisons.hash")));
+      });
   });
 }
 
-/** Upsert into `dupe_drops`, 500 rows per statement: the set changed on GitHub since the sync and is not tried again for a while. */
-export async function saveDrops(db: Db, rows: { repo: string; key: string; hash: string; at: string }[]): Promise<void> {
-  if (!rows.length) return;
-  const q = queryDb(db), k = q.k as any;
+/** The upserts of drops, 500 rows per statement; of two rows of one set the last wins. */
+function dropUpserts(db: Db, rows: readonly DropPut[]) {
+  const k = queryDb(db).k as any;
   const last = new Map(rows.map((r) => [`${r.repo}\n${r.key}`, r]));
-  await db.write(async () => {
-    for (const chunk of kx.batches([...last.values()])) {
-      await q.run(k.insertInto("dupe_drops").values(chunk.map((r) => ({ repo: r.repo, key: r.key, hash: r.hash, at: r.at })))
-        .onConflict((oc: any) => oc.columns(["repo", "key"]).doUpdateSet(kx.excluded(["hash", "at"]))));
-    }
-  });
+  return kx.batches([...last.values()]).map((chunk) => k.insertInto("dupe_drops").values(chunk.map((r) => ({ repo: r.repo, key: r.key, hash: r.hash, at: r.at })))
+    .onConflict((oc: any) => oc.columns(["repo", "key"]).doUpdateSet(kx.excluded(["hash", "at"]))));
+}
+
+/** Upsert, 500 rows per statement; each row carries the sizes and heads its comparison read, so no member is read again. */
+export async function saveComparisons(db: Db, rows: ComparisonPut[]): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db);
+  await retryRows(db, () => q.batch(comparisonUpserts(db, rows), { rows: true }));
+}
+
+/** A set that changed on GitHub since the sync: it is not tried again for a while. */
+export type DropPut = { repo: string; key: string; hash: string; at: string };
+
+/** Upsert into `dupe_drops`, 500 rows per statement. */
+export async function saveDrops(db: Db, rows: DropPut[]): Promise<void> {
+  if (!rows.length) return;
+  await retryRows(db, () => queryDb(db).batch(dropUpserts(db, rows), { rows: true }));
 }
 
 /** Prefixes the hash of the repo's stored comparisons that include the item with `again:` and audits, so the next compare step compares those sets again. Returns how many it marked. */
 export async function markComparisonsStale(db: Db, repo: string, number: number, by: string): Promise<number> {
   const q = queryDb(db), k = q.k as any;
-  return await db.write(async () => {
+  // Its rows' locks can meet those of a compare job's row write, which then fails one of the two: run again.
+  return await retryRows(db, () => db.write(async () => {
     const n = (await q.run(k.updateTable("dupe_comparisons").set((eb: any) => ({ hash: eb(eb.val("again:"), "||", eb.ref("hash")) })).where("repo", "=", repo)
       .where((eb: any) => eb.not(kx.like(db, "hash", eb.val("again:%"))))
       .where((eb: any) => eb.exists(eb.selectFrom(kx.jsonEach(db, "dupe_comparisons.members", "m", "bigint")).select(eb.lit(1).as("one")).where("m.value", "=", number))))).changes;
     if (n) await addAudit(db, [{ login: by, action: "compare-again", target: refKey(repo, number), details: { sets: n } }]);
     return n;
-  });
+  }));
 }
 
 // ---- groups -----------------------------------------------------------------------------------------------------------
 
 /**
- * Sole writer of `dupe_groups`: deletes the repo's members and groups, then inserts the given groups and members, 500 rows per statement.
- * `decision_id` and `base_role`/`base_target` stay filled (the group id and the role) for the readers that still use them.
+ * What a compare job stores, in one write: its model calls' usage, its comparisons and drops, and, with `groups`, the groups of the
+ * repos named there replaced whole by the ones given (the sole writer of `dupe_groups`). On Postgres one round trip. `decision_id` and
+ * `base_role`/`base_target` stay filled (the group id and the role) for the readers that still use them. `read`: as comparisonUpserts.
  */
-export async function saveDupeGroups(db: Db, repo: string, groups: DupeGroupPut[]): Promise<void> {
+export async function saveDupeResults(db: Db, o: { usage?: readonly UsageRow[]; comparisons?: readonly ComparisonPut[]; read?: ReadonlyMap<string, string | null>; drops?: readonly DropPut[]; groups?: { repos: readonly string[]; groups: readonly DupeGroupPut[] } }): Promise<void> {
   const q = queryDb(db), k = q.k as any;
-  const uniqueGroups = [...new Map(groups.map((g) => [g.id, g])).values()];
+  const repos = [...new Set(o.groups?.repos ?? [])];
+  const uniqueGroups = [...new Map((o.groups?.groups ?? []).filter((g) => repos.includes(g.repo)).map((g) => [g.id, g])).values()];
   const items = uniqueGroups.flatMap((g) => [...new Map(g.items.map((i) => [i.number, i])).values()].map((i) => ({ g, i })));
-  // The repo's groups replaced whole by values computed before the write, and no other code writes these rows: a row write. The
-  // repo's insert lock (Db.lockStreams) makes two replacements of one repo run one after the other, so the later one's delete sees
-  // the earlier one's groups and the last replacement is what stays.
-  const [groupParts, itemParts] = [kx.batches(uniqueGroups), kx.batches(items)];
-  await retryRows(db, () => atomically(db, 2 + groupParts.length + itemParts.length, async () => {
-    await db.lockStreams([streamDomain("dupe_groups", repo)]);
-    await q.run(k.deleteFrom("dupe_group_items").where("repo", "=", repo));
-    await q.run(k.deleteFrom("dupe_groups").where("repo", "=", repo));
-    for (const chunk of groupParts) {
-      await q.run(k.insertInto("dupe_groups").values(chunk.map((g) => ({ ...retiredColumns({ decision_id: g.id }), id: g.id, repo, source: g.source }))));
-    }
-    for (const chunk of itemParts) {
-      await q.run(k.insertInto("dupe_group_items").values(chunk.map(({ g, i }) => ({
-        ...retiredColumns({ decision_id: g.id }), group_id: g.id, repo, number: i.number, kind: i.kind, role: i.role, target: i.target, detail: i.detail, base_role: i.role, base_target: i.target,
-      }))));
-    }
-  }));
+  // The repos' groups replaced whole by values computed before the write, and no other code writes these rows: a row write. The
+  // repos' insert locks make two replacements of one repo run one after the other, so the later one's delete sees the earlier
+  // one's groups and the last replacement is what stays; one statement takes them all, in the domains' order (its columns are
+  // evaluated left to right). SQLite runs one write at a time.
+  const locks = repos.length && db.dialect === "postgres" ? [k.selectNoFrom(domainLocks(repos.map((r) => streamDomain("dupe_groups", r))).map((l, i) => kx.advisoryXactLock(l).as(`l${i}`)))] : [];
+  const groupWrites = repos.length ? [
+    ...locks,
+    ...kx.chunks(repos).flatMap((part) => [k.deleteFrom("dupe_group_items").where(kx.inList(db, "repo", part)), k.deleteFrom("dupe_groups").where(kx.inList(db, "repo", part))]),
+    ...kx.batches(uniqueGroups).map((chunk) => k.insertInto("dupe_groups").values(chunk.map((g) => ({ ...retiredColumns({ decision_id: g.id }), id: g.id, repo: g.repo, source: g.source })))),
+    ...kx.batches(items).map((chunk) => k.insertInto("dupe_group_items").values(chunk.map(({ g, i }) => ({
+      ...retiredColumns({ decision_id: g.id }), group_id: g.id, repo: g.repo, number: i.number, kind: i.kind, role: i.role, target: i.target, detail: i.detail, base_role: i.role, base_target: i.target,
+    })))),
+  ] : [];
+  const writes = [...usageUpserts(db, o.usage ?? []), ...comparisonUpserts(db, o.comparisons ?? [], o.read), ...dropUpserts(db, o.drops ?? []), ...groupWrites];
+  if (writes.length) await retryRows(db, () => q.batch(writes, { rows: true }));
 }
+
+/** Replaces the repo's groups whole by `groups` (saveDupeResults). */
+export const saveDupeGroups = (db: Db, repo: string, groups: readonly DupeGroupPut[]): Promise<void> => saveDupeResults(db, { groups: { repos: [repo], groups } });
 
 /** The stored groups with their members, the highest id first (the one `loadDupeSignals` prefers). */
 export async function loadDupeGroups(db: Db, o: { repo?: string } = {}): Promise<DupeGroupPut[]> {

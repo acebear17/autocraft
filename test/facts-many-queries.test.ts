@@ -3,7 +3,11 @@
 // that go per repo (the CI times) or per red PR (noNew) are not covered: the fixture has one repo and green CI.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { installFactsDeps, loadFacts, loadFactsMany, refreshFacts } from "../src/item/facts.ts";
+import { installFactsDeps, loadFacts, loadFactsMany } from "../src/item/facts.ts";
+import { applyPlan, planOn } from "../src/item/apply-plan.ts";
+import { insertTask } from "../src/data/task/index.ts";
+import { answerQuestion, loadQuestion, openQuestion } from "../src/data/item/index.ts";
+import { measure } from "./helpers/query-count.ts";
 import type { ItemKey } from "../src/item/contract.ts";
 import { expectFlat } from "./helpers/query-count.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
@@ -86,20 +90,25 @@ test("each item's facts from loadFactsMany are the ones loadFacts gives it alone
   assert.ok(facts(6).tries?.["ci-fix"]?.notOurs?.length, "the not-the-PR's end carried from the older head");
 });
 
-for (const oneQuery of [false, true]) {
-  test(`an item's facts refreshed after its own writes are the ones a full load gives${oneQuery ? ", with the facts statement" : ""}`, async () => {
-    const w = await setup(2);
+for (const oneQuery of [false, true]) for (const many of [false, true]) {
+  test(`an item's facts after its own writes, applied in memory, are the ones a full load gives${oneQuery ? ", with the facts statement" : ""}${many ? ", from a load of several items" : ""}`, async () => {
+    const w = await setup(3);
     installFactsDeps({ sensitive: async () => [], oneQuery });
     const k = { repo: "app", number: 2 };
-    const prior = await loadFacts(w.db, k, T1);
+    // A load of several items (a page of events, src/item/batch.ts reduceBatch) applies each item's writes on the shared reads.
+    const prior = many ? (await loadFactsMany(w.db, keys(3), T1)).get("app#2") : await loadFacts(w.db, k, T1);
     assert.ok(prior);
-    // The step's own writes: a queued task, the question answered, a new effect.
-    await w.db.prepare("INSERT INTO tasks (repo, number, kind, scope, requested_by, requested_via, state, created_at) VALUES ('app', 2, 'review', 'full', 'op', 'github', 'queued', ?)").run(at(10));
-    await w.db.prepare("UPDATE questions SET state = 'answered' WHERE repo = 'app' AND number = 2").run();
-    await w.db.prepare("INSERT INTO effects (repo, number, kind, payload, state, next_at, created_at) VALUES ('app', 2, 'label', '{}', 'pending', ?, ?)").run(at(10), at(10));
-    const refreshed = await refreshFacts(w.db, prior, prior.row);
-    assert.ok(refreshed, "only the item's own rows changed: the facts are refreshed");
-    assert.notDeepEqual(refreshed, prior, "the refresh reads the writes");
-    assert.deepEqual(refreshed, await loadFacts(w.db, k, T1));
+    // The step's own writes: a queued task and the question answered.
+    const plan = planOn(prior.row);
+    plan.inserted.push(await insertTask(w.db, { item: k, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: { login: "op", at: at(10), via: "github" }, headAtStart: null }, at(10)));
+    const open = await openQuestion(w.db, k);
+    assert.ok(open && (await answerQuestion(w.db, open.id, { login: "op", at: at(10), via: "github" }, "yes", [])));
+    plan.questions.push((await loadQuestion(w.db, open.id))!);
+    let after: Awaited<ReturnType<typeof applyPlan>> = null;
+    const m = await measure(w.db, async () => { after = await applyPlan(w.db, prior, plan); });
+    assert.ok(after, "only the item's own rows changed: the facts follow in memory");
+    assert.equal(m.statements, 0, "applying the writes reads nothing");
+    assert.notDeepEqual(after, prior, "the facts follow the writes");
+    assert.deepEqual(after, await loadFacts(w.db, k, T1));
   });
 }

@@ -5,7 +5,7 @@ import type { Command, ReadRecord } from "../commands/contract.ts";
 import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
-import type { CloseWait } from "../merge/train/types.ts";
+import type { QueueWait } from "../merge/train/types.ts";
 
 /** What the merge train tells the item core (src/merge/train/events.ts). */
 export type MergeEvent = TrainEvent;
@@ -180,7 +180,7 @@ export type WaitRefs = {
   author: `login:${string}`;
   item: ItemId | `batch:${number}`;
   access: `login:${string}`;
-  paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}`;
+  paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`;
   backoff: `task:${number}` | `item:${ItemId}`;
   infra: HealthLayer;
 };
@@ -209,6 +209,11 @@ export const refs = {
   sourceSize: (repo: string) => `source-size:${repo}` as const,
   /** `clone:<repo>`: AutoCraft's clone of the repo lacks objects of a commit a task seeds at (src/build/clone-repair.ts). */
   clone: (repo: string) => `clone:${repo}` as const,
+  /**
+   * `packages:<repo>`: the toolchain image the repo's gate build ran in lacks packages its CI gate installs; a change of the
+   * toolchain's image (src/build/envs.ts updateEnv) re-checks it.
+   */
+  packages: (repo: string) => `packages:${repo}` as const,
   task: (id: number) => `task:${id}` as const,
 };
 
@@ -228,7 +233,7 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  */
 export type CiWait = WaitBase<"ci", {
   head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; settleBy?: string; stuck?: string[]; restart?: true; spent?: true; build?: true;
-  main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } };
+  main?: { sha: string; checks: string[]; redMainPr?: true }; close?: QueueWait; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } };
 }>;
 /**
  * Why a runner wait waits: `busy` means no slot of a ready runner is free; `at-limit` that its runners have free slots but their
@@ -276,7 +281,7 @@ export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "c
 /** `until` only for a limit, and always there (design I7): a switch, breaker or surge pause carries no time. */
 export type PausedWait =
   | (WaitBase<"paused", { by: "limit"; step?: string }> & { ref: `limit:${string}`; until: string })
-  | (WaitBase<"paused", { by: "switch" | "breaker" | "surge"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}`>; until?: never })
+  | (WaitBase<"paused", { by: "switch" | "breaker" | "surge"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; until?: never })
   /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
   | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never })
   /**
@@ -289,7 +294,13 @@ export type PausedWait =
    * A queued task whose last run found that AutoCraft's clone of the repo lacks `lacks` objects of the commit at `head` (`missing`: the first few ids) (the commit
    * the task seeds at), and a repair of the clone did not bring them (CloneIncompleteEnd). Ends when that head moves; no time ends it.
    */
-  | (WaitBase<"paused", { by: "clone-incomplete"; head: string; missing: string[]; lacks: number }> & { ref: `clone:${string}`; until?: never });
+  | (WaitBase<"paused", { by: "clone-incomplete"; head: string; missing: string[]; lacks: number }> & { ref: `clone:${string}`; until?: never })
+  /**
+   * A queued task whose last run found that the image `image` of toolchain `toolchain` lacks `packages`, which the repo's CI gate
+   * installs (PackagesMissingEnd), or AutoCraft CI's own build that ended so. Ends when the toolchain's image reference changes
+   * (`envs set --toolchain-image` re-checks it, event `toolchain-image-changed`); then the work runs once more. No time ends it.
+   */
+  | (WaitBase<"paused", { by: "packages"; toolchain: string; image: string; packages: string[]; more?: number }> & { ref: `packages:${string}`; until?: never });
 /** A task's infra backoff (`task:<id>`), or a merge tried again at a time after a refusal that clears by itself (`item:<id>`, MergeRefused `retryAt`). */
 /**
  * `unread`: the task's last run could not read the PR's diff at `head` (UnreadEnd), for `error`. The `diff` form: the automatic
@@ -330,7 +341,7 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
   author: { waitsFor: "The author's push, reply or ready-for-review", endsOn: "Their push or comment", recheck: "Mirror event on the item", delayedAfter: null },
   item: { waitsFor: "Another item or batch", endsOn: "That item merges, closes or moves", recheck: "That item's state change", delayedAfter: "follows-item" },
   access: { waitsFor: "A person's sign-in, so a write runs as them", endsOn: "They sign in", recheck: "Sign-in event", delayedAfter: 24 * 60 * 60_000 },
-  paused: { waitsFor: "A switch, breaker or limit that covers this work, a source over the repo's size limit, or a commit AutoCraft's clone lacks objects of", endsOn: "Resume; a raised limit; the limit's time; for a source over its size limit, a limit above the size or a move of the head; for an incomplete clone, a move of the head", recheck: "Switch, breaker or limit change; the time coming due; a change of the source size limit (event or the 10-minute sweep)", delayedAfter: "until" },
+  paused: { waitsFor: "A switch, breaker or limit that covers this work, a source over the repo's size limit, a commit AutoCraft's clone lacks objects of, or a toolchain image that lacks packages the repo's CI gate installs", endsOn: "Resume; a raised limit; the limit's time; for a source over its size limit, a limit above the size or a move of the head; for an incomplete clone, a move of the head; for missing packages, a change of the toolchain's image", recheck: "Switch, breaker or limit change; the time coming due; a change of the source size limit or of a toolchain image (event or the 10-minute sweep)", delayedAfter: "until" },
   backoff: { waitsFor: "A failure backoff", endsOn: "The time", recheck: "The time coming due", delayedAfter: "until" },
   infra: { waitsFor: "A layer of AutoCraft that is unhealthy or misconfigured", endsOn: "Its health check passes after the task's last failure and its backoff has ended; for AutoCraft's own fault, a deploy", recheck: "A health check of the layer; the backoff's end; every 60 minutes", delayedAfter: 0 },
 };
@@ -494,7 +505,13 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * same base did too (src/task/build-check.ts): another try stops the same way. `detail` names the step, the cap and the tasks. A
  * yes, new code released after it was asked (the cap is AutoCraft's) or a new head tries again (next.ts causeHolds).
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout";
+/**
+ * `stale-lock`: cargo refused the gate lint's dependency fetch under `--locked` because Cargo.lock at the pod's base is missing or
+ * does not match its manifests, and the change touches no Cargo.toml or Cargo.lock (src/task/build-check.ts). A session could
+ * update the lock file (it may change Cargo.lock), but the gate sends the case to a person instead of retrying it as a network
+ * failure. `detail` names the base and cargo's refusal. A new head or a new default-branch head tries again (next.ts causeHolds).
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout" | "stale-lock";
 /** The phrase of a repin-failed reason whose upstream's lockfile rebuild failed the same way for more than one target commit. */
 export const REPIN_MANY_TARGETS = "fails the same way for more than one target commit";
 
@@ -537,7 +554,7 @@ export type Cause =
    * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found, except `base-unbuildable`,
    * which names the conflict task that found the base. `too-large`: a rule no
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
-   * `defaultHead`: on a PR's `package-sources` and `base-unbuildable`, the default branch's head when it was asked.
+   * `defaultHead`: on a PR's `package-sources`, `stale-lock` and `base-unbuildable`, the default branch's head when it was asked.
    * `base`: on `base-unbuildable`, the merge train car base that takes no resolution. `carry`: on a `fork-workflows` or
    * `cannot-push` refusal that a person's yes carries to a pull request of AutoCraft's own (src/item/reduce.ts carryOnYes): a yes
    * accepts the refused head, which carrying needs; the question recommends it. `onHead`: on a `fork-workflows` refusal of a
@@ -813,6 +830,12 @@ export type Tries = {
    */
   lastClone?: { head: string; on: "pr" | "default"; missing: string[]; lacks: number };
   /**
+   * The newest run ended because the image `image` of toolchain `toolchain` lacks `packages`, which the repo's CI gate installs
+   * (PackagesMissingEnd). queuedHold holds the task on it while that toolchain's image reference now (FactsBase.toolchainImages) is
+   * still `image`.
+   */
+  lastPackages?: { toolchain: string; image: string; packages: string[]; more?: number };
+  /**
    * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome, stop that
    * went on, or stop counted as a failed work try; for a queued or running task its ends before `since` count too. The ends of a
    * task that ended at the bound (infra-repeats) clear it and `infra`, so the next task of its key counts from its own first end.
@@ -914,7 +937,7 @@ export type PodFacts = {
 /** A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). */
 export type Pause =
   | { ref: `limit:${string}`; by: "limit"; step?: string; until: string }
-  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}`>; by: "switch" | "breaker" | "surge"; step?: string; until?: never };
+  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; by: "switch" | "breaker" | "surge"; step?: string; until?: never };
 
 /**
  * CI at a head. `unread`: the checks reader has no reading at the head (no pr_checks row, or one for an older head), so whether
@@ -958,9 +981,11 @@ export type CiFacts = {
    * fetch failed; or cancelled): why (`reason`, the run's summary), when its last run ended (`at`), its reruns at the head since
    * the tries were last reset (`tries`), whether its build failed before any step ran because no environment can take it
    * (`noEnv`), the layer it failed on (`layer`: the network for a failed fetch, else the pod layer) and whether that layer's
-   * health check passes now (`layerHealthy`). Check 17 reruns it and never starts a CI fix for it. Absent otherwise.
+   * health check passes now (`layerHealthy`), and the packages its toolchain image lacks when its build failed before any step for
+   * them (`packages`: the toolchain, the image reference and the names). Check 17 reruns it and never starts a CI fix for it. Absent
+   * otherwise.
    */
-  ownCiUnrun?: { reason: string; at: string; tries: number; noEnv?: true; layer: "pod" | "network"; layerHealthy: boolean };
+  ownCiUnrun?: { reason: string; at: string; tries: number; noEnv?: true; layer: "pod" | "network"; layerHealthy: boolean; packages?: { toolchain: string; image: string; packages: string[]; more?: number } };
   /** Every failing test also fails on the default branch at the CI's base or its current head (4.3); unknown while a log is unread. */
   noNewFailures: boolean | "unknown";
   /**
@@ -1067,7 +1092,10 @@ export type ReviewFacts = {
   recommendation: Recommendation | null;
   /** The full review `recommendation` comes from; null with it. */
   recommendationTaskId: number | null;
-  /** A fix after that review made parts, so its words describe code that changed since. */
+  /**
+   * A fix after that review made parts, or a push `do` that answered its recommendation was checked (fixCheck), so its words
+   * describe code that changed since.
+   */
   fixedSince?: true;
   /** The newest review is a delta review after that one: others' commits followed the code it judged. */
   pushedSince?: true;
@@ -1089,8 +1117,18 @@ export type ReviewFacts = {
    * merge goes on and the post-merge review reads only what the merge lands beyond it (src/item/reduce.ts).
    */
   preMerge?: { due: boolean; covered: boolean };
-  /** AutoCraft's own fix-up on the way to the head that no fix-check has read yet: the fix task and the parts it targeted. next() checks it. */
-  fixCheck?: { fixTask: number; parts: number[] };
+  /**
+   * AutoCraft's own fix-up on the way to the head that no fix-check has read yet: the fix task and the parts it targeted. next() checks
+   * it. Also a push `do` that answered a recommendation (TaskTrigger.questionId): `doHead` is the head it pushed, and `parts` the
+   * parts it answered.
+   */
+  fixCheck?: { fixTask: number; parts: number[]; doHead?: string };
+  /**
+   * The newest push of a task a person asked for (requestedBy other than the automatic rule) that the head is reached from
+   * through AutoCraft's own pushes: the task, who asked, its kind, the head it started at, the commit it pushed and when it ended.
+   * Such work runs beside an open question; a question asked before `at` is checked against the new head (causeHolds, next()).
+   */
+  personPush?: { taskId: number; login: string; kind: TaskKind; from: string; to: string; at: string };
 };
 
 /**
@@ -1225,6 +1263,12 @@ export function personOf(row: Pick<ItemRow, "approved" | "started">): string | n
 /** Whether a person (not the automatic merge rule) started or approved the item. */
 export const startedByPerson = (row: Pick<ItemRow, "approved" | "started">): boolean => personOf(row) !== null;
 
+/**
+ * Whether a person asked for a task or request (requestedBy other than the automatic merge rule). A person's pushing work runs
+ * beside an open question (next() common, src/task/gate.ts itemLease); AutoCraft's own waits for the answer.
+ */
+export const askedByPerson = (spec: Pick<TaskSpec, "requestedBy">): boolean => spec.requestedBy !== null && spec.requestedBy.login !== AUTO_RULE;
+
 /** A pending effect GitHub's limit held back (src/effects/outbox.ts): its key, the limit's wait ref, and when it is sent again. */
 export type PacedEffect = { key: string; ref: "rate-limit" | `budget:${string}`; until: string };
 
@@ -1257,6 +1301,11 @@ type FactsBase = {
   sourceMaxBytes?: number;
   /** The setting that gives `sourceMaxBytes` now: the repo's `source_max_mib:<repo>` when set, else `source_max_mib`. */
   sourceSetting?: string;
+  /**
+   * Each toolchain's image references now in the enabled kubernetes environments that take builds, sorted: a task whose last run
+   * found its toolchain image lacking packages (Tries.lastPackages) waits while one of them is that image. Absent: not read.
+   */
+  toolchainImages?: Record<string, string[]>;
   /** Unhealthy layers, with when they went unhealthy. */
   infra: Partial<Record<HealthLayer, string>>;
   /** When newly deployed code last released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it ends infra waits from before it. */
@@ -1582,6 +1631,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  *   `switch-changed` with `repo: null` (the global switch) sends `{ kind: "paused", ref: "switch:*" }`.
  * - `source-limit-changed`: `{ kind: "paused", ref: "source-size:<repo>" }`, per repo whose source size limit a write changed
  *   (every tracked repo for the instance's `source_max_mib`).
+ * - `toolchain-image-changed`: `{ kind: "paused", ref: "packages:<repo>" }`, per repo on a toolchain whose image reference a
+ *   write of a build environment changed.
  * - `health-changed`: `{ kind: "infra", ref: <layer> }`, sent when a layer's check flips to failing and at each check that
  *   passes (src/runner/core-steps.ts healthFlips); new code's release of AutoCraft's own faults (layer `harness`, healthy)
  *   also re-checks every infra wait and the open failed-twice and cannot questions. A check that flips to passing
@@ -1605,6 +1656,8 @@ export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   | { kind: "breaker-changed"; ref: `breaker:${string}` }
   | { kind: "limit-changed"; ref: `limit:${string}` }
   | { kind: "source-limit-changed"; repo: string }
+  /** A toolchain's image reference changed in a build environment: the repo's items held by packages its image lacked go on. */
+  | { kind: "toolchain-image-changed"; repo: string; toolchain: string }
   | { kind: "health-changed"; layer: HealthLayer; healthy: boolean; recovered?: true }
   /** The app's permissions on an owner's repositories changed (an installation webhook): what GitHub refused may pass now. */
   | { kind: "permissions-changed"; owner: string }
@@ -1666,8 +1719,10 @@ export type View = {
    */
   queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } } } | null;
   /**
-   * The waiting task's place in the queue of the resource it waits for (src/sched/wait-line.ts), read only when views() is asked
-   * (ViewOptions.waits), else null: `text` for every reader, `order` the dispatcher's order key for staff. Never part of `line`,
+   * What the item's work waits on now (src/sched/wait-line.ts), read only when views() is asked (ViewOptions.waits), else null: the
+   * waiting task's place in the queue of the resource it waits for, a build task no environment takes and why (no place), or a
+   * running task's activity (what runs for it, or that nothing live does; no queue, so `order` is empty). `text` for every reader,
+   * `order` the dispatcher's order key for staff. Never part of `line`,
    * `headline` or `public`, which the status comment shows: it would be edited at every move of the queue.
    */
   wait: { resource: "runner" | "call" | "build" | "workspace" | "github"; text: string; order: string } | null;

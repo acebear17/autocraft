@@ -5,25 +5,18 @@
 import { ciAt } from "./ci-state.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { loadChecks } from "../data/mirror/index.ts";
-import { loadRunApprovals, markRereads, recordRuns as saveRuns, RUNS_DENIED, runsSig, saveRunResults } from "../data/merge/index.ts";
-import type { RunsInput, Suite, WaitingRun } from "../data/merge/types.ts";
+import { loadRunApprovals, markRereads, notWaitingKey, recordRuns as saveRuns, RUNS_DENIED, runsSig, saveRunResults } from "../data/merge/index.ts";
+import type { RunApproval, RunsInput, Suite, WaitingRun } from "../data/merge/types.ts";
 import type { Db } from "../db/index.ts";
 import { guardBatchRuns, type Live } from "../github/guard.ts";
-import { ghApproveRun, type Writer } from "../github/write.ts";
+import { ghApproveRun, NOT_WAITING, type Writer } from "../github/write.ts";
 import type { Exec } from "../github/git.ts";
 import { slugOf } from "../owners.ts";
 
-/** GitHub's answer for a run that waits for no approval any more. */
-export const NOT_WAITING = /not waiting for approval/i;
 /** GitHub's answer when the identity may not approve runs: asking again changes nothing until the permission is granted. */
 export const NO_PERMISSION = /Resource not accessible by integration|Must have admin rights/i;
 /** Refusals of one run before AutoCraft leaves it to a person. */
 const MAX_RUN_FAILURES = 3;
-/**
- * The key in a head's `failed` map that marks a run GitHub answered 'not waiting for approval' for. Unlike `approved`, which a checks sync
- * empties after its TTL, `failed` stays until the head moves, so the run is not approved again at this head.
- */
-const notWaitingKey = (id: number): string => `gone:${id}`;
 /**
  * approveBatchRuns' answer when the only runs still at `action_required` were already approved at this head (`approved`, within its TTL),
  * or answered 'not waiting' (their notWaitingKey mark in `failed`, until the head moves).
@@ -63,13 +56,18 @@ export async function overallsAt(db: Db, prs: readonly { repo: string; number: n
     Promise.all(repos.map(async (repo) => [repo, await optionalChecks(db, repo)] as const)),
     loadRunApprovals(db, prs.map((p) => ({ repo: p.repo, number: p.number }))),
   ]));
-  const optionalOf = new Map(optional);
+  return overallsFrom(prs, { checks, optional: new Map(optional), runs });
+}
+
+/** overallsAt over what it reads: the PRs' stored checks rows, each repo's optional checks and the runs waiting for approval. */
+export function overallsFrom(prs: readonly { repo: string; number: number; head: string; overall: string }[], read: { checks: ReadonlyMap<string, { head_oid: string; checks: string | null }> | null; optional: ReadonlyMap<string, readonly string[]>; runs: ReadonlyMap<string, RunApproval> }): Map<string, string> {
   return new Map(prs.map((p) => {
     const key = `${p.repo}#${p.number}`;
-    const r = runs.get(headOf(p.repo, p.number, p.head));
+    const r = read.runs.get(headOf(p.repo, p.number, p.head));
     if (r && (r.reread || r.runs.length)) return [key, "pending"];
-    const row = checks?.get(key);
-    return [key, ciAt({ head_oid: p.head, overall: p.overall, checks: row?.head_oid === p.head ? row.checks : null }, p.head, { optional: optionalOf.get(p.repo) ?? [], approvedRuns: r?.approved.length ?? 0 })];
+    // The check names matter only to a failed or pending head (ciAt): of others, the overall stands.
+    const row = p.overall === "failure" || p.overall === "pending" ? read.checks?.get(key) : undefined;
+    return [key, ciAt({ head_oid: p.head, overall: p.overall, checks: row?.head_oid === p.head ? row.checks : null }, p.head, { optional: read.optional.get(p.repo) ?? [], approvedRuns: r?.approved.length ?? 0 })];
   }));
 }
 

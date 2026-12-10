@@ -21,18 +21,19 @@ import { loadQuiet } from "../data/security/index.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/types.ts";
 import { queuedRouteCands, runLanesOf, type QueuedRouteCand } from "../data/task/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
-import { configOf, heldSettings, loadTrackedRepos, readConfig } from "../data/control/index.ts";
+import { configOf, heldSettings, loadTrackedRepos, readConfig, setting, SETTINGS } from "../data/control/index.ts";
 import { ensurePrompts, holdPrompts, promptsRead, type PromptsRead } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
 import { acceptedModels, modelsOf, REMOTE_MODELS_KEY, tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
 import { canWriteOf, freeSlotsOf, freshReady, heldUntil, isActive, settingsOf, slotsLimitOf, takesCalls, tiersOf, tooOldForWorkspaces } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";
+import { restrictedCapOf, restrictedStarter } from "../remote/restricted.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
 import { questionSlotsOf } from "../remote/interactive-slots.ts";
 import { outsideJob } from "./job-scope.ts";
-import { bandOfScore, DEFAULT_SCORE_CTX, score, taskInput, type ScoreCtx } from "../sched/score.ts";
+import { bandOfScore, byClaim, DEFAULT_SCORE_CTX, score, taskInput, type ScoreCtx } from "../sched/score.ts";
 import { loadScoreContext, SCORE_SETTING_KEYS, scoreReads, withRunnerUnits } from "../sched/score-read.ts";
 import { envsOf } from "../data/build/index.ts";
 
@@ -47,7 +48,13 @@ const firstLogin = (row: Pick<ItemRow, "approved" | "started">): string | null =
  * call without a lease yet, in its slots (`pending`) and on its Interactive slots (`interactivePending`: other people's questions).
  * `score`: what the scheduler's score reads beside the task (src/sched/score.ts), which orders the claims; absent: its defaults.
  */
-export type RouteView = { snapshot: RunnerSnapshot; accepted: Record<Tier, string[]>; pending: Map<string, number>; interactivePending: Map<string, number>; now: number; score?: ScoreCtx };
+export type RouteView = {
+  snapshot: RunnerSnapshot; accepted: Record<Tier, string[]>; pending: Map<string, number>; interactivePending: Map<string, number>; now: number; score?: ScoreCtx;
+  /** The most calls a restricted Task Runner holds at once (setting restricted_runner_max_calls); absent: its default. */
+  restrictedCap?: number;
+  /** The reviews a review channel's poster starts on shared Task Runners in 24 hours (setting discord_reviews_per_day); absent: its default. */
+  reviewLimit?: number;
+};
 
 /**
  * The runners, the accepted models and the runs about to take a slot of each login: a live run whose current call is queued and not
@@ -67,15 +74,15 @@ export async function loadRouteView(db: Db, nowMs: number, o: RouteViewOpts = {}
 export type RouteViewOpts = { placed?: { taskId: number; calls: ReadonlyMap<string, number> } };
 
 /** What a route view read at `nowMs` reads beside its fixed queries (RouteNeeds), with the settings a settings snapshot holds. */
-export type RouteReadNeeds = RouteNeeds & { prompts?: PromptsRead; models: Map<string, string | null> | undefined; sched: Map<string, string | null> | undefined };
+export type RouteReadNeeds = RouteNeeds & { prompts?: PromptsRead; models: Map<string, string | null> | undefined; sched: Map<string, string | null> | undefined; restricted?: Map<string, string | null> | undefined };
 
 /** The needs of a route view read at `nowMs`: what the settings snapshot and the caches of the prompts and the score do not hold. */
 export async function routeNeeds(db: Db, nowMs: number): Promise<RouteReadNeeds> {
-  const [models, sched] = await Promise.all([heldSettings(db, REMOTE_MODELS_KEY), heldSettings(db, ...SCORE_SETTING_KEYS)]);
+  const [models, sched, restricted] = await Promise.all([heldSettings(db, REMOTE_MODELS_KEY), heldSettings(db, ...SCORE_SETTING_KEYS), heldSettings(db, ...RESTRICTED_KEYS)]);
   const prompts = promptsRead(db);
   return {
-    settings: [...(models ? [] : [REMOTE_MODELS_KEY]), ...(sched ? [] : SCORE_SETTING_KEYS)], ...(prompts ? { prompts } : {}), ...scoreReads(db, nowMs),
-    models, sched,
+    settings: [...(models ? [] : [REMOTE_MODELS_KEY]), ...(sched ? [] : SCORE_SETTING_KEYS), ...(restricted ? [] : RESTRICTED_KEYS)], ...(prompts ? { prompts } : {}), ...scoreReads(db, nowMs),
+    models, sched, restricted,
   };
 }
 
@@ -95,12 +102,14 @@ export async function routeViewFrom(db: Db, nowMs: number, needs: RouteReadNeeds
       ...(rows.envs ? { envs: envsOf(rows.envs, all("envTasks"), all("envLogSteps"), nowMs) } : {}), cfg: configOf(needs.sched ?? stored),
     }),
   ]);
-  const snapshot = snapshotFrom({ creds: all("creds"), userSettings: all("userSettings"), cooled: all("cooled"), leases: all("leases") }, nowMs, { live: [], prs: [] }, runnerDenialsOf(all("denials")));
+  const snapshot = snapshotFrom({ creds: all("creds"), userSettings: all("userSettings"), cooled: all("cooled"), leases: all("leases"), marks: all("marks") }, nowMs, { live: [], prs: [] }, runnerDenialsOf(all("denials")));
   const accepted = modelsOf((needs.models ?? stored).get(REMOTE_MODELS_KEY) ?? undefined).accepted;
+  const restrictedCap = SETTINGS.restrictedRunnerMaxCalls.read((needs.restricted ?? stored).get(RESTRICTED_CAP_KEY) ?? undefined);
+  const reviewLimit = SETTINGS.discordReviewsPerDay.read((needs.restricted ?? stored).get(REVIEW_LIMIT_KEY) ?? undefined);
   const runs = runLanesOf(all("lanes"), all("queued"), nowMs);
   const counted = pendingOf(runs);
   if (o.placed) addPlaced(counted.pending, runs.filter((r) => r.taskId === o.placed!.taskId), o.placed.calls);
-  return { snapshot, accepted, ...counted, now: nowMs, score: withRunnerUnits(db, score, snapshot, nowMs) };
+  return { snapshot, accepted, ...counted, now: nowMs, score: withRunnerUnits(db, score, snapshot, nowMs), restrictedCap, reviewLimit };
 }
 
 /**
@@ -403,6 +412,62 @@ export function ownRunner(v: RouteView, login: string, repo: string, kind: TaskK
   return { first: login, ready: false, why: busy ? "busy" : st.why, ...(busy && { shared: true as const, ...held }), ...(!busy && st.offlineSince && { offlineSince: st.offlineSince }) };
 }
 
+/** The kinds of task a person starts on an item (review, fix-up, implement): what readerRoom checks other users' settings against. */
+const STARTED_KINDS: readonly TaskKind[] = ["review", "fix", "implement"];
+
+/** A ready runner is near its plan limit when a usage window is within this many points of the reserve its user keeps free. */
+export const NEAR_QUOTA_POINTS = 10;
+
+/** Whether runner `r` reports a plan window within NEAR_QUOTA_POINTS of the reserve kept free (`reserve`, percent per window). */
+export function nearQuota(r: Pick<RunnerRow, "usage" | "reserve">, reserve: { fiveHour: number; weekly: number }): boolean {
+  const u = r.usage as { fiveHour?: { usedPercent?: unknown } | null; weekly?: { usedPercent?: unknown } | null } | null;
+  const keep = r.reserve ?? reserve;
+  const near = (w: { usedPercent?: unknown } | null | undefined, kept: number): boolean => typeof w?.usedPercent === "number" && w.usedPercent >= 100 - kept - NEAR_QUOTA_POINTS;
+  return !!u && (near(u.fiveHour, keep.fiveHour) || near(u.weekly, keep.weekly));
+}
+
+/** One user's runners as readerRoom counts them: ready runners, their call slots and those free, and those near their plan limit. */
+export type RoomCount = { runners: number; slots: number; free: number; nearQuota: number };
+
+/**
+ * The Task Runners that can take `reader`'s work now in `repos`: `shared`, per other user, the ready runners whose settings take a
+ * task a person starts (review, fix-up or implement) in at least one of the repos, as the routing tries them first (runnerRoute:
+ * takesUnasked, then the login's room for a person's task); `own`, the reader's own runners (`connected`: a fresh status), the
+ * fallback when no shared runner has room. A login's runners count (`runners`) only where the routing's own reading of its room
+ * gets to numbers: on the first of `repos` where it has write permission, a login not renewing, a helper new enough and a model of
+ * the tier; else it counts none. Free slots count leases only, not runs bound without a call yet. Pure.
+ */
+export function readerRoom(v: RouteView, reader: string, repos: readonly string[]): { shared: (RoomCount & { login: string })[]; own: RoomCount & { connected: number } } {
+  const s = v.snapshot, me = lower(reader);
+  type Where = { repo: string; kind: TaskKind };
+  // The login's room in the first of `where` its runners get to count in (loginRead has numbers: write permission on the repo, a login
+  // not renewing, a helper new enough, a model of the tier): the runners the gates refuse are no room, and count for none.
+  const count = (login: string, where: readonly Where[]): RoomCount => {
+    const key = lower(login);
+    for (const { repo, kind } of where) {
+      const n = loginRead(v, login, repo, tiersFor(kind, null), "slots", true).numbers;
+      if (!n) continue;
+      const ready = s.runners.filter((r) => lower(r.login) === key && takesCalls(r) && freshReady(s, r, v.now) && isActive(r, v.now));
+      const reserve = settingsOf(s, login).reserve;
+      return { runners: ready.length, slots: n.slots, free: n.free, nearQuota: ready.filter((r) => nearQuota(r, reserve)).length };
+    }
+    return { runners: 0, slots: 0, free: 0, nearQuota: 0 };
+  };
+  const shared: (RoomCount & { login: string })[] = [];
+  for (const login of loginsOf(s)) {
+    if (lower(login) === me) continue;
+    const st = settingsOf(s, login);
+    const where = repos.flatMap((repo): Where[] => {
+      const kind = STARTED_KINDS.find((k) => takesUnasked(st, login, { repo, kind: k, scope: null, row: null, asker: reader }));
+      return kind ? [{ repo, kind }] : [];
+    });
+    const c = count(login, where);
+    if (c.runners > 0) shared.push({ login, ...c });
+  }
+  const connected = s.runners.filter((r) => lower(r.login) === me && takesCalls(r) && r.reportedAt !== null && r.reportedAt >= v.now - STATUS_FRESH_MS).length;
+  return { shared, own: { connected, ...count(reader, repos.map((repo): Where => ({ repo, kind: "review" }))) } };
+}
+
 /**
  * Whether a message a person sends on the item can be read and answered now (Talk): another user's free Interactive slot first
  * (asksElsewhere), else their own runner. The reading of free text runs on the same runners (src/commands/read.ts). `changes`:
@@ -493,8 +558,15 @@ function slotsOf(v: RouteView, login: string, repo: string, tiers: readonly Tier
 
 // ---- which runner claims a run ------------------------------------------------------------------------------------------------
 
-/** `interactive`: another person's question, on the login's Interactive slots. */
-export type Route = { login: string; ownLane: boolean; interactive?: true };
+/**
+ * `interactive`: another person's question, on the login's Interactive slots. `restricted`: a review on its starter's restricted Task
+ * Runner (src/remote/restricted.ts): its run is restricted, and so are its calls. `counts`: a review-channel start that goes to shared
+ * runners and does not count toward its poster's daily limit yet (sharedCount); the claim counts it, at most `limit` in the window.
+ */
+export type Route = { login: string; ownLane: boolean; interactive?: true; restricted?: true; counts?: ReviewCount };
+
+/** A review-channel start to count toward its poster's daily limit when its review is claimed on a shared runner: the start's time and the limit. */
+export type ReviewCount = { at: string; limit: number };
 
 /** Counts a claim on `login`, so one pass does not over-fill its runners. */
 const take = (v: RouteView, login: string, ownLane: boolean): Route => {
@@ -505,6 +577,47 @@ const takeInteractive = (v: RouteView, login: string): Route => {
   v.interactivePending.set(lower(login), (v.interactivePending.get(lower(login)) ?? 0) + 1);
   return { login, ownLane: false, interactive: true };
 };
+
+const RESTRICTED_CAP_KEY = SETTINGS.restrictedRunnerMaxCalls.name;
+const REVIEW_LIMIT_KEY = SETTINGS.discordReviewsPerDay.name;
+const RESTRICTED_KEYS = [RESTRICTED_CAP_KEY, REVIEW_LIMIT_KEY];
+
+/**
+ * The view of `login`'s restricted Task Runners as its only runners (src/remote/restricted.ts), so the room, readiness and give-back
+ * rules of a login apply to them: each counts as a runner that takes calls, with its Max calls at once at most the restricted cap, and
+ * no write permission is asked (it reviews its owner's item in a public repo). The pending counts are the view's own maps. Pure.
+ */
+export function restrictedView(v: RouteView, login: string): RouteView {
+  const cap = v.restrictedCap ?? SETTINGS.restrictedRunnerMaxCalls.read(undefined);
+  const runners = (v.snapshot.restricted ?? []).filter((r) => lower(r.login) === lower(login)).map((r) => ({ ...r, role: "maintainer" as const, maxCalls: restrictedCapOf(r, cap) }));
+  return { ...v, snapshot: { ...v.snapshot, runners, denied: new Set() } };
+}
+
+/**
+ * A review whose start is its starter's from a review channel (restrictedStarter) goes first to the starter's restricted Task Runner,
+ * when it is fresh, ready, claiming and has room under the restricted cap (restrictedView); null otherwise, and the task goes by
+ * the other routes (shared runners first). Counts the claim in `v`.
+ */
+function restrictedRoute(v: RouteView, task: Task, row: RouteRow): Route | null {
+  const starter = restrictedStarter(task, row, v.snapshot.reviewMarks?.get(itemId(task.item)));
+  if (!starter || !v.snapshot.restricted?.length) return null;
+  if (!loginState(restrictedView(v, starter), starter, task.item.repo, tiersFor(task.kind, task.scope), "slots", true).ok) return null;
+  return { ...take(v, starter, false), restricted: true };
+}
+
+/**
+ * A review whose start is its starter's from a review channel and which its starter's restricted Task Runner does not take now
+ * (restrictedRoute) runs on shared runners only as one of the poster's reviews there, which count toward the daily limit
+ * (discord_reviews_per_day, src/discord/review-channel.ts). A start that counts already, or none: null, nothing to count. One that
+ * does not count yet: the start to count (ReviewCount) while the poster has some of the limit left, else `full`, and the review
+ * waits for a runner: their restricted one, or a shared one once the window frees a review. Pure.
+ */
+function sharedCount(v: RouteView, task: Task, row: RouteRow): ReviewCount | "full" | null {
+  const mark = v.snapshot.reviewMarks?.get(itemId(task.item));
+  if (!mark || mark.counted !== false || restrictedStarter(task, row, mark) === null) return null;
+  const limit = v.reviewLimit ?? SETTINGS.discordReviewsPerDay.read(undefined);
+  return (mark.used ?? 0) < limit ? { at: mark.at, limit } : "full";
+}
 
 /**
  * The person whose runner a task falls back to when no shared runner has room: who asked for it, else the approver or starter,
@@ -589,20 +702,20 @@ export const claimClass = (task: Task, row: RouteRow): number => (onMergePath(ta
 export const claimScore = (c: RouteCand, ctx: ScoreCtx = DEFAULT_SCORE_CTX, nowMs: number = Date.now()): number => score(taskInput(c.task, c.row, c.sched), ctx, nowMs);
 
 /**
- * Queued tasks in claim order: the scheduler's score, highest first (src/sched/score.ts: a red main's work, then the merge path —
- * the conflict resolutions, CI fixes, fix-ups and checks that get approved PRs merged, so the PR backlog clears before new work
- * takes the runners — then the rest; in each band weight × merge odds × urgency, growing with the time waited, over the remaining
- * cost), then the oldest task.
+ * Queued tasks in claim order (src/sched/score.ts claimRankOf): a red main's work; then, with people-first on, people's work before
+ * automatic work, each with the merge path first (the conflict resolutions, CI fixes, fix-ups and checks that get approved PRs
+ * merged); in each the score, highest first (weight × merge odds × urgency, growing with the time waited, over the remaining
+ * cost); then the oldest task.
  */
 export function claimOrder<C extends RouteCand>(tasks: readonly C[], ctx: ScoreCtx = DEFAULT_SCORE_CTX, nowMs: number = Date.now()): C[] {
   const s = new Map(tasks.map((c) => [c, claimScore(c, ctx, nowMs)]));
-  return [...tasks].sort((a, b) => s.get(b)! - s.get(a)! || a.task.id - b.task.id);
+  return [...tasks].sort((a, b) => byClaim(s.get(a)!, s.get(b)!) || a.task.id - b.task.id);
 }
 
 /**
  * Binds queued tasks to logins in claim order (claimOrder). A person's `do` goes by doRoute. Every other task a person asked
  * for, started or approved goes first to a shared runner with room (optedInRoute), else to the runner of who asked for it, else
- * the approver's or starter's, when it has room (owner, 12-01: the subscriptions set up for AutoCraft take approved work first,
+ * the approver's or starter's, when it has room (not a review a restricted Task Runner could run: restrictedRoute) (owner, 12-01: the subscriptions set up for AutoCraft take approved work first,
  * and a busy pool never delays it). Automatic work goes only to opted-in runners. A task left out keeps its runner wait and is
  * bound to whichever frees first. Pure; counts the claims in `v`.
  */
@@ -611,10 +724,25 @@ export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<numbe
   for (const { task, row, quiet } of claimOrder(tasks, v.score, v.now)) {
     const own = doRoute(v, task, row, quiet ?? false);
     if (own === "none") continue;
-    const r = own ?? (personsTask(task, row) ? optedInRoute(v, task, row) ?? ownRoute(v, task, row) : optedInRoute(v, task, row));
+    const r = own ?? restrictedRoute(v, task, row) ?? fallRoute(v, task, row);
     if (r) out.set(task.id, r);
   }
   return out;
+}
+
+/**
+ * A task's route past its own lane and its starter's restricted Task Runner: shared runners first, then, for a person's task, who
+ * asked for it or the approver or starter. A review its starter's restricted Task Runner could run (restrictedStarter) falls to
+ * shared runners only, never to the starter's other runners, and only within its poster's daily limit (sharedCount).
+ */
+function fallRoute(v: RouteView, task: Task, row: RouteRow): Route | null {
+  if (restrictedStarter(task, row, v.snapshot.reviewMarks?.get(itemId(task.item))) === null) {
+    return personsTask(task, row) ? optedInRoute(v, task, row) ?? ownRoute(v, task, row) : optedInRoute(v, task, row);
+  }
+  const counts = sharedCount(v, task, row);
+  if (counts === "full") return null;
+  const r = optedInRoute(v, task, row);
+  return r && counts ? { ...r, counts } : r;
 }
 
 /**
@@ -648,6 +776,9 @@ export function routeOn(v: RouteView, c: RouteCand, login: string): Route | null
     snapshot: { ...v.snapshot, runners: v.snapshot.runners.filter((r) => keep(r.login)) },
   });
   const mine = (l: string) => lower(l) === lower(login), quiet = c.quiet ?? false;
+  // A review its starter's restricted Task Runner takes now goes there, and to no other login.
+  const restricted = restrictedRoute({ ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, c.task, c.row);
+  if (restricted) return mine(restricted.login) ? restricted : null;
   const route = routeTasks(view(mine), [c]).get(c.task.id);
   if (!route) return null;
   if (sharedRoute(view(mine), c.task, c.row, quiet)) return route;
@@ -813,13 +944,25 @@ export function queuedCandsOf(queued: readonly QueuedRouteCand[], now: string, t
 const routable = (queued: readonly QueuedRouteCand[], now: string): QueuedRouteCand[] =>
   queued.filter(({ task }) => !HARNESS_KINDS.includes(task.kind) && !(task.notBefore !== null && task.notBefore > now));
 
-/** Of `queued`, those no switch pauses and whose pushing task's item works or waits for a runner, heaviest item first, then the oldest task. */
+/**
+ * Of `queued`, those no switch pauses and whose pushing task's item works or waits for a runner, or asks while a person asked for
+ * the task (besideAsk), heaviest item first, then the oldest task.
+ */
 function switchedOn(queued: readonly QueuedRouteCand[], tracked: ReadonlyMap<string, { on: boolean }>, pipelineEnabled: boolean): QueuedRouteCand[] {
   const switchedOff = (task: Task, row: RouteRow): boolean =>
     automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE) && (!pipelineEnabled || !(tracked.get(task.item.repo)?.on ?? false));
-  const cands = queued.filter(({ task, row }) => !switchedOff(task, row) && (!task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner")));
+  const cands = queued.filter(({ task, row }) => !switchedOff(task, row) && (!task.pushes || routesNow(row) || besideAsk(task, row)));
   return cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
 }
+
+/** The item works or waits for a runner as last reduced: its queued pushing task routes. */
+const routesNow = (row: RouteRow): boolean => row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner");
+
+/**
+ * A pushing task a person asked for on an item that asks: their command is no blocker to wait on, so it pushes beside the open
+ * question (src/item/next.ts besideQuestion, src/task/gate.ts itemLease) and routes. AutoCraft's own pushing work there waits for the answer.
+ */
+const besideAsk = (task: Task, row: RouteRow): boolean => task.pushes && row.state === "asking" && person(task.requestedBy?.login);
 
 /** The items whose quiet state their candidates' routes read: a read-only `do` on a pull request. */
 const quietAsks = (cands: readonly QueuedRouteCand[]): string[] =>
@@ -844,9 +987,12 @@ function aheadFrom(v: RouteView, cands: readonly RouteCand[], routes: ReadonlyMa
   return { view: { ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, order };
 }
 
-/** One routing pass over the queued tasks (queuedCands) whose item works or waits for a runner as last reduced. Pure. */
+/**
+ * One routing pass over the queued tasks (queuedCands) whose item works or waits for a runner as last reduced, and a person's
+ * pushing tasks on an item that asks (besideAsk). Pure.
+ */
 export function aheadOf(v: RouteView, cands: readonly RouteCand[]): AheadView {
-  const waiting = cands.filter(({ row }) => row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner"));
+  const waiting = cands.filter(({ task, row }) => routesNow(row) || besideAsk(task, row));
   return aheadFrom(v, waiting, routeTasks({ ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, waiting));
 }
 
@@ -897,9 +1043,9 @@ export async function primeAhead(db: Db, nowMs: number): Promise<void> {
 
 /**
  * The view one item's facts read (AheadView): the claims of the tasks ahead of the item's first queued task; for an item with no
- * task in the pass, of every task that would bind before work of its row: a higher band (the row's is 2 for a red-main PR, 1 for a
- * PR approved for merge, whose next tasks are on the merge path, else 0), then in the band — people's work first when
- * `sched_strict_people_first` is on — heavier or as heavy. Pure.
+ * task in the pass, of every task that would bind before work of its row: a red main's work (band 2), then people's work when
+ * `sched_strict_people_first` is on, then a higher band (1 for a PR approved for merge, whose next tasks are on the merge path, else
+ * 0), then heavier or as heavy. Pure.
  */
 export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "kind" | "goal" | "approved" | "started" | "weight"> & { requests?: ItemRow["requests"]; redMain?: ItemRow["redMain"] }): RouteView {
   const v: RouteView = { ...a.view, pending: new Map(a.view.pending), interactivePending: new Map(a.view.interactivePending) };
@@ -910,9 +1056,12 @@ export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "kind" | 
     const strict = a.view.score?.strict ?? false;
     const bandOf = (e: AheadEntry): number => e.band ?? (e.rank < 2 ? 1 : 0);
     const personOfEntry = (e: AheadEntry): boolean => e.person ?? e.rank % 2 === 0;
+    // The claim order's ranks (claimRankOf): red main, then people's work before automatic work, then the band.
+    const red = (b: number): boolean => b >= 2;
     const ahead = (e: AheadEntry): boolean => {
-      if (bandOf(e) !== band) return bandOf(e) > band;
+      if (red(bandOf(e)) !== red(band)) return red(bandOf(e));
       if (strict && personOfEntry(e) !== mine) return personOfEntry(e);
+      if (bandOf(e) !== band) return bandOf(e) > band;
       return e.weight >= row.weight;
     };
     at = a.order.filter(ahead).length;
@@ -1037,10 +1186,12 @@ const TIERS_UP: readonly Tier[] = ["small", "mid", "top"];
  * refreshing, no model of the tier), or with no `own`: no pass is queued for a runner that would give it back.
  * `row` null (an item with no row) routes every pass to `own` on the same terms.
  */
-export function passRouter(v: RouteView, task: Task, row: ItemRow | null, own: string | null): (tier: Tier) => PassPlace | null {
+export function passRouter(v0: RouteView, task: Task, row: ItemRow | null, own: string | null): (tier: Tier) => PassPlace | null {
+  // A restricted review's passes stay on its own restricted Task Runner: none goes to a shared runner, or any other.
+  const v = task.restricted && own ? restrictedView(v0, own) : v0;
   const ownTiers = new Set(own ? v.snapshot.runners.filter((r) => lower(r.login) === lower(own) && takesCalls(r) && r.harness === "claude").flatMap((r) => [...tiersOf(r.models, v.accepted)]) : []);
   return (tier) => {
-    if (row) {
+    if (row && !task.restricted) {
       const r = optedInRoute(v, task, row, [tier]) ?? (personsTask(task, row) ? ownRoute(v, task, row, [tier]) : null);
       if (r) return { login: r.login, tier };
     }
@@ -1083,7 +1234,8 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * held for GIVE_BACK_AFTER_MS, else null. Busy runners keep the call on every lane: a slot frees (the own lane is never full). On
  * the interactive lane a runner that no longer runs one, or a user who set their Interactive slots to 0, gives it back. A
  * runner refreshing its login or holding for its reserve (quota-held) with a known end (heldUntil, from the login's claude runners
- * that offer the turn's tier; another runner's end does not count) keeps the call instead, with
+ * recent enough for workspaces that offer the turn's tier and did not decline the call; another runner's end does not count) keeps
+ * the call instead, with
  * no give-back, while that end comes before the call's time in the queue (`queuedMs`, given to the check) reaches `holdMs`; at
  * that limit a call that was kept goes back at once, and an end that passes without the runner taking calls again starts the
  * GIVE_BACK_AFTER_MS wait (a runner that stops taking calls during the hold starts it from then). A call kept because its runner
@@ -1099,7 +1251,7 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * quota-held, not claiming; not a missing model or a login refresh) toward their cool-off (noteDrops), so a runner that keeps
  * giving calls back stops being bound new ones.
  */
-export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots", holdMs = 0): GiveBack {
+export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots", holdMs = 0, restricted = false): GiveBack {
   // `since`: when the runner's inability began that the GIVE_BACK_AFTER_MS wait counts from; `ended`: the end of the last hold the
   // call was kept for, until the runner takes calls again; `kept`: that end while the last check kept the call.
   // `allFull` and `last`: whether every look found the login full (a slot lane's slots all in use or at its Max calls at once), and
@@ -1107,11 +1259,14 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
   // `callId` and `roomSeen`: the watched call, and whether a look of this check or of an earlier run on it (its `room_seen_at`)
   // found the login not full.
   let since: number | null = null, checked = -Infinity, why: RunnerWhy | null = null, fault: CoolRunner[] = [], until: number | null = null, ended: number | null = null, kept: number | null = null;
-  let allFull = true, last: RunnerWhy | "ok" | null = null, callId: number | null = null, roomSeen = false;
+  let allFull = true, last: RunnerWhy | "ok" | null = null, callId: number | null = null, roomSeen = false, refusedToken: number | null = null;
   const look = async (nowMs: number) => {
     checked = nowMs;
-    const [snapshot, accepted] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db)]));
-    const st = loginState({ snapshot, accepted, pending: new Map(), interactivePending: new Map(), now: nowMs }, login, repo, [tier], lane === "interactive" ? "interactive" : "slots");
+    const [snapshot, accepted, cap] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db), restricted ? setting(db, RESTRICTED_CAP_KEY) : Promise.resolve(undefined)]));
+    // A restricted review's turn waits for its starter's restricted Task Runner (restrictedView), the only runner that takes it, under
+    // the same cap as the router and the claim read (restricted_runner_max_calls).
+    const seen: RouteView = { snapshot, accepted, pending: new Map(), interactivePending: new Map(), now: nowMs, ...(restricted && { restrictedCap: SETTINGS.restrictedRunnerMaxCalls.read(cap) }) };
+    const st = loginState(restricted ? restrictedView(seen, login) : seen, login, repo, [tier], lane === "interactive" ? "interactive" : "slots");
     const slotsFull = !st.ok && full(st.why);
     const fullNow = slotsFull && lane !== "own";
     allFull = allFull && fullNow;
@@ -1123,7 +1278,7 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
     last = st.ok || (slotsFull && lane === "own") ? "ok" : st.why;
     why = st.ok || full(st.why) ? null : st.why;
     fault = !st.ok && st.fault ? st.fault : [];
-    until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs, { tier, accepted, workspace: true }) : null;
+    until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs, { tier, accepted, workspace: true, refusedToken }) : null;
     if (why === null) { since = null; ended = null; }
   };
   return Object.assign(async (nowMs: number, queuedMs = 0) => {
@@ -1148,9 +1303,10 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
     login,
     look,
     full: () => checked !== -Infinity && allFull && !roomSeen,
-    watch: (id: number, roomSeenAt: number | null) => {
+    watch: (id: number, roomSeenAt: number | null, refused: number | null) => {
       roomSeen = (id === callId && roomSeen) || roomSeenAt !== null;
       callId = id;
+      if (refused !== refusedToken) { refusedToken = refused; checked = -Infinity; }
     },
     state: () => last,
     holding: () => kept !== null,
@@ -1177,9 +1333,10 @@ const WHY_WORDS: Partial<Record<RunnerWhy, string>> = { offline: "offline", "not
 /**
  * giveBackCheck's check, given the time and the call's time in the queue so far; `unable`: the bound runner could not take the
  * call at the last look (or none was made yet), so the wait may end in a give-back; `holding`: the last check kept the call for
- * the known end of its runner's login refresh or usage hold (heldUntil: of the login's claude runners that offer the turn's tier), so the wait ends in no give-back before that end; `holdEnd`:
- * that end, else null; `look`: looks now, whatever the time since the last look; `watch`: names the call the check watches and
- * its stored `room_seen_at` (QueuedWait.roomSeenAt), before the poll's looks; `full`: every look of the call's whole wait found
+ * the known end of its runner's login refresh or usage hold (heldUntil: of the login's claude runners recent enough for workspaces
+ * that offer the turn's tier and did not decline the call), so the wait ends in no give-back before that end; `holdEnd`:
+ * that end, else null; `look`: looks now, whatever the time since the last look; `watch`: names the call the check watches,
+ * its stored `room_seen_at` (QueuedWait.roomSeenAt) and its `refused_token` (QueuedWait.refusedToken), before the poll's looks; `full`: every look of the call's whole wait found
  * the bound runner full (busy or at its Max calls at once; never for the own lane), those of runs that parked on the call
  * included through its `room_seen_at`, so a call still queued at the caller's wait limit goes back without counting toward a
  * cool-off; `state`: the login's state at the last
@@ -1187,6 +1344,6 @@ const WHY_WORDS: Partial<Record<RunnerWhy, string>> = { offline: "offline", "not
  * `gaveBack`: records the give-back of the withdrawn call.
  */
 export type GiveBack = ((nowMs: number, queuedMs?: number) => Promise<string | null>) & {
-  login: string; look: (nowMs: number) => Promise<void>; watch: (callId: number, roomSeenAt: number | null) => void; full: () => boolean; state: () => RunnerWhy | "ok" | null; unable: () => boolean; holding: () => boolean; holdEnd: () => number | null;
+  login: string; look: (nowMs: number) => Promise<void>; watch: (callId: number, roomSeenAt: number | null, refusedToken: number | null) => void; full: () => boolean; state: () => RunnerWhy | "ok" | null; unable: () => boolean; holding: () => boolean; holdEnd: () => number | null;
   gaveBack: (callId: number, nowMs: number) => Promise<void>;
 };

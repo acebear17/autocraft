@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { retryRows } from "../../db/rows.ts";
 
 /** How long a kept unsure Jev answer is reused before it is dropped and Jev is asked again. */
 export const JEV_UNSURE_KEEP_MS = 30 * 24 * 3600_000;
@@ -19,19 +20,19 @@ export async function loadUnsure(db: Db, promptId: string, refs: string[]): Prom
   return out;
 }
 
-/** Upserts `keep` and deletes `drop` in one `db.write`. */
+/**
+ * Upserts `keep` and deletes `drop`: one write of row locks only (an upsert of values computed here and a delete by key), sent in one
+ * round trip on Postgres. Inside an open write transaction it joins it.
+ */
 export async function saveUnsure(db: Db, o: { promptId: string; keep: { ref: string; hash: string; answer: string; at: string }[]; drop: string[] }): Promise<void> {
   if (o.keep.length === 0 && o.drop.length === 0) return;
   const q = queryDb(db);
-  await db.write(async () => {
-    for (const part of kx.batches(o.keep)) {
-      await q.run(q.k.insertInto("main.jev_unsure").values(part.map((r) => ({ prompt_id: o.promptId, ref: r.ref, input_hash: r.hash, answer: r.answer, at: r.at })))
-        .onConflict((oc) => oc.columns(["prompt_id", "ref"]).doUpdateSet(kx.excluded(["input_hash", "answer", "at"]))));
-    }
-    for (const part of kx.chunks(o.drop)) {
-      await q.run(q.k.deleteFrom("main.jev_unsure").where("prompt_id", "=", o.promptId).where(kx.inList(db, "ref", part)));
-    }
-  });
+  const stmts = [
+    ...kx.batches(o.keep).map((part) => q.k.insertInto("main.jev_unsure").values(part.map((r) => ({ prompt_id: o.promptId, ref: r.ref, input_hash: r.hash, answer: r.answer, at: r.at })))
+      .onConflict((oc) => oc.columns(["prompt_id", "ref"]).doUpdateSet(kx.excluded(["input_hash", "answer", "at"])))),
+    ...kx.chunks(o.drop).map((part) => q.k.deleteFrom("main.jev_unsure").where("prompt_id", "=", o.promptId).where(kx.inList(db, "ref", part))),
+  ];
+  await retryRows(db, () => q.batch(stmts, { rows: true }));
 }
 
 /**

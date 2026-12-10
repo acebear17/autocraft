@@ -47,6 +47,52 @@ test("a meter counts its own context's statements, rows and effects; an inner me
   }
 });
 
+test("a meter counts by call site: the sites add up to its totals, a loader counts under its label, a text sent twice from one place is one site, and an inner meter's sites reach the outer one", async () => {
+  const tdb = await testDatabase(SCHEMA);
+  try {
+    const db = queryDb(await tdb.open());
+    const k = db.k as unknown as Kysely<T>;
+    await db.run(k.insertInto("t").values([{ id: 1, v: "a" }, { id: 2, v: "b" }]));
+    const readOne = () => db.all(k.selectFrom("t").selectAll().where("id", "=", 1));
+    // Named, so the write's own site is told apart from the sites of the statements in it.
+    const writeOne = async () => {
+      await db.write(async () => {
+        await db.run(k.updateTable("t").set({ v: "c" }).where("id", "=", 1));
+      });
+    };
+    const { value: inner, stats } = await db.meter(async () => {
+      await readOne();
+      await readOne();
+      await db.together(() => Promise.all([
+        db.all(k.selectFrom("t").select("id"), { label: "meter-a" }),
+        db.all(k.selectFrom("t").select("v").where("id", "=", 2), { label: "meter-b" }),
+      ]));
+      const inner = await db.meter(async () => {
+        await db.prepare("SELECT 1 AS x").get();
+      });
+      await writeOne();
+      return inner.stats;
+    });
+    const sites = [...stats.sites.values()];
+    const sum = (f: (s: (typeof sites)[number]) => number) => sites.reduce((n, s) => n + f(s), 0);
+    assert.equal(sum((s) => s.statements), stats.statements, "the sites' statements add up to the meter's");
+    assert.equal(sum((s) => s.rows), stats.rows);
+    assert.equal(sum((s) => s.roundTrips), stats.roundTrips);
+    assert.ok(stats.sites.get("meter-a")?.statements === 1 && stats.sites.get("meter-b")?.statements === 1, "a labelled loader counts under its label");
+    const twice = [...stats.sites].find(([, s]) => s.statements === 2);
+    assert.ok(twice, `the same text from one place is one site: ${[...stats.sites.keys()].join(" | ")}`);
+    assert.match(twice[0], /^\S.*\(test\/handle-meter\.test\.ts:\d+:\d+\)$/, "a site is the calling code, with its path from the checkout");
+    for (const [key, s] of inner.sites) assert.ok((stats.sites.get(key)?.statements ?? 0) >= s.statements, `the inner meter's site ${key} reached the outer one`);
+    if (db.dialect === "postgres") {
+      assert.ok([...stats.sites.keys()].some((key) => key.includes("meter-a") && key.includes(" + ")), "a fused wave's round trip counts under its members' sites");
+      const written = [...stats.sites].find(([key]) => key.startsWith("writeOne (test/handle-meter.test.ts:"));
+      assert.ok((written?.[1].roundTrips ?? 0) >= 2, `a write's BEGIN and COMMIT count under its site: ${[...stats.sites.keys()].join(" | ")}`);
+    }
+  } finally {
+    await tdb.close();
+  }
+});
+
 test("expectFlat fails a unit that reads per item and passes a set-based one, allowing statements per effect", async () => {
   const unit = (style: "per-item" | "set" | "set with writes") => async (size: number) => {
     const tdb = await testDatabase(SCHEMA);

@@ -60,7 +60,10 @@ export class SqliteAdapter {
     const t0 = performance.now();
     const r = f();
     const ms = performance.now() - t0;
-    if (m) m.ms += ms;
+    if (m) {
+      m.ms += ms;
+      this.#ctx.meterSite(text)!.ms += ms;
+    }
     if (!observed) return r;
     const [rows, bytes] = count(r);
     this.#ctx.emit({ kind: "query", sql: text, rows, bytes, ms, site: this.#ctx.sites() ? (this.#ctx.site() ?? callSite(siteError())) : "" });

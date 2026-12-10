@@ -6,21 +6,27 @@ import { queryDb } from "../../db/query-db.ts";
 /** Flow rows and finished requests are kept this long, so a result page reloaded later still answers. */
 const KEEP_MS = 24 * 3_600_000;
 
-/** Waiting for a callback (discord, github), or the outcome once GitHub proved the login. */
-export type VerifyStep = "discord" | "github" | "requested" | "no-merge" | "unchecked";
+/**
+ * Waiting for a callback (discord, github), or the outcome once GitHub proved the login: of the contributor role (requested, no-merge,
+ * unchecked), or of a restricted Task Runner's posting authorization (authorized, not-runner: no restricted Task Runner of that
+ * Discord account and GitHub login, so nothing was kept).
+ */
+export type VerifyStep = "discord" | "github" | "requested" | "no-merge" | "unchecked" | "authorized" | "not-runner";
+/** `purpose`: `runner` for a restricted Task Runner's posting authorization (/verify/runner); null for the contributor role. */
 export type VerifyFlow = {
-  flowHash: string; step: VerifyStep; userSealed: string | null; login: string | null; grantId: string | null; expiresAt: string;
+  flowHash: string; step: VerifyStep; userSealed: string | null; login: string | null; grantId: string | null; expiresAt: string; purpose: "runner" | null;
 };
 export type RoleGrant = { id: string; userSealed: string; login: string; requestedAt: string; result: string | null; doneAt: string | null };
 
-type FlowRow = { flow_hash: string; step: string; user_sealed: string | null; login: string | null; grant_id: string | null; expires_at: string };
+type FlowRow = { flow_hash: string; step: string; user_sealed: string | null; login: string | null; grant_id: string | null; expires_at: string; purpose: string | null };
 const flowOf = (r: FlowRow): VerifyFlow => ({
   flowHash: r.flow_hash, step: r.step as VerifyFlow["step"], userSealed: r.user_sealed, login: r.login, grantId: r.grant_id, expiresAt: r.expires_at,
+  purpose: r.purpose === "runner" ? "runner" : null,
 });
-const FLOW_COLS = ["flow_hash", "step", "user_sealed", "login", "grant_id", "expires_at"] as const;
+const FLOW_COLS = ["flow_hash", "step", "user_sealed", "login", "grant_id", "expires_at", "purpose"] as const;
 
 /** Starts a flow waiting for the Discord callback, also deleting old flows and finished requests; one `db.write`. */
-export async function startVerifyFlow(db: Db, row: { flowHash: string; stateHash: string; expiresAt: string }, now: string): Promise<void> {
+export async function startVerifyFlow(db: Db, row: { flowHash: string; stateHash: string; expiresAt: string; purpose?: "runner" }, now: string): Promise<void> {
   const q = queryDb(db);
   const old = new Date(Date.parse(now) - KEEP_MS).toISOString();
   await db.write(async () => {
@@ -29,7 +35,7 @@ export async function startVerifyFlow(db: Db, row: { flowHash: string; stateHash
       eb.and([eb("step", "in", ["discord", "github"]), eb("expires_at", "<", now)]),
     ])));
     await q.run(q.k.deleteFrom("main.discord_role_grants").where("result", "is not", null).where("done_at", "<", old));
-    await q.run(q.k.insertInto("main.discord_verify_flows").values({ flow_hash: row.flowHash, step: "discord", state_hash: row.stateHash, expires_at: row.expiresAt }));
+    await q.run(q.k.insertInto("main.discord_verify_flows").values({ flow_hash: row.flowHash, step: "discord", state_hash: row.stateHash, expires_at: row.expiresAt, purpose: row.purpose ?? null }));
   });
 }
 
@@ -55,7 +61,7 @@ export async function verifyFlowToGithub(db: Db, flowHash: string, f: { userSeal
 }
 
 /** Ends a flow with the login GitHub proved and its outcome, inserting the role request when there is one; one `db.write`. */
-export async function finishVerifyFlow(db: Db, flowHash: string, f: { login: string; step: "requested" | "no-merge" | "unchecked"; grant: { id: string; userSealed: string; userHash: string } | null }, now: string): Promise<void> {
+export async function finishVerifyFlow(db: Db, flowHash: string, f: { login: string; step: "requested" | "no-merge" | "unchecked" | "authorized" | "not-runner"; grant: { id: string; userSealed: string; userHash: string } | null }, now: string): Promise<void> {
   const q = queryDb(db);
   await db.write(async () => {
     if (f.grant) await q.run(q.k.insertInto("main.discord_role_grants").values({ id: f.grant.id, user_sealed: f.grant.userSealed, user_hash: f.grant.userHash, login: f.login, requested_at: now }));

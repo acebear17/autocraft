@@ -43,17 +43,22 @@ export async function insertSession(db: Db, s: Omit<ItemSession, "id" | "state" 
 }
 
 /** Moves a live session on; false when it was not live. 1 statement. */
-export async function updateSession(db: Db, id: number, patch: { workspaceId?: string | null; head?: string | null; lastCallId?: string | null; addTurns?: number; addCost?: number }): Promise<boolean> {
+export async function updateSession(db: Db, id: number, patch: SessionPatch): Promise<boolean> {
   const q = queryDb(db);
-  const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.item_sessions").set((eb) => ({
-    ...(patch.workspaceId !== undefined && { workspace_id: patch.workspaceId }),
-    ...(patch.head !== undefined && { head: patch.head }),
-    ...(patch.lastCallId !== undefined && { last_call_id: patch.lastCallId }),
-    turns: eb("turns", "+", patch.addTurns ?? 0),
-    cost: eb("cost", "+", patch.addCost ?? 0),
-  })).where("id", "=", id).where("state", "=", "live").returning("id"))));
+  const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(sessionUpdate(db, id, patch).returning("id"))));
   return !!r;
 }
+
+type SessionPatch = { workspaceId?: string | null; head?: string | null; lastCallId?: string | null; addTurns?: number; addCost?: number };
+
+/** The statement of updateSession. */
+const sessionUpdate = (db: Db, id: number, patch: SessionPatch) => queryDb(db).k.updateTable("main.item_sessions").set((eb) => ({
+  ...(patch.workspaceId !== undefined && { workspace_id: patch.workspaceId }),
+  ...(patch.head !== undefined && { head: patch.head }),
+  ...(patch.lastCallId !== undefined && { last_call_id: patch.lastCallId }),
+  turns: eb("turns", "+", patch.addTurns ?? 0),
+  cost: eb("cost", "+", patch.addCost ?? 0),
+})).where("id", "=", id).where("state", "=", "live");
 
 /**
  * Ends a live session once: the workspace the ended row held (which a workspace request may have set after the caller read
@@ -68,10 +73,12 @@ export async function endSessionRow(db: Db, id: number, at: string): Promise<{ w
 
 /** The item's sessions, oldest first. 1 statement. */
 export async function sessionsOf(db: Db, item: ItemKey): Promise<ItemSession[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.item_sessions").selectAll().where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id"));
-  return rows.map(sessionOf);
+  return sessionRowsOf(await queryDb(db).all(sessionsQuery(db, item)));
 }
+
+/** The query of sessionsOf, for a statement that reads it beside its own; sessionRowsOf maps its rows. */
+export const sessionsQuery = (db: Db, item: ItemKey) => queryDb(db).k.selectFrom("main.item_sessions").select(kx.cols("item_sessions"))
+  .where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id");
 
 /** Every live session, for the sweep that ends those of closed or merged items. 1 statement. */
 export async function liveSessions(db: Db): Promise<ItemSession[]> {
@@ -94,12 +101,33 @@ export async function bindTaskSession(db: Db, taskId: number, sessionId: number)
  * `from` names `to` instead, the call that ran. `firstCallId`: a call that may be the run's first but is not its call to resume
  * (a review pass's), noted in first_call_id only, never in call_id. 1 statement.
  */
-export async function noteRun(db: Db, runId: number, p: { callId?: string | null; firstCallId?: string; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number; fellBack?: { from: string; to: string } }): Promise<void> {
-  if (p.callId === undefined && p.firstCallId === undefined && p.workspaceId === undefined && p.requestedWorkspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts && !p.fellBack) return;
+export async function noteRun(db: Db, runId: number, p: RunNote): Promise<void> {
+  const stmt = runNote(db, runId, p);
+  if (!stmt) return;
   const q = queryDb(db);
+  await retryRows(db, () => atomically(db, 1, async () => await q.run(stmt)));
+}
+
+/**
+ * noteRun while the run's task still runs: false, noting nothing, when the task no longer runs or the run has ended. The check
+ * and the note are one statement.
+ */
+export async function noteRunIfRunning(db: Db, runId: number, p: RunNote): Promise<boolean> {
+  const stmt = runNote(db, runId, p);
+  if (!stmt) return false;
+  const q = queryDb(db);
+  const guarded = stmt.where((eb) => eb(eb.selectFrom("main.tasks").select("state").whereRef("main.tasks.id", "=", "main.task_runs.task_id"), "=", "running")).returning("id");
+  return !!(await retryRows(db, () => atomically(db, 1, async () => await q.get(guarded))));
+}
+
+type RunNote = { callId?: string | null; firstCallId?: string; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number; fellBack?: { from: string; to: string } };
+
+/** The statement of noteRun; null when `p` notes nothing. */
+function runNote(db: Db, runId: number, p: RunNote) {
+  if (p.callId === undefined && p.firstCallId === undefined && p.workspaceId === undefined && p.requestedWorkspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts && !p.fellBack) return null;
   const fellBack = p.fellBack;
   const firstCallId = p.callId == null && !fellBack ? p.firstCallId : undefined;
-  await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set((eb) => ({
+  return queryDb(db).k.updateTable("main.task_runs").set((eb) => ({
     ...(p.callId !== undefined && { call_id: p.callId }),
     ...(p.callId != null && !fellBack && { first_call_id: eb.fn.coalesce("first_call_id", eb.val(p.callId)) }),
     ...(firstCallId !== undefined && { first_call_id: eb.fn.coalesce("first_call_id", eb.val(firstCallId)) }),
@@ -110,7 +138,17 @@ export async function noteRun(db: Db, runId: number, p: { callId?: string | null
     ...(p.addCost && { cost: eb("cost", "+", p.addCost) }),
     ...(p.addCostUnreported && { cost_unreported: eb("cost_unreported", "+", p.addCostUnreported) }),
     ...(p.addLoginCuts && { login_cuts: eb("login_cuts", "+", p.addLoginCuts) }),
-  })).where("id", "=", runId).where("ended_at", "is", null))));
+  })).where("id", "=", runId).where("ended_at", "is", null);
+}
+
+/**
+ * A session turn's bookkeeping in one write: updateSession's `session` patch of live session `sessionId` and noteRun's `run`
+ * note of live run `runId`. On Postgres one round trip (a batch, BEGIN and COMMIT with it); SQLite runs them in one transaction.
+ */
+export async function recordTurn(db: Db, o: { sessionId: number; session: SessionPatch; runId: number; run: RunNote }): Promise<void> {
+  const q = queryDb(db);
+  const note = runNote(db, o.runId, o.run);
+  await retryRows(db, () => q.batch([sessionUpdate(db, o.sessionId, o.session), ...(note ? [note] : [])], { rows: true }));
 }
 
 /**
@@ -123,10 +161,15 @@ export async function takeOverRun(db: Db, runId: number, max: number): Promise<b
     .where("id", "=", runId).where("ended_at", "is", null).where("job_ends", "<", max).returning("id")))));
 }
 
+/** The query of loadPassRecord or loadSteerRecord, for a statement that reads it beside its own; runRecordOf maps its row. */
+export const runRecordQuery = (db: Db, runId: number, record: "pass_record" | "steer_record") => queryDb(db).k.selectFrom("main.task_runs").select(record).where("id", "=", runId);
+
+/** A run's record as loadPassRecord or loadSteerRecord gives it, from runRecordQuery's row (none: the run is gone). Pure. */
+export const runRecordOf = <T extends PassRecord | ReviewSteer>(r: Raw | undefined, record: "pass_record" | "steer_record"): T | null => parse<T>(r?.[record]);
+
 /** A run's passes record (task_runs.pass_record), null when it has none. 1 statement. */
 export async function loadPassRecord(db: Db, runId: number): Promise<PassRecord | null> {
-  const q = queryDb(db);
-  return parse<PassRecord>((await q.get(q.k.selectFrom("main.task_runs").select("pass_record").where("id", "=", runId)))?.pass_record);
+  return runRecordOf<PassRecord>(await queryDb(db).get(runRecordQuery(db, runId, "pass_record")), "pass_record");
 }
 
 /** Replaces a live run's passes record (null clears it). 1 statement. */
@@ -137,8 +180,7 @@ export async function savePassRecord(db: Db, runId: number, record: PassRecord |
 
 /** A review run's steer record (task_runs.steer_record), null when it has none. 1 statement. */
 export async function loadSteerRecord(db: Db, runId: number): Promise<ReviewSteer | null> {
-  const q = queryDb(db);
-  return parse<ReviewSteer>((await q.get(q.k.selectFrom("main.task_runs").select("steer_record").where("id", "=", runId)))?.steer_record);
+  return runRecordOf<ReviewSteer>(await queryDb(db).get(runRecordQuery(db, runId, "steer_record")), "steer_record");
 }
 
 /** Replaces a live run's steer record; false when the run has ended. 1 statement. */
@@ -181,13 +223,30 @@ export type EarlierTask = { id: number; kind: TaskKind; outcome: Outcome | null;
 
 /** The ended tasks of a session other than `exceptTask`, oldest first. 1 statement. */
 export async function earlierTasks(db: Db, sessionId: number, exceptTask: number): Promise<EarlierTask[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.tasks").select(["id", "kind", "outcome", "result", "pushed_head"])
-    .where("session_id", "=", sessionId).where("id", "<>", exceptTask).where("state", "=", "done").orderBy("id"));
-  return rows.map((r: Raw) => ({
-    id: Number(r.id), kind: r.kind as TaskKind, outcome: (r.outcome ?? null) as Outcome | null,
-    summary: parse<TaskResult>(r.result)?.summary ?? null, pushedHead: str(r.pushed_head),
-  }));
+  return earlierTasksOf(await queryDb(db).all(earlierTasksQuery(db, { sessionId }, exceptTask))).get(sessionId) ?? [];
+}
+
+/**
+ * The query of earlierTasks, for a statement that reads it beside its own: the ended tasks other than `exceptTask` of session
+ * `sessionId`, or of every live session of `item`; earlierTasksOf maps its rows.
+ */
+export const earlierTasksQuery = (db: Db, of: { sessionId: number } | { item: ItemKey }, exceptTask: number) => {
+  const k = queryDb(db).k;
+  const sel = k.selectFrom("main.tasks").select(["id", "kind", "outcome", "result", "pushed_head", "session_id"]);
+  const inSessions = "sessionId" in of ? sel.where("session_id", "=", of.sessionId)
+    : sel.where("session_id", "in", k.selectFrom("main.item_sessions").select("id").where("repo", "=", of.item.repo).where("number", "=", of.item.number).where("state", "=", "live"));
+  return inSessions.where("id", "<>", exceptTask).where("state", "=", "done").orderBy("id");
+};
+
+/** earlierTasksQuery's rows by session, oldest first. Pure. */
+export function earlierTasksOf(rows: readonly Raw[]): Map<number, EarlierTask[]> {
+  const out = new Map<number, EarlierTask[]>();
+  for (const r of rows) {
+    const t: EarlierTask = { id: Number(r.id), kind: r.kind as TaskKind, outcome: (r.outcome ?? null) as Outcome | null, summary: parse<TaskResult>(r.result)?.summary ?? null, pushedHead: str(r.pushed_head) };
+    const sid = Number(r.session_id);
+    (out.get(sid) ?? out.set(sid, []).get(sid)!).push(t);
+  }
+  return out;
 }
 
 /**
@@ -198,9 +257,14 @@ export type EarlierTry = { try: number; outcome: Outcome | null; stopped?: true;
 
 /** The outcome and progress-stop ends of a task's runs before `beforeTry`, oldest first (infra ends are no tries and are left out). 1 statement. */
 export async function earlierTries(db: Db, taskId: number, beforeTry: number): Promise<EarlierTry[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.task_runs").select(["try", "end_kind", "layer", "outcome", "error"])
-    .where("task_id", "=", taskId).where("try", "<", beforeTry)
-    .where((eb) => eb.or([eb("end_kind", "=", "outcome"), eb.and([eb("end_kind", "=", "infra"), eb("layer", "in", [...STOPPED_LAYERS])])])).orderBy("id"));
-  return rows.map((r: Raw) => ({ try: Number(r.try), outcome: (r.outcome ?? null) as Outcome | null, ...(r.end_kind === "infra" && { stopped: true as const }), error: str(r.error) }));
+  return earlierTriesOf(await queryDb(db).all(earlierTriesQuery(db, taskId, beforeTry)));
 }
+
+/** The query of earlierTries, for a statement that reads it beside its own; earlierTriesOf maps its rows. */
+export const earlierTriesQuery = (db: Db, taskId: number, beforeTry: number) => queryDb(db).k.selectFrom("main.task_runs").select(["try", "end_kind", "layer", "outcome", "error"])
+  .where("task_id", "=", taskId).where("try", "<", beforeTry)
+  .where((eb) => eb.or([eb("end_kind", "=", "outcome"), eb.and([eb("end_kind", "=", "infra"), eb("layer", "in", [...STOPPED_LAYERS])])])).orderBy("id");
+
+/** earlierTriesQuery's rows as earlierTries gives them. Pure. */
+export const earlierTriesOf = (rows: readonly Raw[]): EarlierTry[] =>
+  rows.map((r) => ({ try: Number(r.try), outcome: (r.outcome ?? null) as Outcome | null, ...(r.end_kind === "infra" && { stopped: true as const }), error: str(r.error) }));

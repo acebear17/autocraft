@@ -8,7 +8,7 @@ export const CREATE_PUBLIC_THREADS = 1n << 35n;
 export const SEND_MESSAGES_IN_THREADS = 1n << 38n;
 
 export type Overwrite = { id: string; type: number | string; allow?: string; deny?: string };
-export type Role = { id: string; permissions?: string };
+export type Role = { id: string; permissions?: string; name?: string; position?: number };
 
 const big = (v: string | undefined): bigint => { try { return BigInt(v ?? "0"); } catch { return 0n; } };
 

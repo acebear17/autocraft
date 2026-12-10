@@ -18,12 +18,31 @@ export type LayerSeen = { healthy: boolean; at: string; since?: string };
  * versions (codeVersion) that released them, newest last, so a version released once never releases again, also when two
  * versions run side by side during a rollout or a rollback returns to an older one.
  */
-export type CoreHealth = { releasedAt?: string; releasedFor: string[]; layers: Partial<Record<InfraLayer, LayerSeen>>; /** Each new code version's first run, oldest first: the deploys the self-evaluation's grooming reads. */ releases: Release[] };
+export type CoreHealth = {
+  releasedAt?: string; releasedFor: string[]; layers: Partial<Record<InfraLayer, LayerSeen>>; /** Each new code version's first run, oldest first: the deploys the self-evaluation's grooming reads. */ releases: Release[];
+  /** The code version item steps run, and since when: a new version, or a return to an older one (a rollback). */
+  running?: Release;
+};
 /** When code `version` first ran. */
 export type Release = { version: string; at: string };
 
 /** Released versions (and their release times) kept. */
 const VERSIONS_KEPT = 50;
+/**
+ * The least time the running version is kept before a switch to another one counts. During a rollout the old and the new
+ * version run side by side and take turns: each turn is not a new version.
+ */
+const RUNNING_SWITCH_MS = 10 * 60_000;
+
+/** When the code item steps run last changed (ms): new code or a rollback; null when none was recorded. Only failures before it may be fixed by it. */
+export function codeChangedAt(h: CoreHealth): number | null {
+  const t = Math.max(h.releasedAt ? Date.parse(h.releasedAt) : -Infinity, h.running ? Date.parse(h.running.at) : -Infinity);
+  return Number.isFinite(t) ? t : null;
+}
+
+/** Whether `version` running at `at` is a switch of the running version to record (RUNNING_SWITCH_MS). */
+const switches = (h: CoreHealth, version: string, at: string): boolean =>
+  !!h.running && h.running.version !== version && Date.parse(at) - Date.parse(h.running.at) >= RUNNING_SWITCH_MS;
 
 export async function loadCoreHealth(db: Db): Promise<CoreHealth> {
   return coreHealthOf((await freshConfig(db, [SETTINGS.coreHealth.name])).coreHealth);
@@ -38,6 +57,7 @@ export function coreHealthOf(raw: string | null): CoreHealth {
       releasedFor: Array.isArray(v.releasedFor) ? v.releasedFor.filter((x): x is string => typeof x === "string") : typeof v.releasedFor === "string" ? [v.releasedFor] : [],
       layers: v.layers && typeof v.layers === "object" ? v.layers : {},
       releases: releasesOf((v as { releases?: unknown }).releases),
+      ...((): { running?: Release } => { const r = releasesOf([(v as { running?: unknown }).running]); return r.length ? { running: r[0]! } : {}; })(),
     };
   } catch {
     return { releasedFor: [], layers: {}, releases: [] };
@@ -70,18 +90,23 @@ export async function harnessHealthy(db: Db): Promise<boolean> {
 /**
  * New code may fix what faulted: the first item step that runs code `version` releases the faults recorded so far (they stay
  * listed on health). True when it released them; false when this version had released them before (another process of
- * the same deploy, a restart of the same code, the old version still running beside the new one, or a rollback).
+ * the same deploy, a restart of the same code, the old version still running beside the new one, or a rollback). A rollback
+ * releases no faults, but it is recorded as the running version (`running`), which ends the waits of failed jobs on new code.
  */
 export async function releaseFaults(db: Db, version: string, at: string): Promise<boolean> {
-  return await change(db, (h) => (h.releasedFor.includes(version) ? { next: null, out: false } : {
-    next: { ...h, releasedAt: at, releasedFor: [...h.releasedFor, version].slice(-VERSIONS_KEPT), releases: [...h.releases, { version, at }].slice(-VERSIONS_KEPT) },
-    out: true,
-  }));
+  return await change(db, (h) => {
+    if (h.releasedFor.includes(version)) return { next: switches(h, version, at) ? { ...h, running: { version, at } } : null, out: false };
+    return {
+      next: { ...h, releasedAt: at, releasedFor: [...h.releasedFor, version].slice(-VERSIONS_KEPT), releases: [...h.releases, { version, at }].slice(-VERSIONS_KEPT), running: { version, at } },
+      out: true,
+    };
+  });
 }
 
-/** Whether code `version` released AutoCraft's own faults before. */
-export async function released(db: Db, version: string): Promise<boolean> {
-  return (await loadCoreHealth(db)).releasedFor.includes(version);
+/** Whether code `version` released AutoCraft's own faults before, and is recorded as running when it runs at `at` (releaseFaults has nothing to write). */
+export async function released(db: Db, version: string, at: string = new Date().toISOString()): Promise<boolean> {
+  const h = await loadCoreHealth(db);
+  return h.releasedFor.includes(version) && !switches(h, version, at);
 }
 
 /** A layer's stored health: what its check found last; a layer never checked is healthy. */

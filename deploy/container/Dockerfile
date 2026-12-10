@@ -5,13 +5,17 @@
 # backup | any `autocraft` subcommand).
 #
 # Build from the repository root:  docker build -f deploy/container/Dockerfile -t autocraft .
-# (add --build-arg PREVIOUS_IMAGE=no-previous-image without access to the published image, see PREVIOUS_IMAGE)
+# (add --build-arg PREVIOUS_IMAGE=no-previous-image without access to the published image, see PREVIOUS_IMAGE;
+# --build-arg BRANDING=neutral builds a dashboard without the ArtCraft marks, see BRANDING)
 #
 # Bases are Docker Hardened Images for Node 26 on Debian 13. The dev variant is
 # the toolchain (bash, apt, npm) and only ever appears in the build stages; the
 # production stage is the runtime variant, which ships nothing but Node and has no
 # shell to install anything with. That is why everything the process needs is
 # assembled in a rootfs by the `tools` stage and copied in as files.
+# `build-push.sh --standalone` swaps both for the publicly pullable Node 26 images
+# on Debian 13 (docker.io/library/node, trixie and trixie-slim), which need no
+# registry login; the same rootfs is copied over the slim runtime base.
 ARG NODE_DEV_IMAGE=dhi.io/node:26-debian-dev@sha256:5101bfdf585a219118dbd5c3ed6554d778e95ff1b9d83aad6da1ebb87f26e3fc
 ARG NODE_RUNTIME_IMAGE=dhi.io/node:26@sha256:de8059011a5c409edeb514882b1f7093b8f0610bb3ca582c5470cec9106f6056
 # The last published image of this one, whose dashboard assets the new image
@@ -42,11 +46,19 @@ COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm-store \
     pnpm install --frozen-lockfile --ignore-scripts --store-dir /pnpm-store \
  && pnpm rebuild esbuild
+# The dashboard's branding (src/dash/branding.ts): artcraft, the ArtCraft mark, or
+# neutral, the AutoCraft mark and no ArtCraft file. Declared after the install, so
+# the install layer is the same for both.
+ARG BRANDING=artcraft
 # src/ and docs/ are read by the web build too (shared API types, About page text).
 COPY src /app/src
 COPY docs /app/docs
+COPY scripts/web-branding.ts /app/scripts/web-branding.ts
 COPY web ./
-RUN pnpm exec vite build --outDir dist --emptyOutDir
+# scripts/web-branding.ts applies the branding, records it in dist/branding.json
+# and fails the build when the package does not match it.
+RUN VITE_BRANDING="$BRANDING" pnpm exec vite build --outDir dist --emptyOutDir \
+ && VITE_BRANDING="$BRANDING" node /app/scripts/web-branding.ts dist
 
 ################################################################################
 # The new bundle plus the hashed asset files the previous image served, those of
@@ -54,7 +66,8 @@ RUN pnpm exec vite build --outDir dist --emptyOutDir
 # dates in web/assets-manifest.json). With replicas rolling over and tabs left
 # open across deploys, a page of one build asks any pod for its chunks, so every
 # pod serves the chunks of every recent build. Only files under dist/assets/ are
-# carried; index.html is always the new build's.
+# carried; index.html is always the new build's. Files carry only from a previous
+# image of the same branding (dist/branding.json; none counts as artcraft).
 FROM ${NODE_DEV_IMAGE} AS no-previous-image
 FROM ${PREVIOUS_IMAGE} AS previous
 FROM ${NODE_DEV_IMAGE} AS web-assets
@@ -141,8 +154,13 @@ RUN set -eux; \
 # these installs fetch is an exact version (pnpm has no dependencies; the Claude CLI's
 # platform packages are pinned to its own version), and the registry never replaces
 # a published version. The Claude CLI's install script places its platform binary.
-RUN npm install -g --prefix /rootfs/usr/local pnpm@11.28.10 @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} \
- && npm cache clean --force
+# An empty CLAUDE_CODE_VERSION leaves the Claude CLI out (build-push.sh --standalone):
+# the service then runs no sandboxed local Claude call and model calls go to Task Runners.
+RUN set -eu; \
+    clis="pnpm@11.28.10"; \
+    if [ -n "$CLAUDE_CODE_VERSION" ]; then clis="$clis @anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"; fi; \
+    npm install -g --prefix /rootfs/usr/local $clis; \
+    npm cache clean --force
 
 # GitHub CLI (sync and the pipeline's GitHub calls use it; authenticate with GH_TOKEN), pinned by checksum.
 RUN --mount=type=tmpfs,target=/tmp \

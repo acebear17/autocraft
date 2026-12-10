@@ -52,6 +52,8 @@ import type { Db } from "../../db/index.ts";
 export type ApiOptions = {
   // Embeds search queries and items without a stored vector; default: the local model, loaded on first use.
   embedder?: Embedder;
+  // The in-memory item vectors semantic search ranks; the MCP connector shares it. Default: a new index over `embedder`.
+  vectors?: VectorIndex;
   // Looks up a login's numeric GitHub id when an access entry is added; default: GitHub's API. Tests fake it.
   githubUserId?: adm.GithubUserLookup;
 };
@@ -161,7 +163,7 @@ async function progress(db: Db, hidden: HiddenRepos): Promise<Progress> {
 // ---- routes --------------------------------------------------------------
 
 export function apiRoutes(opts: ApiOptions = {}): Route[] {
-  const vectors = new VectorIndex(opts.embedder ?? localEmbedder({ threads: 2 }));
+  const vectors = opts.vectors ?? new VectorIndex(opts.embedder ?? localEmbedder({ threads: 2 }));
   const get = (pattern: string, fn: (db: Db, req: Req) => Promise<unknown>): Route => ({ method: "GET", pattern, handler: ok(fn) });
   const post = (pattern: string, fn: (db: Db, req: Req) => Promise<unknown>): Route => ({ method: "POST", pattern, handler: ok(fn) });
   const heavy = (r: Route, when?: (q: URLSearchParams) => boolean): Route => ({ ...r, expensive: when ?? true });
@@ -189,7 +191,8 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     scoped(get("/api/v2/stats/cost", v2Stats.cost)),
     scoped(get("/api/v2/stats/rates", v2Stats.rates)),
     scoped(get("/api/v2/overview", v2Overview.get)),
-    post("/api/v2/request", v2Request.send),
+    // Each selected item counts against the login's command-item budget, shared with the MCP command tools.
+    { ...post("/api/v2/request", v2Request.send), items: v2Request.itemCount },
     post("/api/v2/items/:repo/:n/withdraw", v2Request.withdraw),
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),
@@ -226,6 +229,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/sandbox/workspace", adm.workspaceInfo),
     { method: "GET", pattern: "/api/admin/discord", operator: true, handler: ok(discord.setup) },
     { method: "PUT", pattern: "/api/admin/discord/channel", operator: true, handler: ok(discord.putChannel) },
+    { method: "PUT", pattern: "/api/admin/discord/runner-roles", operator: true, handler: ok(discord.putRunnerRoles) },
     { method: "PUT", pattern: "/api/admin/discord/channel-repo", operator: true, handler: ok(discord.putChannelRepo) },
     { method: "POST", pattern: "/api/admin/discord/unlink", operator: true, handler: ok(discord.removeLink) },
     { method: "POST", pattern: "/api/admin/discord/filing-repos/add", operator: true, handler: ok(discord.addFiling) },

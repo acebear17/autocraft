@@ -1,8 +1,10 @@
 // `autocraft-server worker pod task|source|upload`: the AutoCraft-image phases of a build task that runs in Kubernetes
 // pods (src/build/pods.ts). They run no repository code. The plan's steps run in their own pods, in the toolchain image,
 // and the runner reads their results from pod status; nothing here reports a result.
-//   task    (network `api`)   fetches the task with the pod key and writes it to the task's volume
-//   source  (network `fetch`) source tarball, patch and CI-gate inputs into the volume; its termination message tells the runner what it found
+//   task    (network `api`)   fetches the task with the pod key and writes it to the task's volume; for a repo that is not public
+//                             also the tar of its commit from AutoCraft's clone (src/build/clone-source.ts), or why there is none
+//   source  (network `fetch`) source (the public tarball, or the clone's tar the task stage left), patch and CI-gate inputs into the
+//                             volume; its termination message tells the runner what it found
 //   upload  (network `api`)   uploads the artifacts of the steps that ran
 //   disk    (first in every step pod) fails the pod when the task's volume holds more than the environment's size,
 //           which a local-path volume does not enforce itself
@@ -17,9 +19,11 @@
 //   warm-copy     fills a build pod's target from its node's warm version (src/worker/warm-copy.ts)
 // Warm phases read AUTOCRAFT_WARM_* (warmOptions below). The store layout is in src/warm/store-client.ts.
 import { createHash, type KeyObject } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { isAbsolute, join, relative } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import type { PodTask } from "../build/tasks.ts";
 import { BadBlobError, clearDir, decodeManifest, DEFAULT_EXCLUDES, loadEd25519, parseLatest, removeCargoLocks, verifyLatest, WARM_BASE_MARK, type ManifestHeader, type Previous, type Roots } from "../warm/manifest.ts";
 import { WarmStore } from "../warm/store-client.ts";
@@ -33,7 +37,10 @@ import { collectArtifacts, contentTypeOf } from "./executor.ts";
 import { checkoutRefs, checkoutsLine, resolveGate } from "./gate.ts";
 import { gateConfigOf } from "./ext-checkouts.ts";
 import { applyPatch } from "./patch.ts";
-import { DEFAULT_EXTRACT_LIMITS, downloadAndExtract, SOURCE_MAX_MIB_DEFAULT, SOURCE_SUMMARY_MAX, sourceDownloadCap, sourceFailure, taskSourceSetting } from "./tarball.ts";
+import {
+  cloneSourceError, cloneTarCap, DEFAULT_EXTRACT_LIMITS, downloadAndExtract, extractCloneSource, SOURCE_MAX_MIB_DEFAULT, SOURCE_SUMMARY_MAX, sourceDownloadCap, sourceFailure, SourceTooLarge, TarError, taskSourceSetting,
+  type CloneSourceAnswer, type ExtractLimits,
+} from "./tarball.ts";
 import { cargoLockOf, probeReflink, setExtMtimes, setMtimes, warmCopyPhase, writeChanged } from "./warm-copy.ts";
 
 /** Kubernetes keeps at most 4096 bytes of a termination message. */
@@ -56,11 +63,64 @@ function api(e: PodEnv): WorkerApi {
   return new WorkerApi(e.url, e.key, e.fetchImpl);
 }
 
+/** Where the task stage leaves a clone source's tar for the source stage, and why it has none when the coordinator sent none. */
+const CLONE_TAR = "source.tar";
+const CLONE_REFUSAL = "source-refusal.json";
+
 async function taskPhase(e: PodEnv): Promise<number> {
-  const t = await api(e).podTask();
+  const client = api(e);
+  const t = await client.podTask();
   writeFileSync(join(e.work, "task.json"), JSON.stringify(t), { mode: 0o600 });
   e.log(`task ${t.id}: ${t.repo}@${t.headSha.slice(0, 12)}, ${t.steps.length} step${t.steps.length === 1 ? "" : "s"}${t.patch ? ", with a patch" : ""}`);
+  if (t.source === "clone") await fetchCloneSource(e, client, t);
   return 0;
+}
+
+/**
+ * A repo that is not public: the tar of the task's commit from the coordinator's clone, read with the pod key (only this stage
+ * holds one) into the task's volume, where the source stage unpacks it. An answer other than the tar, a cut stream or one over
+ * the cap is written down for the source stage to report, as a failed download is; the task itself was read, so the stage passes.
+ */
+async function fetchCloneSource(e: PodEnv, client: WorkerApi, t: PodTask): Promise<void> {
+  const tar = join(e.work, CLONE_TAR), part = `${tar}.part`, refusal = join(e.work, CLONE_REFUSAL);
+  const refuse = (a: CloneSourceAnswer) => {
+    rmSync(part, { force: true });
+    writeFileSync(refusal, JSON.stringify(a), { mode: 0o600 });
+    e.log(`source: ${a.error}`);
+  };
+  const maxBytes = t.sourceMaxBytes ?? SOURCE_MAX_MIB_DEFAULT * 1024 ** 2;
+  const cap = cloneTarCap({ ...DEFAULT_EXTRACT_LIMITS, maxBytes });
+  let got = 0;
+  try {
+    const r = await client.source(t.id);
+    if (!r.ok) return refuse(r);
+    const capped = (async function* () {
+      for await (const c of Readable.fromWeb(r.body as never) as AsyncIterable<Buffer>) {
+        got += c.length;
+        if (got > cap) throw new SourceTooLarge("source tar too large");
+        yield c;
+      }
+    })();
+    await pipeline(Readable.from(capped), createWriteStream(part, { mode: 0o600 }));
+    // A refusal an earlier run of this stage left on the volume must not override this tar.
+    rmSync(refusal, { force: true });
+    renameSync(part, tar);
+    e.log(`source: ${got} bytes from AutoCraft's clone`);
+  } catch (err) {
+    if (err instanceof SourceTooLarge) return refuse({ status: 413, error: err.message, refused: "size", bytes: got, limitBytes: maxBytes });
+    return refuse({ status: 0, error: `the source stream failed: ${(err as Error).message}` });
+  }
+}
+
+/**
+ * Unpacks the clone source the task stage left (fetchCloneSource), or throws the refusal it wrote down. The files stay until the
+ * source stage has reported (sourcePhase), so a rerun of the stage on the same volume finds them.
+ */
+async function unpackCloneSource(e: PodEnv, dest: string, limits: ExtractLimits): Promise<number> {
+  const tar = join(e.work, CLONE_TAR), refusal = join(e.work, CLONE_REFUSAL);
+  if (existsSync(refusal)) throw cloneSourceError(JSON.parse(readFileSync(refusal, "utf8")) as CloneSourceAnswer);
+  if (!existsSync(tar)) throw new TarError("the task stage left no source");
+  return await extractCloneSource(createReadStream(tar) as AsyncIterable<Buffer>, dest, limits);
 }
 
 /** Writes the report the runner reads from pod status. */
@@ -70,7 +130,17 @@ function report(e: PodEnv, o: object): void {
   writeFileSync(e.message, text);
 }
 
+/** The source stage; the clone source's tar and refusal (fetchCloneSource) go once it has reported, whatever it reported. */
 async function sourcePhase(e: PodEnv): Promise<number> {
+  try {
+    return await sourceStage(e);
+  } finally {
+    rmSync(join(e.work, CLONE_TAR), { force: true });
+    rmSync(join(e.work, CLONE_REFUSAL), { force: true });
+  }
+}
+
+async function sourceStage(e: PodEnv): Promise<number> {
   const fail = (summary: string) => {
     e.log(summary);
     report(e, { ok: false, summary: summary.slice(0, SOURCE_SUMMARY_MAX) });
@@ -93,8 +163,10 @@ async function sourcePhase(e: PodEnv): Promise<number> {
   // workspace seed counts the archive's headers and padding too (workspace-launch.ts sourceBytes): the pod's measure is the looser.
   // A refusal over the limit names the setting that gives it; a build pod has no cap of its own.
   const maxBytes = t.sourceMaxBytes ?? SOURCE_MAX_MIB_DEFAULT * 1024 ** 2;
+  // A repo that is not public: the task stage read its tar from AutoCraft's clone (fetchCloneSource), unpacked here by the same rules.
   try {
-    e.log(`unpacked ${await downloadAndExtract(t.sourceUrl, src, sourceDownloadCap(maxBytes), { ...DEFAULT_EXTRACT_LIMITS, maxBytes }, e.fetchImpl)} files`);
+    const limits = { ...DEFAULT_EXTRACT_LIMITS, maxBytes };
+    e.log(`unpacked ${t.source === "clone" ? await unpackCloneSource(e, src, limits) : await downloadAndExtract(t.sourceUrl, src, sourceDownloadCap(maxBytes), limits, e.fetchImpl)} files`);
   } catch (err) {
     return fail(sourceFailure(err, { repo: t.repo, sha: t.headSha, setting: taskSourceSetting(t.repo, t) }));
   }

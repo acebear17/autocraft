@@ -43,7 +43,8 @@ export type SlotUseRows = Parameters<typeof slotUseOf>[0];
 const PART_TOPICS: Record<ContextPart, readonly string[]> = {
   tracked: ["repos"],
   repos: ["repos"],
-  settings: ["settings"],
+  // The build switches move `build-features` (src/db/live.ts settingsTopicKeys).
+  settings: ["settings", "build-features"],
   trips: ["limits"],
   limits: ["limits"],
   app: ["plan-inputs"],
@@ -91,8 +92,8 @@ export type FactsContext = {
   repos: Map<string, ContextRepo>;
   /**
    * The settings stored under the keys `named` names (all, without it), less the bookkeeping ones, which facts never read:
-   * those src/db/live.ts shownSettings leaves out, BOOKKEEPING_SETTINGS and whole key families (`build_feature:%`,
-   * `pr_builds_%` and the like), so scanTestsEnabled, buildFeature and prBuildsScope always read as their defaults here.
+   * those src/db/live.ts shownSettings leaves out, BOOKKEEPING_SETTINGS and whole key families (`leader:%`, `pipeline_fp:%` and
+   * the like).
    */
   config: Config;
   settings: ReadonlyMap<string, string | null>;

@@ -6,7 +6,7 @@
 // the job that queued it: the task's next job takes its reply.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { insertRun, insertSession, insertTask, loadRun, loadTask, noteRun, sessionsOf, updateSession } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertSession, insertTask, loadRun, loadTask, noteRun, saveSteerRecord, sessionsOf, updateSession } from "../src/data/task/index.ts";
 import type { EarlierCall, SessionDeps, TurnRequest } from "../src/task/session.ts";
 import { itemSessionPrompt, LOST_REPLY_MESSAGE, runTask, sessionDeps, turnCallRequest } from "../src/task/session.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
@@ -15,7 +15,7 @@ import { REPORT_LOST, type KindModule, type SessionReport, type Task } from "../
 import { InfraError } from "../src/effects/infra.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { writeSetting } from "../src/data/control/index.ts";
-import { reviewPasses } from "../src/task/review/variant.ts";
+import { carriedReview, reviewPasses } from "../src/task/review/variant.ts";
 import { testDatabase } from "./test-db.ts";
 import { moveTask } from "../src/data/task/index.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
@@ -388,6 +388,145 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   assert.deepEqual(restoredAt, ["pod-commit"], "the pod's git holds its own commit, not the repository sha the workspace was seeded from");
   assert.equal((result?.passes as { treeChanged?: true } | undefined)?.treeChanged, true);
   await t.close();
+});
+
+/**
+ * A full review on 3 parallel passes, its own Task Runner ready: `turn` answers each call of its two runs. The first run ends
+ * infra (kept with endRun); the second is a fresh try of the same task. Returns both runs' ends and the second run's turns.
+ * Between the two: `steered` steers the first run to a pushed head, `lost` adds a try that ended infra before it kept any record,
+ * `variant` changes review_variant.
+ */
+async function reviewAfterInfra(turn: (o: TurnRequest, run: 1 | 2) => Promise<{ report: unknown; cost: number }>, between: { steered?: true; lost?: true; variant?: object } = {}): Promise<{ first: Awaited<ReturnType<typeof runTask>>; second: Awaited<ReturnType<typeof runTask>>; turns: TurnRequest[][] }> {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  await writeSetting(db, "review_variant", JSON.stringify({ preset: "arm-c", specialists: { count: 3 }, parallel: true }));
+  const workspace: WorkspaceDeps = {
+    async workspaceFor(d, s, seed) {
+      await updateSession(d, s.id, { workspaceId: "5", head: seed.ref });
+      s.workspaceId = "5";
+      s.head = seed.ref;
+      return { id: "5", repo: s.item.repo, head: seed.ref! };
+    },
+    async workspaceAsIs(_d, s, id) { return s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
+    async placeInputs() {},
+    async podCommit() { return "pod-commit"; },
+    async restoreTree() { return true; },
+    async readChange() { return null; },
+    async releaseWorkspace() {},
+  };
+  const turns: TurnRequest[][] = [[], []];
+  let now: 1 | 2 = 1, call = 20;
+  const deps: SessionDeps = {
+    async turn(o) {
+      const id = String(++call);
+      await o.queued?.(id);
+      // Recorded in the order the passes reach `turn`, which decides the pass that reports: the parallel passes' `queued` writes
+      // can finish in any order.
+      turns[now - 1]!.push(o);
+      const r = await turn(o, now);
+      return { callId: id, report: r.report as SessionReport, cost: r.cost };
+    },
+    earlierCall: async () => "ended",
+    workspace,
+    taskState: async () => "running",
+    inputs: {
+      item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
+      reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    },
+  };
+  const base: KindModule = {
+    kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "review", scopeSentence: () => null,
+    end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary, findings: (r as SessionReport & { findings?: unknown[] }).findings } }) as never,
+  };
+  const review: KindModule = { ...base, passes: async (d, c) => await reviewPasses(d, c, base), carryPasses: carriedReview };
+  await db.run(db.k.insertInto("access").values({ login: "maintainer", role: "maintainer" }));
+  const tokenId = (await createToken(db, "maintainer", "helper", { kind: "runner" })).row.id;
+  await storeStatus(db, tokenId, "maintainer", parseStatus({ readiness: "ready", slots: 4, busy: 0, harness: "claude", models: { top: "opus", mid: "sonnet", small: "haiku" }, reserve: { fiveHour: 0, weekly: 0 } }));
+  await db.run(db.k.updateTable("remote_helpers").set({ idle_claim_at: Date.now() }).where("token_id", "=", tokenId));
+  const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+  const running = async (): Promise<Task> => ({ ...(await loadTask(db, task.id))!, state: "running" });
+  const newRun = async (n: number) => await insertRun(db, { taskId: task.id, try: n, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
+  const run1 = await newRun(1);
+  const first = await runTask(db, await running(), run1, review, deps);
+  if (between.steered) await saveSteerRecord(db, run1.id, { from: HEAD, to: PUSHED, at: 1, calls: [], missed: [], done: true });
+  await endRun(db, run1.id, first, { at: CLAIMED });
+  if (between.lost) await endRun(db, (await newRun(2)).id, { end: "infra", layer: "runner", error: "no pod" }, { at: CLAIMED });
+  if (between.variant) await writeSetting(db, "review_variant", JSON.stringify(between.variant));
+  now = 2;
+  const run2 = await newRun(between.lost ? 3 : 2);
+  const second = await runTask(db, await running(), run2, review, deps);
+  await t.close();
+  return { first, second, turns };
+}
+
+const integrated = {
+  outcome: "replied", summary: "integrated",
+  findings: [{ title: "Leak", detail: "d", class: "regression", file: "src/a.rs", line: 10, candidates: ["c1"] }],
+  verdicts: [{ candidate: "c1", verdict: "confirmed", reason: "r" }],
+};
+const leaked = { title: "Handle leaked on the error path", detail: "d", file: "src/a.rs", line: 10 };
+const isFind = (o: TurnRequest): boolean => o.as?.promptId === "task.review.find";
+const isIntegrate = (o: TurnRequest): boolean => o.as?.promptId === "task.review.integrate";
+
+/** The first run's passes after its first fail, by `fail`; every other call reports. */
+function mostPassesFail(fail: () => { report: unknown; cost: number }): Parameters<typeof reviewAfterInfra>[0] {
+  let finds = 0;
+  return async (o, run) => {
+    if (!isFind(o)) return { report: integrated, cost: 0.5 };
+    if (run === 1 && ++finds > 1) return fail();
+    return { report: { outcome: "replied", summary: "pass", candidates: [leaked] }, cost: 0.01 };
+  };
+}
+const callFails = (): never => { throw new InfraError("call", "the call failed"); };
+
+for (const [how, fail] of [["whose calls failed", callFails], ["that reported failed", () => ({ report: { outcome: "failed", summary: "could not read" }, cost: 0.01 })]] as const) test(`a review try after an infra end asks again only the passes ${how}, and its integrator runs`, async () => {
+  const { first, second, turns } = await reviewAfterInfra(mostPassesFail(fail));
+  assert.equal(first.end, "infra", "two of three passes gave no report");
+  const firstFinds = turns[0]!.filter(isFind);
+  assert.equal(firstFinds.length, 3);
+  const reported = firstFinds[0]!.prompt, failed = firstFinds.slice(1).map((o) => o.prompt).sort();
+  const again = turns[1]!.filter(isFind);
+  assert.deepEqual(again.map((o) => o.prompt).sort(), failed, "only the passes that failed are asked again");
+  assert.ok(!again.some((o) => o.prompt === reported), "the pass that reported is not asked again");
+  assert.equal(turns[1]!.filter(isIntegrate).length, 1);
+  assert.ok(second.end === "outcome" && second.outcome === "replied");
+  const result = second.end === "outcome" ? second.result as { passes?: { calls: { step: string }[] } } : undefined;
+  assert.deepEqual(result?.passes?.calls.map((c) => c.step), ["specialist", "specialist", "specialist", "integrator"], "every pass and the integrator are on the record");
+});
+
+test("a review try goes on from the passes kept before a later try that ended with no record, and none from a steered run", async () => {
+  const lost = await reviewAfterInfra(mostPassesFail(callFails), { lost: true });
+  assert.equal(lost.turns[1]!.filter(isFind).length, 2, "the pass kept two tries back is not asked again");
+  const steered = await reviewAfterInfra(mostPassesFail(callFails), { steered: true });
+  assert.equal(steered.turns[1]!.filter(isFind).length, 3, "candidates of a run steered to a newer head are not reused");
+});
+
+test("a review try after an infra end that kept no pass reads review_variant again", async () => {
+  const { turns } = await reviewAfterInfra(async (o, run) => {
+    if (!isFind(o)) return { report: integrated, cost: 0.5 };
+    if (run === 1) return callFails();
+    return { report: { outcome: "replied", summary: "pass", candidates: [leaked] }, cost: 0.01 };
+  }, { variant: { preset: "arm-c", specialists: { count: 2 }, parallel: true } });
+  assert.equal(turns[1]!.filter(isFind).length, 2);
+});
+
+test("a review try after an infra end at its integrator goes straight to the integrator with the merged candidates", async () => {
+  let integrates = 0;
+  const { first, second, turns } = await reviewAfterInfra(async (o) => {
+    if (isFind(o)) return { report: { outcome: "replied", summary: "pass", candidates: [leaked] }, cost: 0.01 };
+    if (++integrates === 1) throw new InfraError("call", "the call failed");
+    return { report: integrated, cost: 0.5 };
+  });
+  assert.equal(first.end, "infra");
+  assert.equal(turns[0]!.filter(isFind).length, 3);
+  assert.equal(turns[1]!.filter(isFind).length, 0, "no pass is asked again");
+  const integrate = turns[1]!.filter(isIntegrate);
+  assert.equal(integrate.length, 1);
+  assert.match(integrate[0]!.prompt, /Handle leaked on the error path/, "the integrator reads the earlier passes' candidates");
+  assert.ok(second.end === "outcome" && second.outcome === "replied");
+  const result = second.end === "outcome" ? second.result as { findings?: { title: string }[]; passes?: { treeChanged?: true } } : undefined;
+  assert.deepEqual(result?.findings?.map((f) => f.title), ["Leak"]);
+  assert.equal(result?.passes?.treeChanged, true, "the reused candidates keep that their passes changed the tree");
 });
 
 test("a review resumed from merged candidates saved before cleared claims were kept goes on to the integrator with its candidates", async () => {

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { runDupeCompare, type CompareDeps } from "../src/dupes/compare.ts";
 import type { CompareIssues, ComparePrs } from "../src/dupes/group.ts";
 import { dueSets } from "../src/dupes/plan.ts";
-import { loadDupeGroups, loadDupeState } from "../src/data/triage/index.ts";
+import { loadDupeGroups, loadDupeState, saveComparisons } from "../src/data/triage/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { fillEmbedHashes } from "../src/itemhash.ts";
@@ -58,4 +58,33 @@ test("dupes-compare saves the groups it compared while pairs are added to one of
   assert.equal(second.compared, 1);
   assert.deepEqual(await roles(), { 1: "keep", 2: "close", 3: "close", 4: "keep", 5: "close" });
   assert.equal(asked.filter((r) => r.includes("1+2+3")).length, 1, "the grown set was asked about once, on the second run");
+});
+
+test("a comparison stored by another writer while a dupes-compare job runs is kept, and the job stores the sets nobody touched", async () => {
+  const w = await (await world()).repo();
+  for (const n of [1, 2, 3, 4]) await w.issue(n, { title: `crash ${n}` });
+  await fillEmbedHashes(w.db);
+  await runnerOf(w.db);
+  await addPair(w.db, 1, 2);
+  await addPair(w.db, 3, 4);
+  const [mine] = dueSets(await loadDupeState(w.db), Date.now()).sets.filter((s) => s.members.some((m) => m.number === 1));
+  let during: (() => Promise<void>) | null = async () => {
+    await saveComparisons(w.db, [{ repo: "app", key: mine!.key, kind: "issue", members: [1, 2], hash: mine!.hash, kept: 2, source: "model", model: "other", reason: "theirs", result: null, error: null, attempts: 0, at: new Date().toISOString(), summary: null, why: null, sizes: null, heads: null }]);
+  };
+  const deps: CompareDeps = {
+    fetchDiff: async () => ({ ok: false, error: "no diff" }) as never,
+    now: () => new Date(),
+    ask: (async (_id: string, _model: string, input: ComparePrs | CompareIssues) => {
+      const numbers = ("issues" in input ? input.issues : input.prs).map((i) => Number(i.ref.slice(1)));
+      if (during && numbers.includes(1)) { const f = during; during = null; await f(); }
+      const keep = Math.min(...numbers);
+      return { text: JSON.stringify({ keep, reason: "oldest", summary: null, why: null, others: numbers.filter((n) => n !== keep).map((number) => ({ number, adds: [] })) }), usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: null } };
+    }) as CompareDeps["ask"],
+  };
+  assert.equal((await runDupeCompare(w.db, {}, () => {}, deps)).compared, 2);
+  const kept = Object.fromEntries((await w.rows("SELECT key, kept, model FROM dupe_comparisons WHERE repo = 'app'")).map((r) => [r.key, r]));
+  assert.equal(kept[mine!.key]!.model, "other", "the other writer's comparison stays");
+  assert.equal(Object.keys(kept).length, 2, "the untouched set's comparison is stored");
+  const roles = Object.fromEntries((await loadDupeGroups(w.db, { repo: "app" })).flatMap((g) => g.items.map((i) => [i.number, i.role])));
+  assert.deepEqual(roles, { 1: "close", 2: "keep", 3: "keep", 4: "close" }, "the groups follow the comparisons as stored");
 });

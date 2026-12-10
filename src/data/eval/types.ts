@@ -86,7 +86,7 @@ export type MonitorFacts = {
   carRuns: { batchId: number; repo: string; createdAt: string; startedAt: string | null; completedAt: string | null; conclusion: string | null; cancelled: boolean }[];
   /** The checks of the active cars. */
   carChecks: { batchId: number; name: string; status: string; conclusion: string | null; startedAt: string | null; completedAt: string | null }[];
-  /** Cars that landed (merged) in the last 7 days: when they were built and when they last changed (their landing). */
+  /** Cars that landed (merged) in the last 7 days: when the first car in their `parent_id` chain was built and when they last changed (their landing). */
   landed: { id: number; repo: string; createdAt: string; at: string }[];
   /** PRs ejected from a car in the last 24 hours. */
   ejections: { id: number; repo: string; number: number; batchId: number | null; at: string; reason: string | null }[];

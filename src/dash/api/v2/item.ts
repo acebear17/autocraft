@@ -20,7 +20,7 @@ import { itemState } from "../shown.ts";
 import type { ItemDuplicate, ItemQuestionShape, ItemResponse } from "./shapes.ts";
 
 export const endText = (e: import("../../../task/contract.ts").RunEnd | null): string | null =>
-  !e ? null : e.end === "infra" || e.end === "stopped" || e.end === "fault" || e.end === "unread" || e.end === "source-size" || e.end === "clone-incomplete" || e.end === "cancelled" ? e.error : e.outcome === "failed" ? e.why : null;
+  !e ? null : e.end === "infra" || e.end === "stopped" || e.end === "fault" || e.end === "unread" || e.end === "source-size" || e.end === "clone-incomplete" || e.end === "packages-missing" || e.end === "cancelled" ? e.error : e.outcome === "failed" ? e.why : null;
 
 export function questionOf(q: Question): ItemQuestionShape {
   return {

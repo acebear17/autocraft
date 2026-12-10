@@ -43,6 +43,27 @@ export async function workspaceReady(db: Db, repo: string): Promise<void> {
   }
 }
 
+/**
+ * The image reference of toolchains `toolchains` changed in a build environment: the items of the tracked repos on one of them
+ * (repoToolchains) that wait because their toolchain image lacked packages (`paused` `packages:<repo>`) are re-run, so their task
+ * runs once more on the new image. The item sweep covers a repo whose held build ran on another toolchain than its own.
+ */
+export async function toolchainImageChanged(db: Db, toolchains: readonly string[]): Promise<void> {
+  if (!toolchains.length) return;
+  try {
+    // Loaded when used: the toolchain choice reads the environments, whose writes send this.
+    const { repoToolchains } = await import("./toolchain-choice.ts");
+    const choices = await repoToolchains(db, [...(await loadTrackedRepos(db)).keys()]);
+    const at = new Date().toISOString();
+    const events = [...choices].flatMap(([repo, c]): RecheckEvent[] => (toolchains.includes(c.toolchain)
+      ? [{ kind: "toolchain-image-changed", repo, toolchain: c.toolchain, at, keys: [{ kind: "paused", ref: refs.packages(repo) }] }]
+      : []));
+    if (events.length) await emit(db, ...events);
+  } catch (e) {
+    note("toolchain image re-check", e);
+  }
+}
+
 /** A workspace left its slot (parked, ended or failed): the items waiting for a workspace pod of a tracked repo are re-run. */
 export async function workspaceFreed(db: Db): Promise<void> {
   try {
@@ -64,15 +85,8 @@ export async function podsFailing(db: Db): Promise<void> {
     const items = new Map((await queuedTasks(db)).map((t) => [`${t.item.repo}#${t.item.number}`, t.item]));
     if (!items.size) return;
     // Loaded when used, as the event intake loads it: a static import would make the launcher load the whole core.
-    const { recheckItem } = await import("../item/reduce.ts");
-    const at = new Date().toISOString();
-    for (const item of items.values()) {
-      try {
-        await recheckItem(db, item, at, "recheck", { event: "health-changed" });
-      } catch (e) {
-        note(`health re-check of ${item.repo}#${item.number}`, e);
-      }
-    }
+    const { recheckItems } = await import("../item/reduce.ts");
+    for (const [id, r] of await recheckItems(db, [...items.values()], new Date().toISOString(), "health-changed")) if (!r.ok) note(`health re-check of ${id}`, r.error);
   } catch (e) {
     note("health re-check", e);
   }
