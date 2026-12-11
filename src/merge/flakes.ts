@@ -47,9 +47,9 @@ export function onlyKnown(tests: readonly FailingTest[], known: ReadonlySet<stri
 }
 
 /** `tests` when they are only the repo's known flakes (onlyKnown); null otherwise. */
-export async function knownFlakesIn(db: Db, repo: string, tests: readonly FailingTest[], cfg: FlakeConfig): Promise<FailingTest[] | null> {
+export async function knownFlakesIn(db: Db, repo: string, tests: readonly FailingTest[], cfg: FlakeConfig, load: typeof loadFlakes = loadFlakes): Promise<FailingTest[] | null> {
   if (!tests.length || !tests.every(named)) return null;
-  return onlyKnown(tests, new Set((await loadFlakes(db, repo, cfg.since)).map((f) => f.entry)));
+  return onlyKnown(tests, new Set((await load(db, repo, cfg.since)).map((f) => f.entry)));
 }
 
 /** The checks of a reading that passed: some run of the name succeeded and none failed. */

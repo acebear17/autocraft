@@ -564,6 +564,36 @@ test("a sweep a restart interrupted goes on after the last item it saved, and it
   assert.deepEqual(r.corrected.map((c) => c.item.number), [3], "and keeps its corrections");
 });
 
+test("the job's time slice ends a page's round: the items it gave no step are neither faults nor re-run, and the next sweep starts at the first of them", async () => {
+  const items = Array.from({ length: 6 }, (_, i) => key(i + 1));
+  const row = (item: ItemKey) => ({ item, state: "asking", wait: null, version: 1 }) as unknown as ItemRow;
+  let late = false;
+  const deps: Partial<SweepDeps> = {
+    liftPostMergeTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
+    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
+    itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
+    loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
+    liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
+    preloadFactsMany: async () => ({ facts: new Map(), pre: {} }) as never,
+    // Items 2, 4 and 6 would write; the slice ends after the round stepped 2.
+    dryRecheck: async (_db, item) => (item.number % 2 ? ({ after: "asking", before: "asking", next: { type: "ask" }, changed: false }) as never : null),
+    recheckRound: async (_db, todo, _at, stop) => {
+      const out = new Map();
+      for (const item of todo) {
+        if (item.number > 2 && stop && (await stop())) break;
+        out.set(`${item.repo}#${item.number}`, { ok: true, reduced: { item, before: "asking", after: "asking", next: { type: "ask" }, changed: false } });
+        late = true;
+      }
+      return out;
+    },
+  };
+  const db = { together: <T>(f: () => Promise<T>) => f() } as unknown as Db;
+  const r = await sweep(db, at(10), deps, { timeUp: async () => late });
+  assert.deepEqual(r.violations.filter((v) => v.invariant === "reduce"), [], "an item the round gave no step is no fault");
+  assert.equal(r.resumeAfter?.number, 3, "the next sweep starts at item 4, the first the round left");
+  assert.equal(r.checked, 3, "items 1 to 3 were re-run");
+});
+
 test("an item whose step throws is reported and skipped: the sweep applies the other mirror ends and re-runs every other item", async () => {
   const items = [key(1), key(2), key(3)];
   const row = (item: ItemKey) => ({ item, state: "asking", wait: null }) as unknown as ItemRow;
