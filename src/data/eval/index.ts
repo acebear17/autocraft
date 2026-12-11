@@ -43,7 +43,7 @@ export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs:
       .where(buildsWhere)),
     q.all(q.k.selectFrom("build_tasks as b").crossJoin(planName.from).select(["b.id", planName.value.as("name")]).where(buildsWhere)),
     q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
-      .select(["r.id", "r.task_id", "t.kind", "t.repo", "t.number", "r.try", "r.claimed_at", "r.ended_at", "r.end_kind", "r.outcome", "r.layer", "r.error", "r.workspace_id", "r.first_call_id", "t.state"])
+      .select(["r.id", "r.task_id", "t.kind", "t.repo", "t.number", "r.try", "r.claimed_at", "r.ended_at", "r.end_kind", "r.outcome", "r.layer", "r.error", "r.workspace_id", "r.first_call_id", "t.state", kx.jsonText(db, "r.end_data", "$.movedTo").as("moved_to")])
       // A try on its starter's restricted Task Runner is left out: its error is that runner's own text (src/remote/restricted.ts).
       .where("r.claimed_at", ">=", since).where("r.restricted", "=", 0)),
   ]));
@@ -77,7 +77,7 @@ export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs:
     })),
     taskRuns: runs.map((r) => ({
       id: Number(r.id), taskId: Number(r.task_id), kind: r.kind, repo: r.repo, number: Number(r.number), try: Number(r.try), claimedAt: r.claimed_at, endedAt: r.ended_at, endKind: r.end_kind, outcome: r.outcome,
-      layer: r.layer, error: r.error, workspaceId: num(r.workspace_id), firstCallId: num(r.first_call_id), taskState: r.state,
+      layer: r.layer, error: r.error, workspaceId: num(r.workspace_id), firstCallId: num(r.first_call_id), taskState: r.state, moved: r.moved_to !== null,
     })),
     firstCalls: firsts.map((c) => ({ id: Number(c.id), state: c.state, since: Number(c.since), leasedAt: c.leased_at === null ? null : Number(c.leased_at), startedAt: c.started_at === null ? null : Number(c.started_at) })),
     podPhases: [...buildPhases, ...wsPhases].map((p) => ({ kind: p.kind, refId: p.ref_id, pod: p.pod, podCreatedAt: p.pod_created_at, stage: p.stage, phase: p.phase, startedAt: p.started_at, endedAt: p.ended_at })),

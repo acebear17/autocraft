@@ -113,6 +113,21 @@ test("a culprit is ejected and never lands: it leaves the car and the cars above
   }
 });
 
+test("a rerun asks only for the runs that did not pass: GitHub refuses a rerun of a skipped run", async () => {
+  const db = await migrated();
+  try {
+    const [car] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1)], state: "open" }], AT, "test");
+    const run = (runId: number, conclusion: string) => ({ runId, workflow: `w${runId}`, createdAt: AT, startedAt: AT, completedAt: AT, conclusion, cancelled: false });
+    const reading: CarCiReading = { ...failed(), runs: [run(7, "failure"), run(8, "skipped"), run(9, "success")] };
+    const verdict = decideFailure(car!, reading, noFacts({ knownFlake: true }), PARAMS);
+    assert.ok(verdict.kind === "rerun", `decided ${verdict.kind}`);
+    assert.ok(verdict.runIds.includes(7), "the failed run is rerun");
+    assert.ok(!verdict.runIds.includes(8) && !verdict.runIds.includes(9), "the skipped and the passed run are not");
+  } finally {
+    await db.close();
+  }
+});
+
 test("a known flake reruns the failed jobs once, and a second failure after the rerun is not rerun again", async () => {
   const db = await migrated();
   try {

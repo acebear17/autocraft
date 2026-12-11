@@ -57,6 +57,8 @@ export type EvalFacts = {
   taskRuns: {
     id: number; taskId: number; kind: string; repo: string; number: number; try: number; claimedAt: string; endedAt: string | null; endKind: string | null; outcome: string | null;
     layer: string | null; error: string | null; workspaceId: number | null; firstCallId: number | null; taskState: string;
+    /** The run ended at a head the PR had left (InfraEnd.movedTo): the work of the new head supersedes it, so it is no failure. */
+    moved: boolean;
   }[];
   /** The first model calls of those runs (remote_calls; times in epoch ms). */
   firstCalls: { id: number; state: string; since: number; leasedAt: number | null; startedAt: number | null }[];
