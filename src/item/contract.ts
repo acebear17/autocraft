@@ -954,6 +954,12 @@ export type CiFacts = {
    * from a log read (`noNewFailures`, src/mainci/no-new.ts, reads the head's logs for these entries).
    */
   failing: FailingTest[];
+  /**
+   * The failing tests and locations from the head's parsed logs (`testsOf`, src/merge/flakes.ts), when a read exists; a check
+   * whose log named nothing stays as `check:<name>`. Absent while no read exists, CI is not settled red, or the failure is
+   * transient or infra-only.
+   */
+  tests?: FailingTest[];
   failingChecks: string[];
   /** The failed workflow runs at the head (ids from the checks' links), what a `rerun-failed` effect reruns (check 17). */
   failingRunIds: string[];

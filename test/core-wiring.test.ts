@@ -292,26 +292,31 @@ test("an event the reducer keeps failing on stays one inbox row and shows in hea
   }
 });
 
+async function openLateImplementRun(t: Awaited<ReturnType<typeof testDatabase>>) {
+  const { db } = await startedPr(t);
+  const q = queryDb(db);
+  const issue = { repo: "app", number: 5 };
+  const pr = { repo: "app", number: 9 };
+  await q.run(q.k.insertInto("main.items").values([
+    { repo: "app", number: issue.number, kind: "issue", state: "OPEN", title: "Export to PNG", author: "rae", created_at: START, updated_at: START },
+    { repo: "app", number: pr.number, kind: "pr", state: "OPEN", title: "Add PNG export", author: "autocraft", additions: 5, deletions: 0, head_oid: HEAD, head_ref: "png", head_repo: `${TEST_OWNER}/app`, base_ref: "main", created_at: START, updated_at: START },
+  ]));
+  const part = (n: number, title: string) => ({ n, title, source: "person" as const, blocking: false, state: "planned" as const });
+  const late = part(2, "Keep the alpha channel");
+  const by = { login: "maint", at: START, via: "github" as const };
+  const row = await ensureItemRow(db, issue, "issue", START);
+  assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, parts: [part(1, "Export at 2x scale"), late] }, row.version));
+  const task = await insertTask(db, { item: issue, kind: "implement", scope: null, pushes: true, instruction: "", trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+  assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+  const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+  const pushed: RunEnd = { end: "outcome", outcome: "pushed", pushedHead: HEAD, result: { summary: "Add PNG export", openedPr: pr.number, fixedParts: [1] } };
+  return { db, issue, pr, late, task, run, pushed };
+}
+
 test("a late instruction reaches the PR when the run's end and the issue's reduce fail to write together", async () => {
   const t = await testDatabase("", "sqlite");
   try {
-    const { db } = await startedPr(t);
-    const { queryDb } = await import("../src/db/query-db.ts");
-    const q = queryDb(db);
-    const issue = { repo: "app", number: 5 };
-    const pr = { repo: "app", number: 9 };
-    await q.run(q.k.insertInto("main.items").values([
-      { repo: "app", number: issue.number, kind: "issue", state: "OPEN", title: "Export to PNG", author: "rae", created_at: START, updated_at: START },
-      { repo: "app", number: pr.number, kind: "pr", state: "OPEN", title: "Add PNG export", author: "autocraft", additions: 5, deletions: 0, head_oid: HEAD, head_ref: "png", head_repo: `${TEST_OWNER}/app`, base_ref: "main", created_at: START, updated_at: START },
-    ]));
-    const part = (n: number, title: string) => ({ n, title, source: "person" as const, blocking: false, state: "planned" as const });
-    const late = part(2, "Keep the alpha channel");
-    const by = { login: "maint", at: START, via: "github" as const };
-    const row = await ensureItemRow(db, issue, "issue", START);
-    assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, parts: [part(1, "Export at 2x scale"), late] }, row.version));
-    const task = await insertTask(db, { item: issue, kind: "implement", scope: null, pushes: true, instruction: "", trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
-    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
-    await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+    const { db, issue, pr, late, task, pushed } = await openLateImplementRun(t);
 
     // The first write after the run (the end with the issue's reduce) fails once its work is done, so all of it rolls back.
     let armed = false, failed = 0;
@@ -325,10 +330,9 @@ test("a late instruction reaches the PR when the run's end and the issue's reduc
         return typeof v === "function" ? v.bind(target) : v;
       },
     });
-    const { KINDS } = await import("../src/task/kinds/index.ts");
     const implement = { ...KINDS.implement, run: async (): Promise<RunEnd> => {
       armed = true;
-      return { end: "outcome", outcome: "pushed", pushedHead: HEAD, result: { summary: "Add PNG export", openedPr: pr.number, fixedParts: [1] } };
+      return pushed;
     } };
     await taskStep(flaky, START, { kinds: { implement } }, { taskId: task.id, job: { id: 1, resumes: 1 } });
 
@@ -340,6 +344,120 @@ test("a late instruction reaches the PR when the run's end and the issue's reduc
     assert.notEqual((await loadTask(db, task.id))?.state, "running", "the run's end applied");
   } finally {
     await t.close();
+  }
+});
+
+test("a late hand-over does not commit on the PR when the run already ended before finish writes", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, issue, pr, late, task, run, pushed } = await openLateImplementRun(t);
+
+    const earlier: RunEnd = { end: "infra", layer: "runner", error: "lost" };
+    const implement = { ...KINDS.implement, run: async (): Promise<RunEnd> => {
+      assert.ok(await endRun(db, run.id, earlier, { at: START }));
+      return pushed;
+    } };
+    await taskStep(db, START, { kinds: { implement } }, { taskId: task.id, job: { id: 1, resumes: 1 } });
+
+    assert.equal(await loadItemRow(db, pr), null, "the PR receives no hand-over when the run already ended");
+    assert.equal((await loadItemRow(db, issue))?.parts.find((p) => p.n === late.n)?.handedTo, undefined, "the issue does not mark the part handed");
+    assert.deepEqual((await loadRun(db, run.id))?.end, earlier, "the earlier end stays on the run");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a late hand-over does not commit on the PR when the run ends between a failed finish write and its retry", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, issue, pr, late, task, run, pushed } = await openLateImplementRun(t);
+
+    const earlier: RunEnd = { end: "infra", layer: "runner", error: "lost" };
+    let armed = false, failed = 0;
+    const flaky = new Proxy(db, {
+      get: (target, k) => {
+        if (k === "write" && armed) {
+          armed = false;
+          return async (fn: () => Promise<unknown>, opts?: unknown) => {
+            try {
+              return await target.write(async () => { await fn(); failed++; throw new Error("the write failed"); }, opts as never);
+            } catch (e) {
+              assert.ok(await endRun(target, run.id, earlier, { at: START }));
+              throw e;
+            }
+          };
+        }
+        const v: unknown = Reflect.get(target, k);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const implement = { ...KINDS.implement, run: async (): Promise<RunEnd> => {
+      armed = true;
+      return pushed;
+    } };
+    await taskStep(flaky, START, { kinds: { implement } }, { taskId: task.id, job: { id: 1, resumes: 1 } });
+
+    assert.equal(failed, 1, "the combined write failed");
+    assert.equal(await loadItemRow(db, pr), null, "the retry commits no hand-over on the PR when the run already ended");
+    assert.equal((await loadItemRow(db, issue))?.parts.find((p) => p.n === late.n)?.handedTo, undefined, "the issue does not mark the part handed");
+    assert.deepEqual((await loadRun(db, run.id))?.end, earlier, "the earlier end stays on the run");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a late hand-over rolls back in finish and endAlone when the run ends after the open check", async () => {
+  const earlier: RunEnd = { end: "infra", layer: "runner", error: "lost" };
+  for (const path of ["finish", "endAlone"] as const) {
+    const t = await testDatabase("", "sqlite");
+    try {
+      const { db, issue, pr, late, task, run, pushed } = await openLateImplementRun(t);
+      let armed = false, depth = 0, outerWrites = 0, raced = false, prSeenInTx = false;
+      const racing = new Proxy(db, {
+        get: (target, k) => {
+          if (k === "write" && armed) {
+            return async (fn: () => Promise<unknown>, opts?: unknown) => {
+              depth++;
+              const isOuter = depth === 1;
+              if (isOuter) outerWrites++;
+              try {
+                if (isOuter && path === "endAlone" && outerWrites === 1) {
+                  return await target.write(async () => { await fn(); throw new Error("combined write failed"); }, opts as never);
+                }
+                const targetOuter = path === "finish" ? 1 : 2;
+                if (!isOuter && outerWrites === targetOuter && !raced) {
+                  raced = true;
+                  return await target.write(async () => {
+                    const out = await fn();
+                    prSeenInTx = (await loadItemRow(target, pr)) !== null;
+                    assert.ok(await endRun(target, run.id, earlier, { at: START }));
+                    return out;
+                  }, opts as never);
+                }
+                return await target.write(fn, opts as never);
+              } finally {
+                depth--;
+              }
+            };
+          }
+          const v: unknown = Reflect.get(target, k);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      const implement = { ...KINDS.implement, run: async (): Promise<RunEnd> => {
+        armed = true;
+        return pushed;
+      } };
+      await taskStep(racing, START, { kinds: { implement } }, { taskId: task.id, job: { id: 1, resumes: 1 } });
+
+      assert.equal(raced, true, `${path}: handLate's nested write ran after the pre-check`);
+      assert.equal(prSeenInTx, true, `${path}: handLate wrote the PR row before endRun found the run ended`);
+      assert.equal(await loadItemRow(db, pr), null, `${path}: RunAlreadyEnded rolled back the PR hand-over`);
+      assert.equal((await loadItemRow(db, issue))?.parts.find((p) => p.n === late.n)?.handedTo, undefined, `${path}: the issue does not mark the part handed`);
+      assert.equal((await loadRun(db, run.id))?.end, null, `${path}: RunAlreadyEnded returned false without falling back to bare endRun`);
+    } finally {
+      await t.close();
+    }
   }
 });
 

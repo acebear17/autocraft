@@ -280,7 +280,7 @@ test("progress stops and ends that found no room are no infrastructure failures"
     ...noFacts(),
     taskRuns: [1, 2, 3, 4].map((id) => ({
       id, taskId: id, kind: "fix", repo: "app", number: id, try: 1, claimedAt: iso(NOW - 30 * M), endedAt: iso(NOW - 10 * M), endKind: id === 4 ? "outcome" : "infra", outcome: id === 4 ? "pushed" : null,
-      layer: id === 4 ? null : layer, error: id === 4 ? null : error, workspaceId: null, firstCallId: null, taskState: "done",
+      layer: id === 4 ? null : layer, error: id === 4 ? null : error, workspaceId: null, firstCallId: null, taskState: "done", moved: false,
     })),
   });
   assert.deepEqual(keys(noMonitor(), ends("pod", "the pod went away")), ["infra:pod"]);
@@ -381,7 +381,7 @@ test("a running job, task or call is stalled only past the bound its own history
     ...noFacts(),
     taskRuns: Array.from({ length: 10 }, (_, i) => ({
       id: i + 1, taskId: i + 1, kind: "fix", repo: "app", number: i + 1, try: 1, claimedAt: iso(NOW - 20 * H), endedAt: iso(NOW - 15 * H), endKind: "outcome", outcome: "pushed",
-      layer: null, error: null, workspaceId: null, firstCallId: null, taskState: "done",
+      layer: null, error: null, workspaceId: null, firstCallId: null, taskState: "done", moved: false,
     })),
   };
   const task = (claimedMin: number): MonitorFacts["liveTasks"][number] => ({ id: 20, repo: "app", number: 20, kind: "fix", state: "running", createdAt: iso(NOW - 8 * H), infraFailures: 0, headAtStart: null, runId: 21, runClaimedAt: iso(NOW - claimedMin * M) });

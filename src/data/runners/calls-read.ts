@@ -119,19 +119,23 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
     q.get(q.k.selectFrom("main.remote_liveness").select(["alive_at", "since"]).where("id", "=", 1)),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => lostLeaseExpr(db, eb, nowMs))),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => goneCallExpr(db, eb, nowMs))),
-    // A queued follow-up: the helper that ran its parent holds a lease that heartbeats, or reported a ready status lately (connected,
-    // between calls or catching up after a restart; a paused, held or failing runner does not claim).
-    q.all(q.k.selectFrom("main.remote_calls as c").innerJoin("main.remote_calls as p", "p.id", "c.parent_id").select("c.id").where(inList(db, "c.id", ids, "bigint")).where("c.state", "=", "queued")
-      .where((eb) => eb.or([
+    // A queued follow-up: whether the helper that ran its parent holds a lease that heartbeats, or reported a ready status lately
+    // (connected, between calls or catching up after a restart; a paused, held or failing runner does not claim); and whether
+    // another lease of that helper runs in the path root (a macOS slot) its parent ran in, which only that slot's claims offer.
+    q.all(q.k.selectFrom("main.remote_calls as c").innerJoin("main.remote_calls as p", "p.id", "c.parent_id").where(inList(db, "c.id", ids, "bigint")).where("c.state", "=", "queued")
+      .select((eb) => ["c.id", eb.or([
         eb.exists(schemaEb(eb).selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_leased", "l")).select(eb.lit(1).as("one")).where("l.state", "=", literal("leased")).where("l.heartbeat_at", ">=", nowMs - STICKY_LIVE_MS)
           .where("l.token_id", "=", ref<number>("p.token_id"))),
         eb.exists(schemaEb(eb).selectFrom("main.remote_helpers as h").select(eb.lit(1).as("one")).where("h.token_id", "=", ref<number>("p.token_id")).where("h.readiness", "=", "ready").where("h.reported_at", ">=", nowMs - STATUS_FRESH_MS)),
-      ]))),
+      ]).as("live"),
+      eb.exists(schemaEb(eb).selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_leased", "s")).select(eb.lit(1).as("one")).where("s.state", "=", literal("leased"))
+        .where("s.token_id", "=", ref<number>("p.token_id")).where("s.root", "=", ref<string>("p.root"))).as("slot_busy")])),
   ]));
   const liveness = aliveOf(stamp, nowMs);
-  const lostIds = new Set(lost.map((r) => Number(r.id))), goneIds = new Set(gone.map((r) => Number(r.id))), parentIds = new Set(parentLive.map((r) => Number(r.id)));
+  const lostIds = new Set(lost.map((r) => Number(r.id))), goneIds = new Set(gone.map((r) => Number(r.id)));
+  const parentIds = new Set(parentLive.filter((r) => !!Number(r.live)).map((r) => Number(r.id))), slotBusyIds = new Set(parentLive.filter((r) => !!Number(r.slot_busy)).map((r) => Number(r.id)));
   const out = new Map<number, CallPoll>();
-  for (const id of ids) out.set(id, { call: null, liveness, lost: false, gone: false, parentLive: false, queued: null });
+  for (const id of ids) out.set(id, { call: null, liveness, lost: false, gone: false, parentLive: false, parentSlotBusy: false, queued: null });
   for (const r of rows) {
     const id = Number(r.id);
     const call: PollRow = { id, state: r.state as CallState, reply: r.reply, error: r.error, progress: r.progress, runId: r.run_id, leasedAt: r.leased_at, attempt: Number(r.attempt), consumedAt: r.consumed_at, usage: r.usage, turns: r.turns, sessionId: r.session_id, stop: r.stop };
@@ -139,7 +143,7 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
       parentId: r.parent_id === null ? null : Number(r.parent_id), queuedMs: Number(r.queued_ms), queuedSince: r.queued_since === null ? null : Number(r.queued_since), since: Number(r.since),
       promptId: r.prompt_id, tier: r.tier as Tier, repos: callRepos({ repos: r.repos, refs: items(r.items), repo: r.repo }), roomSeenAt: r.room_seen_at === null ? null : Number(r.room_seen_at), refusedToken: r.refused_token === null ? null : Number(r.refused_token),
     };
-    out.set(id, { call, liveness, lost: lostIds.has(id), gone: goneIds.has(id), parentLive: parentIds.has(id), queued });
+    out.set(id, { call, liveness, lost: lostIds.has(id), gone: goneIds.has(id), parentLive: parentIds.has(id), parentSlotBusy: slotBusyIds.has(id), queued });
   }
   return out;
 }

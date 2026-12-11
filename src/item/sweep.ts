@@ -5,9 +5,10 @@
 // from there. A sweep's report holds the faults of its own part (the rows it re-ran), of the resting rows with work, I1 and the
 // `reduce` faults of applying the mirror's end or reopening, which can be on any row; the caller keeps the faults the other parts
 // found (src/runner/core-steps.ts sweepStep). The re-runs are set-based: a page of up to FACTS_CHUNK items is read once (its
-// facts, rows and live work), each item's step runs in memory on it, and only an item that step changes takes the locked step;
-// the page's invariants are checked on the rows it read for the items that took the dry run, and on rows read again for those that
-// took the full step or failed.
+// facts, rows and live work), each item's step runs in memory on it, and the items that step would change (or that it cannot
+// decide on what the page read) take their steps in rounds (src/item/batch.ts reduceRound: one facts load and one write per round);
+// the page's invariants are checked on the rows it read for the items whose steps changed nothing, and on rows read again for those
+// whose steps changed them or failed.
 import type { Db } from "../db/index.ts";
 import { askedByPerson, STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
 import type { ItemEvent, ItemKey, ItemRow, State, Wait, WaitKind } from "./contract.ts";
@@ -18,10 +19,10 @@ import { FACTS_CHUNK } from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { mergeCallsLive } from "../merge/adapter.ts";
 import { preloadFactsMany, sensitiveDue, type Preload } from "./facts.ts";
-import { recheckItem, reduceItem, stateOf, sweepDry } from "./reduce.ts";
+import { recheckItem, reduceItem, reduceRound, stateOf, sweepDry } from "./reduce.ts";
+import type { RoundOutcome } from "./batch.ts";
 import { liftPostMergeTrips } from "./merge-breaker.ts";
 import { currentScope, JobEndedError } from "../runner/job-scope.ts";
-import { AHEAD_KEEP_MS } from "../runner/core-route.ts";
 
 export const SWEEP_EVERY_MS = 10 * 60_000;
 /**
@@ -66,8 +67,9 @@ export type SweepCursor = { after: ItemKey; start: ItemKey | null; checked: numb
 /**
  * A sweep's slice: `timeUp` is asked before each re-run after the first (StepContext.timeUp), so every sweep re-runs at least
  * one item; `after` is the previous sweep's `resumeAfter`, the item after which the re-runs start.
- * `from`: the cursor an interrupted run of the same sweep saved; its re-runs go on after it. `save` is called with the cursor every
- * CURSOR_EVERY re-runs, so a runner restart costs at most that many again.
+ * `from`: the cursor an interrupted run of the same sweep saved; its re-runs go on after it. `save` is called with the cursor after
+ * the page's steps once CURSOR_EVERY re-runs went by since the last save (after each re-run when items take their full steps one by
+ * one), so a runner restart costs at most a page's re-runs again.
  */
 export type SweepOptions = {
   timeUp?: () => Promise<boolean>; after?: ItemKey | null;
@@ -89,8 +91,13 @@ export type SweepDeps = {
   preloadFactsMany: (db: Db, items: ItemKey[], now: string, o?: { readLater?: (key: string, read: () => Promise<unknown>) => void }) => ReturnType<typeof preloadFactsMany>;
   /** One item's step in memory on what its page read: its result when it changes nothing, else null (src/item/reduce.ts sweepDry). */
   dryRecheck: (db: Db, item: ItemKey, at: string, loaded: { row: ItemRow; facts: Facts | null; pre: Preload }) => ReturnType<typeof sweepDry>;
-  /** The full step: `pre`, the page's facts load; `readFirst` false, no run on a read snapshot first (the dry run found it writes). */
+  /** One item's full step, when its page has no facts load (each item then takes it on a row read for it alone). */
   recheckItem: (db: Db, item: ItemKey, at: string, o?: { pre?: Preload; readFirst?: boolean }) => ReturnType<typeof recheckItem>;
+  /**
+   * The steps of the items of a page whose dry run would read or write, in rounds (src/item/batch.ts reduceRound): one facts load
+   * and one write for the round's items, and an item's own locked step only where the round cannot take it.
+   */
+  recheckRound: (db: Db, items: readonly ItemKey[], at: string, stop?: () => Promise<boolean>) => Promise<Map<string, RoundOutcome>>;
   mergeCallsLive: typeof mergeCallsLive;
   /** Lifts the merge breakers left by post-merge reviews, which no longer pause merges (src/item/merge-breaker.ts). */
   liftPostMergeTrips: (db: Db) => Promise<string[]>;
@@ -114,6 +121,7 @@ export const SWEEP_DEPS: SweepDeps = {
   preloadFactsMany: (db, items, now, o) => preloadFactsMany(db, items, now, o),
   dryRecheck: (db, item, at, loaded) => sweepDry(db, item, at, loaded),
   recheckItem: (db, item, at, o) => recheckItem(db, item, at, "sweep", o),
+  recheckRound: (db, items, at, stop) => reduceRound(db, items.map((item) => ({ item, events: [], at, kind: "sweep" })), undefined, { ownIfLoadFails: true, ...(stop ? { stop } : {}) }),
   mergeCallsLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftPostMergeTrips: (db) => liftPostMergeTrips(db), rowsOffMirror: itemData.rowsOffMirror,
   strandedTasks: taskData.strandedTasks,
   reduceItem: (db, event) => reduceItem(db, event),
@@ -173,10 +181,10 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
 
   // The re-runs go page by page, FACTS_CHUNK items each: one facts load of the page (preloadFactsMany, which reads GitHub and git
   // where an item needs it, outside any transaction) and one read of its rows, live tasks, open questions and live runs. Each
-  // item's step runs first in memory on what the page read (sweepDry), with no statement; only an item that step would change
-  // takes the locked step, with the page's load. Without the facts statement every item takes the full step, as one by one. The
-  // job's time slice ends the re-runs, and the next sweep starts after the last one re-run here. A runner restart (a deploy)
-  // between two saves of the cursor repeats only the re-runs since the last.
+  // item's step runs first in memory on what the page read (sweepDry), with no statement; the items that step would change, or
+  // cannot decide without a further read, take their steps together in rounds (recheckRound). Without the facts statement every
+  // item takes the full step, as one by one. The job's time slice ends the re-runs, and the next sweep starts after the last one
+  // re-run here. A runner restart (a deploy) between two saves of the cursor repeats only the re-runs since the last.
   let last: ItemKey | null = null;
   let unsaved = 0;
   // The items after the resume point may have left the swept states since: a resumed pass that finds none starts again at the
@@ -217,7 +225,6 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
     const later = new Map<string, () => Promise<unknown>>();
     const empty = { rows: new Map(), tasks: new Map(), questions: new Map(), runs: new Map(), merge: new Map(), later: new Map() };
     let load: PageRead["load"] = null;
-    const loadedAt = Date.now();
     try {
       load = await d.preloadFactsMany(db, page, now, { readLater: (k, read) => { if (!later.has(k)) later.set(k, read); } });
     } catch (e) {
@@ -225,7 +232,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
       console.error(`sweep: the facts of ${page.length} items from ${itemId(page[0]!)} not loaded; each takes the full step: ${e instanceof Error ? e.message : String(e)}`);
     }
     // Without the page's facts every item takes the full step, on the row read just before it, and its check reads it again.
-    if (!load) return { ...empty, load, loadedAt, perItem: true };
+    if (!load) return { ...empty, load, perItem: true };
     try {
       const [rows, tasks, questions, runs] = await db.together(() => Promise.all([
         d.loadItemRows(db, page), d.liveTasksMany(db, page), d.openQuestionsOf(db, page), d.liveRuns(db),
@@ -234,63 +241,116 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
       const started = [...rows.values()].filter((r) => r.mergeStarted);
       const live = started.length ? await d.mergeCallsLive(db, started.map((r) => r.mergeStarted!)) : [];
       const merge = new Map(started.map((r, i) => [itemId(r.item), live[i] === true]));
-      return { load, loadedAt, perItem: false, rows, tasks, questions, runs: runsOf(runs), merge, later };
+      return { load, perItem: false, rows, tasks, questions, runs: runsOf(runs), merge, later };
     } catch (e) {
       failed(page[0]!, `the read of ${page.length} items`, e);
-      return { ...empty, load: null, loadedAt, perItem: true };
+      return { ...empty, load: null, perItem: true };
     }
   };
-  // One item's re-run: in memory on the page's row and facts, or the full step. `full` gets the items that took the full step.
-  // Gives the step's result and the row the step started from: for the full step, the row read just before it, not the page's.
-  const rerun = async (item: ItemKey, before: ItemRow, read: PageRead, full: Set<string>): Promise<{ r: Awaited<ReturnType<SweepDeps["recheckItem"]>>; before: ItemRow }> => {
-    const id = itemId(item);
-    const load = read.load;
-    // Without the page's load the row was read for this item just now (rerunFrom).
-    if (!load) { full.add(id); return { r: await d.recheckItem(db, item, now), before }; }
-    const facts = load.facts.get(id) ?? null;
-    // A row that moved between the two reads, and a head whose sensitive content the full step reads from GitHub first, take
-    // the full step with its read snapshot run.
-    const dry = !facts || (facts.row.version === before.version && !sensitiveDue(facts, now));
-    if (dry) {
-      const r = await d.dryRecheck(db, item, now, { row: before, facts, pre: load.pre });
-      if (r) return { r, before };
+  // The state or wait a step changed: a missed event. `before`, the row the page read; a row that moved between that read and the
+  // step (`r.before`, the state the step started from) counts by its state alone.
+  const correct = (item: ItemKey, before: ItemRow, r: Awaited<ReturnType<SweepDeps["recheckItem"]>>): void => {
+    if (r.before !== null && r.before !== undefined && r.before !== before.state) {
+      if (r.after !== r.before) report.corrected.push({ item, waitKind: null });
+      return;
     }
-    full.add(id);
-    const current = (await d.loadItemRows(db, [item])).get(id) ?? before;
-    // The page's routing view, environments and pool are handed on only while they are as fresh as a kept routing view may be.
-    const pre = Date.now() - read.loadedAt < AHEAD_KEEP_MS ? load.pre : { ...load.pre, kept: null };
-    return { r: await d.recheckItem(db, item, now, { pre, ...(dry ? { readFirst: false } : {}) }), before: current };
+    const wait = stateOf(r.next, before).wait;
+    if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
+      report.corrected.push({ item, waitKind: before.wait?.kind ?? null });
+    }
   };
   const rerunFrom = async (start: ItemKey | undefined): Promise<void> => {
     for await (const page of pages(db, d, SWEPT_STATES, start)) {
       if (last && o.timeUp && await o.timeUp()) { report.resumeAfter = last; return; }
       const read = await readPage(page);
-      const reran: ItemKey[] = [];
-      const full = new Set<string>();
+      const lastBefore = last;
+      let reran: ItemKey[] = [];
+      // `full`: the items that took a step beyond their dry run, or failed; `again`: those whose rows are read again for the check.
+      const full = new Set<string>(), again = new Set<string>();
+      // The items whose dry run reads or writes, with the rows their page read: their steps run in rounds after the dry runs.
+      const round: { item: ItemKey; before: ItemRow }[] = [];
       let stopped = false;
       for (const [i, item] of page.entries()) {
         if (i > 0 && last && o.timeUp && await o.timeUp()) { report.resumeAfter = last; stopped = true; break; }
+        const id = itemId(item);
         try {
-          // Without the page's rows each item's row is read for it alone, just before its step, as one by one.
-          const row = read.perItem ? (await d.loadItemRows(db, [item])).get(itemId(item)) : read.rows.get(itemId(item));
+          // Without the page's rows each item's row is read for it alone, just before its full step, as one by one.
+          const row = read.perItem ? (await d.loadItemRows(db, [item])).get(id) : read.rows.get(id);
           if (row) {
             report.checked++;
             last = item;
             reran.push(item);
-            const { r, before } = await rerun(item, row, read, full);
-            const wait = stateOf(r.next, before).wait;
-            if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
-              report.corrected.push({ item, waitKind: before.wait?.kind ?? null });
+            const load = read.load;
+            if (!load) {
+              full.add(id); again.add(id);
+              correct(item, row, await d.recheckItem(db, item, now));
+            } else {
+              const facts = load.facts.get(id) ?? null;
+              // A row that moved between the two reads, and a head whose sensitive content the step reads from GitHub first, go to
+              // the round, as does an item whose dry run would read or write.
+              const dry = !facts || (facts.row.version === row.version && !sensitiveDue(facts, now));
+              const r = dry ? await d.dryRecheck(db, item, now, { row, facts, pre: load.pre }) : null;
+              if (r) correct(item, row, r);
+              else round.push({ item, before: row });
             }
           }
         } catch (e) {
-          full.add(itemId(item));
+          full.add(id); again.add(id);
           failed(item, "the re-run", e);
         }
-        if (o.save && ++unsaved >= CURSOR_EVERY) {
+        if (read.perItem && o.save && ++unsaved >= CURSOR_EVERY) {
           unsaved = 0;
           await o.save({ after: item, start: from ?? null, checked: report.checked, corrected: report.corrected });
         }
+      }
+      if (round.length) {
+        const items = round.map((x) => x.item);
+        // The job's time slice also ends the round: the items it reaches no step for (each would take its own) are left to the next
+        // sweep. A sweep that re-ran no item before goes on without the slice, so every sweep re-runs at least one.
+        const run = async (todo: ItemKey[], stop?: () => Promise<boolean>): Promise<Map<string, RoundOutcome>> => {
+          try {
+            return await d.recheckRound(db, todo, now, stop);
+          } catch (e) {
+            if (e instanceof JobEndedError || currentScope()?.ended) throw e;
+            return new Map(todo.map((k) => [itemId(k), { ok: false, error: e }]));
+          }
+        };
+        const done = await run(items, o.timeUp);
+        const firstLeft = (): number => reran.findIndex((k) => round.some((x) => itemId(x.item) === itemId(k)) && !done.has(itemId(k)));
+        if (firstLeft() === 0 && lastBefore === null) {
+          const left = items.filter((k) => !done.has(itemId(k)));
+          for (const [id, v] of await run(left)) done.set(id, v);
+        }
+        for (const { item, before } of round) {
+          const id = itemId(item);
+          const r = done.get(id);
+          if (!r) continue;
+          full.add(id);
+          if (r.ok) {
+            // A step that changed nothing corrected nothing, though the row may have moved by an event since the page read it.
+            if (r.reduced.changed) {
+              correct(item, before, r.reduced);
+              again.add(id);
+            }
+          } else {
+            again.add(id);
+            failed(item, "the re-run", r.error);
+          }
+        }
+        // The re-runs of this sweep end before the first item the round left: the items after it are re-run by the next sweep.
+        const cut = firstLeft();
+        if (cut >= 0) {
+          report.checked -= reran.length - cut;
+          reran = reran.slice(0, cut);
+          last = reran.at(-1) ?? lastBefore;
+          report.resumeAfter = last;
+          stopped = true;
+        }
+      }
+      // The cursor is saved after the page's steps: a restart repeats at most the page's, which cost what one item's do.
+      if (!read.perItem && o.save && last && (unsaved += reran.length) >= CURSOR_EVERY) {
+        unsaved = 0;
+        await o.save({ after: last, start: from ?? null, checked: report.checked, corrected: report.corrected });
       }
       // What the page's load left to read after the steps (a stored review without its id, which nothing else reads for a PR
       // nobody touches): for an item whose dry run changed nothing, the read and then a step on what it stored. An item that took
@@ -300,7 +360,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
         const id = key.startsWith(REVIEW_IDS) ? key.slice(REVIEW_IDS.length) : "";
         const item = ran.get(id);
         if (!item || full.has(id)) continue;
-        full.add(id);
+        full.add(id); again.add(id);
         try {
           await readOne().catch(() => undefined);
           await d.recheckItem(db, item, now);
@@ -312,9 +372,9 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
       // the page read before their steps, which they left as it was.
       // A read of the page that fails is reported for its first item, as a re-run that throws is; the rows go unchecked.
       try {
-        const again = await readLive(reran.filter((k) => full.has(itemId(k))));
-        const kept = checkedOf(reran.filter((k) => !full.has(itemId(k))), read);
-        await check([...kept, ...again]);
+        const reread = await readLive(reran.filter((k) => again.has(itemId(k))));
+        const kept = checkedOf(reran.filter((k) => !again.has(itemId(k))), read);
+        await check([...kept, ...reread]);
       } catch (e) {
         failed(page[0]!, "the check of the page", e);
       }
@@ -377,12 +437,12 @@ type Checked = {
   mergeInFlight?: boolean | undefined;
 };
 /**
- * What a page of re-runs read before them: its facts load (null: none), when it began (ms), its rows with what is live on them
+ * What a page of re-runs read before them: its facts load (null: none), its rows with what is live on them
  * and the merge calls those rows started. `perItem`: no row was read with the page (no load, or a read that failed); each item's
  * row is read for it alone. `later`: the reads the load left for after the steps.
  */
 type PageRead = {
-  load: { facts: Map<string, Facts>; pre: Preload } | null; loadedAt: number; perItem: boolean;
+  load: { facts: Map<string, Facts>; pre: Preload } | null; perItem: boolean;
   rows: Map<string, ItemRow>; tasks: Map<string, Task[]>; questions: Map<string, Question>; runs: ReadonlyMap<number, number>;
   merge: ReadonlyMap<string, boolean>; later: ReadonlyMap<string, () => Promise<unknown>>;
 };
