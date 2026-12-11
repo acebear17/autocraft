@@ -14,7 +14,7 @@ import { loadCars, releaseEjection } from "../data/merge/index.ts";
 import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
-import { readWaitState, waitHolds } from "./wait-check.ts";
+import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next } from "./next.ts";
 import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
@@ -301,9 +301,11 @@ async function recheckSome(db: Db, event: RecheckEvent, items: readonly ItemKey[
     else round.push(item);
   }
   // An item woken by its wait's own key ends on what that key names while its wait holds (src/item/wait-check.ts waitHolds): the
-  // rows and what the keys name are read for all of them in one wave. Any doubt, or a failed read, goes on to the round.
+  // rows and what the keys name are read for all of them in one wave, what they share (the pool, the settings) once for all of them
+  // (waitReads). Any doubt, or a failed read, goes on to the round.
   if (keyed.length) {
-    const quick = await db.read(() => db.together(() => Promise.all(keyed.map((x) => Promise.all([d.lockItemRow(db, x.item), d.readWaitState(db, x.item, x.on, event.at)])))))
+    const reads = waitReads(db, keyed, event.at);
+    const quick = await db.read(() => db.together(() => Promise.all(keyed.map((x) => Promise.all([d.lockItemRow(db, x.item), d.readWaitState(db, x.item, x.on, event.at, reads)])))))
       .catch(() => null);
     for (const [i, x] of keyed.entries()) {
       const [seenRow, state] = quick?.[i] ?? [null, null];

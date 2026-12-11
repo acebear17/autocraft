@@ -18,7 +18,7 @@ import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
-import { liveTasksMany, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type TriesRows } from "../data/task/index.ts";
+import { liveTasksMany, loadEnvsAndSlotUse, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type TriesRows } from "../data/task/index.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -47,7 +47,7 @@ import { GATE_CHECK } from "../task/ci-logs.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
 import { reposWithNoCi } from "../merge/no-ci.ts";
 import { mainMark } from "../merge/ci-state.ts";
-import { flakeConfig, knownFlakesIn, testsOf } from "../merge/flakes.ts";
+import { flakeConfig, knownFlakesIn, namedFailure, testsOf } from "../merge/flakes.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { isAncestor } from "../deps/history.ts";
 import { SHARED_NAME } from "../sandbox/command.ts";
@@ -1273,7 +1273,7 @@ async function noNew(db: Db, repo: string, head: string, failing: FailingTest[],
  * made: a network or runner error with no error in the code makes it transient, and failed tests nothing ties to the PR's changed
  * files (`prFiles`) are flaky. Nothing while no read of the head exists yet: the reading after it comes back here.
  */
-async function triageAt(db: Db, repo: string, sum: Pick<CiFacts, "head" | "state" | "running" | "failingChecks" | "transient">, prFiles: string[], held: { stored?: StoredReads; config?: Pick<Config, "flakeReruns" | "flakeForgetDays"> } = {}): Promise<Partial<Pick<CiFacts, "transient" | "flakyTests" | "knownFlakes">>> {
+async function triageAt(db: Db, repo: string, sum: Pick<CiFacts, "head" | "state" | "running" | "failingChecks" | "transient">, prFiles: string[], held: { stored?: StoredReads; config?: Pick<Config, "flakeReruns" | "flakeForgetDays"> } = {}): Promise<Partial<Pick<CiFacts, "transient" | "flakyTests" | "knownFlakes" | "tests">>> {
   if (sum.state !== "red" || sum.running > 0 || sum.transient) return {};
   const read = await knownHeadRead(db, repo, sum.head, held.stored);
   if (!read) return {};
@@ -1281,8 +1281,11 @@ async function triageAt(db: Db, repo: string, sum: Pick<CiFacts, "head" | "state
   const flaky = unrelatedTests(read, sum.failingChecks, prFiles);
   // flakeConfig of the settings the caller read.
   const cfg = held.config ? { reruns: held.config.flakeReruns, since: new Date(Date.now() - held.config.flakeForgetDays * 86_400_000).toISOString() } : await flakeConfig(db, Date.now());
-  const known = cfg.reruns > 0 ? await knownFlakesIn(db, repo, testsOf(read, sum.failingChecks), cfg) : null;
-  return { ...(flaky.length ? { flakyTests: flaky } : {}), ...(known ? { knownFlakes: { entries: known.map((t) => t.id), reruns: cfg.reruns } } : {}) };
+  const raw = testsOf(read, sum.failingChecks);
+  const known = cfg.reruns > 0 ? await knownFlakesIn(db, repo, raw, cfg) : null;
+  // testsOf returns `{ id: check, check }` when a check's log names nothing; mark those as check names so callers tell them apart from tests.
+  const tests = raw.map((t): FailingTest => (namedFailure(t) ? t : { id: `check:${t.check ?? t.id}`, check: t.check ?? t.id }));
+  return { ...(tests.length ? { tests } : {}), ...(flaky.length ? { flakyTests: flaky } : {}), ...(known ? { knownFlakes: { entries: known.map((t) => t.id), reruns: cfg.reruns } } : {}) };
 }
 
 // ---- pure: live tasks ---------------------------------------------------------------------------------------------------------
@@ -1503,6 +1506,15 @@ export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pu
 export function poolTakes(envs: readonly EnvRecord[], pool: { active: number; holders: ReadonlySet<string> }): (task: { item: ItemKey; pushes: boolean }) => boolean {
   const free = podsOf(envs, { active: pool.active }), held = podsOf(envs, { active: pool.active, holds: true });
   return ({ item, pushes }) => (pushes ? (pool.holders.has(keyOf(item)) ? held : free).workspace : free.readOnly ?? free.workspace);
+}
+
+/**
+ * The enabled environments and the session environment's pool (workspacePool) at `nowMs`: the environments and the slot use in one
+ * statement, then what workspacePool reads only when needed (the parked rows' bound calls, the idle check).
+ */
+export async function loadPool(db: Db, nowMs: number): Promise<{ envs: EnvRecord[]; pool: Awaited<ReturnType<typeof workspacePool>> }> {
+  const { envs, use } = await loadEnvsAndSlotUse(db, POOL_STATES, nowMs);
+  return { envs, pool: await workspacePool(db, envs, nowMs, use) };
 }
 
 /** The enabled environments workspaceSlotFree reads the slots of. */
@@ -1761,7 +1773,7 @@ type NeedValue = {
   "ci-times": number[];
   required: (name: string) => boolean;
   "no-new": boolean | "unknown";
-  triage: Partial<Pick<CiFacts, "transient" | "flakyTests" | "knownFlakes">>;
+  triage: Partial<Pick<CiFacts, "transient" | "flakyTests" | "knownFlakes" | "tests">>;
   "read-error": string | null;
   questions: Question[];
   "from-default": Pick<CiFacts, "fromDefault" | "onDefault">;

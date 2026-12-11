@@ -48,7 +48,7 @@ import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.
 import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, olderVersion, settingsOf, WORKSPACE_HELPER, type RemoteView } from "./view.ts";
 import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
-import { outsideJob } from "../runner/job-scope.ts";
+import { currentScope, outsideJob } from "../runner/job-scope.ts";
 
 export { judges, olderVersion, roleFits, runnerTakes, WORKSPACE_HELPER };
 export type { Cand };
@@ -1201,13 +1201,30 @@ class CallPoller {
 
   /**
    * The next poll of call `id`: the first at once, later ones at its next read (see CallPoller), which comes by `by` at the latest
-   * when the caller's wait limit (maxWaitMs, a follow-up's stick) falls due then.
+   * when the caller's wait limit (maxWaitMs, a follow-up's stick) falls due then. A job's wait throws its JobEndedError as soon as
+   * the job is cut (killed, abandoned): the poller's reads are no job's, and a call read on its wakes may not be read again for
+   * minutes, so the cut job would otherwise run on until then.
    */
   next(id: number, by: number = Infinity): Promise<Polled> {
+    const signal = currentScope()?.signal;
+    if (signal?.aborted) return Promise.reject(signal.reason as Error);
     return new Promise((resolve, reject) => {
+      const onAbort = (): void => {
+        const list = this.#waiting.get(id);
+        const rest = list?.filter((w) => w !== waiter) ?? [];
+        if (rest.length) this.#waiting.set(id, rest);
+        else this.#waiting.delete(id);
+        reject(signal!.reason as Error);
+      };
+      const waiter = {
+        resolve: (p: Polled) => { signal?.removeEventListener("abort", onAbort); resolve(p); },
+        reject: (e: unknown) => { signal?.removeEventListener("abort", onAbort); reject(e); },
+        by,
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       const list = this.#waiting.get(id);
-      if (list) list.push({ resolve, reject, by });
-      else this.#waiting.set(id, [{ resolve, reject, by }]);
+      if (list) list.push(waiter);
+      else this.#waiting.set(id, [waiter]);
       this.#schedule();
     });
   }
@@ -1348,9 +1365,10 @@ const pollerOf = (db: Db): CallPoller => {
  * Waits for the call's result. The process's poller reads every waiting call together, on the call's wakes with a bounded
  * fallback while wakes reach the process and every allocation.pollMs while they do not (CallPoller), and ends a lost lease. A queued call is withdrawn when the job is cancelled or the pipeline is switched off (the halt is
  * thrown), after `maxWaitMs` in the queue (WaitLimitError; a GivenBackError when its bound runner stayed full at every look of the wait, parks included), and, for a follow-up, after STICKY_MS while its session's helper
- * runs no live lease and reported no status lately, else after STICKY_CAP_MS unless `stickyCap` is false; such a follow-up, and
- * one a claim withdrew because its helper no longer holds the session (SESSION_FALLBACK_PREFIX), comes back `unclaimed` with
- * why. A call the dashboard withdrew because no Task Runner could take it
+ * runs no live lease and reported no status lately, else after STICKY_CAP_MS unless `stickyCap` is false, and at once while another
+ * call of that helper runs in the slot that holds the session (CallPoll.parentSlotBusy: only that slot's claims offer the session,
+ * and its call may run past any wait limit); such a follow-up, and one a claim withdrew because its helper no longer holds the
+ * session (SESSION_FALLBACK_PREFIX), comes back `unclaimed` with why. A call the dashboard withdrew because no Task Runner could take it
  * (takers.ts) throws a NoTakerError and counts as a skipped item (skipItem), so the planner runs the step again. A call withdrawn
  * because of its item (runners.ITEM_WITHDRAWN_PREFIX: merged or closed, its work ended, or taken over by a person's workflow) throws an
  * ItemWithdrawnError: the item is skipped without a failure, and nothing plans it again on that account. While the
@@ -1389,7 +1407,8 @@ type AwaitOptions = {
   };
   /**
    * False: a follow-up waits for its session's connected helper as long as `maxWaitMs` and `giveBack` let any call, with no
-   * STICKY_CAP_MS (an item session's turn, whose fallback is bound to the same runner and would wait as long). Default true.
+   * STICKY_CAP_MS (an item session's turn, whose fallback is bound to the same runner and would wait as long), unless the
+   * session's slot runs another call. Default true.
    */
   stickyCap?: boolean;
   /**
@@ -1477,8 +1496,9 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
       }
       if (queued) {
         const waited = nowMs - (queued.queuedSince ?? queued.since);
-        if (queued.parentId !== null && ((opts.stickyCap !== false && waited >= STICKY_CAP_MS) || (waited >= STICKY_MS && !poll.parentLive))) {
-          const why = poll.parentLive ? `the Task Runner holding the session did not take the follow-up in ${Math.round(STICKY_CAP_MS / 60_000)} min` : "the Task Runner holding the session is not connected";
+        if (queued.parentId !== null && (poll.parentSlotBusy || (opts.stickyCap !== false && waited >= STICKY_CAP_MS) || (waited >= STICKY_MS && !poll.parentLive))) {
+          const why = poll.parentSlotBusy ? "the Task Runner slot holding the session is running another call"
+            : poll.parentLive ? `the Task Runner holding the session did not take the follow-up in ${Math.round(STICKY_CAP_MS / 60_000)} min` : "the Task Runner holding the session is not connected";
           if (await withdrawCall(db, id, `${runners.SESSION_FALLBACK_PREFIX}${why}`, ["queued"])) return { state: "unclaimed", why };
           continue;
         }

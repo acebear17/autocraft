@@ -5,6 +5,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { itemDomain, mergeDomain } from "../../db/domains.ts";
+import { AUTO_RULE } from "../../item/contract.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Car, CarCheck, CarMember, CarRun, Ejection, EjectSource, MainMark, NewCar, Train } from "../../merge/train/types.ts";
 import { addAudit } from "../control/index.ts";
@@ -191,13 +192,15 @@ export async function updateCars(db: Db, repo: string, rows: readonly CarUpdate[
 
 /**
  * Records that car `car` landed: the car merged at `mainSha`, a `merges` row, the mirror's merged state, a stage event and a `merge`
- * audit row per member. Returns the state the car was in (a control may have ended it while the push ran; the landing still counts).
+ * audit row per member. A `merges` row's path is read from the member's item row in the same statement: `maintainer` when a person
+ * approved the merge, `rule` when the automatic merge rule did, and `rule` when the row names no person, so a merge nobody can be
+ * shown to have approved never counts toward an author's standing (loadAuthorHistory). Returns the state the car was in (a control may have ended it while the push ran; the landing still counts).
  * A car recorded as landed already writes nothing again. Under the repo's merge domain and each member's item domain, whose mirror
  * rows it writes.
  */
 export async function recordCarLanded(db: Db, r: {
   repo: string; car: number; at: string; mainSha: string; runId: string; by: string;
-  members: readonly { number: number; head: string; path: "rule" | "maintainer"; ci?: string | null; mergeable?: string | null }[];
+  members: readonly { number: number; head: string; ci?: string | null; mergeable?: string | null }[];
 }): Promise<{ was: BatchState }> {
   const q = queryDb(db);
   return await db.write(async () => {
@@ -206,9 +209,16 @@ export async function recordCarLanded(db: Db, r: {
     const was = b.state as BatchState;
     if (was === "merged") return { was };
     await q.run(q.k.updateTable("merge_batches").set({ state: "merged", summary: null, merge_sha: r.mainSha, updated_at: r.at }).where("id", "=", r.car));
-    for (const values of kx.batches(r.members.map((m) => ({
-      repo: b.repo, number: m.number, head_oid: m.head, run_id: r.runId, at: r.at, path: m.path, method: "merge", outcome: "merged", reason: null, ci: m.ci ?? "success", mergeable: m.mergeable ?? "MERGEABLE",
-    })))) await q.run(q.k.insertInto("merges").values(values));
+    for (const part of kx.batches(r.members.map((m) => ({
+      repo: b.repo, number: m.number, head_oid: m.head, run_id: r.runId, at: r.at, method: "merge", outcome: "merged", ci: m.ci ?? "success", mergeable: m.mergeable ?? "MERGEABLE",
+    })))) {
+      const v = kx.valuesTable(db, part, { repo: "text", number: "bigint", head_oid: "text", run_id: "text", at: "text", method: "text", outcome: "text", reason: "text", ci: "text", mergeable: "text" }, "v");
+      const rows = q.k.selectFrom(v).leftJoin("item_state as s", (j) => j.onRef("s.repo", "=", "v.repo").onRef("s.number", "=", "v.number"))
+        .select((eb) => ["v.repo", "v.number", "v.head_oid", "v.run_id", "v.at",
+          eb.case().when(eb.and([eb("s.approved_by", "is not", null), eb("s.approved_by", "<>", AUTO_RULE)])).then(eb.val("maintainer")).else(eb.val("rule")).end().as("path"),
+          "v.method", "v.outcome", "v.reason", "v.ci", "v.mergeable"]);
+      await q.run(q.k.insertInto("merges").columns(["repo", "number", "head_oid", "run_id", "at", "path", "method", "outcome", "reason", "ci", "mergeable"]).expression(rows as any));
+    }
     if (r.members.length) {
       await applyLocal(db, r.members.map((m) => ({ kind: "merged" as const, repo: b.repo, number: m.number, at: r.at })));
       await addStageEvents(db, r.members.map((m) => ({ repo: b.repo, number: m.number, stage: "merged", at: r.at, actor: r.by, note: `merge in ${b.branch} at ${short(m.head)}` })));

@@ -45,8 +45,12 @@ export type PrChecksRow = Omit<Selectable<DB["pr_checks"]>, "merge_state" | "rer
 export type PrChecksView = Omit<PrChecksRow, "checks"> & { checks: string | null };
 export type PrMirror = { item: ItemOf<"pr">; checks: PrChecksView | null };
 export type OpenPrRow = { repo: string; number: number; author: string | null; closing_issues: string | null; text_refs: string | null; title?: string | null; body?: string | null };
-/** PR counts of one account under a login (`author_id` null for rows mirrored before ids were stored); `repos` are the repos of those PRs. */
-export type AuthorHistory = { login: string; author_id: number | null; merged: number; closed: number; open: number; lastMerge: string | null; repos: string[] };
+/**
+ * PR counts of one account under a login (`author_id` null for rows mirrored before ids were stored); `repos` are the repos of those
+ * PRs. `merged` counts the merges a person was behind; `ruleMerged` the merges AutoCraft made on the automatic merge rule's approval
+ * alone, which count as neither merged nor closed.
+ */
+export type AuthorHistory = { login: string; author_id: number | null; merged: number; ruleMerged: number; closed: number; open: number; lastMerge: string | null; repos: string[] };
 /** `score`: lower is better. `snippets` holds the title and body snippets that contain a match. */
 export type ItemHit = { ref: RefKey; score?: number; snippets?: string[] };
 export type CommentHit = { ref: RefKey; id: string; author: string | null; score?: number; snippet?: string };

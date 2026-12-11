@@ -30,7 +30,7 @@ const item = { repo: "demo", number: 9 };
 const HEAD = "1".repeat(40);
 const REPORT = JSON.stringify({ outcome: "replied", summary: "Looks right." });
 /** Round trips of one wake on Postgres: the job's start, the run's state, the ended call taken back and kept, the park. */
-const TRIPS = 19;
+const TRIPS = 15;
 /** Statements of the same on SQLite. */
 const STATEMENTS = 25;
 /** What each pass still open at the wake may add: none. */

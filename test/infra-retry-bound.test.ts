@@ -10,6 +10,8 @@ import { runTask, type SessionDeps } from "../src/task/session.ts";
 import { gateStage } from "../src/task/journal.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { testDatabase } from "./test-db.ts";
+import { loadEvalFacts } from "../src/data/eval/index.ts";
+import { detect } from "../src/eval/detect.ts";
 import { INFRA_GIVE_UP_MAX, INFRA_SAME_MAX, NO_ROOM, type InfraLayer, type SessionReport } from "../src/task/contract.ts";
 import type { ItemEvent, ItemRow, PrFacts, Question, Tries } from "../src/item/contract.ts";
 import type { RunEnd, Task } from "../src/task/contract.ts";
@@ -183,6 +185,32 @@ test("a fresh run whose head moved to its own push, shown only by an open gate s
     assert.deepEqual(e.result.fixedParts, [1, 2], `${which}: with the parts its push fixed`);
     assert.ok(!e.result.reportLost);
   }
+});
+
+test("runs that ended at a head the PR had left are no step failure in the self-evaluation; the same github ends without a move are", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const LIVE = "ddd4444ddd4444ddd4444ddd4444ddd4444ddd44";
+  const error = `the diff of ${REPO}#7 could not be read: the head moved to ${LIVE.slice(0, 7)} since ${HEAD.slice(0, 7)}`;
+  const runs = async (n: number, end: RunEnd): Promise<void> => {
+    for (let i = 0; i < n; i++) {
+      const task = await insertTask(db, { item: { repo: REPO, number: 10 + i }, kind: "review", scope: null, pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, NOW);
+      const run = await insertRun(db, { taskId: task.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: NOW });
+      await endRun(db, run.id, end, { at: NOW });
+    }
+  };
+  const since = Date.parse(NOW) - 3_600_000;
+  const failing = async (): Promise<string[]> => {
+    const facts = await loadEvalFacts(db, { sinceMs: since, mergedSinceMs: since, buildsSinceMs: since });
+    return detect({ facts, checks: [], nowMs: Date.parse(NOW) + 60_000, runnerFreshMs: 0 }).filter((g) => g.detector === "step-failing").map((g) => g.key);
+  };
+  await runs(4, { end: "infra", layer: "github", error, movedTo: LIVE });
+  const moved = await failing();
+  await runs(4, { end: "infra", layer: "github", error });
+  const plain = await failing();
+  await t.close();
+  assert.deepEqual(moved, [], "ends at a head the PR had left raise no step-failing group");
+  assert.equal(plain.length, 1, "the same github ends without a move do");
 });
 
 test("a fix task whose run found the PR's live head elsewhere is cancelled, not backed off, while the mirror still shows its start head, and the end counts toward no infra bound", async () => {

@@ -1,5 +1,8 @@
 // Contributor whitelist: an automatic tier from merge history, with owner
-// overrides that always win.
+// overrides that always win. The history counts only merges a person was behind:
+// a PR AutoCraft merged on the automatic merge rule's approval alone counts as
+// neither merged nor closed, so the rule's merges never raise the standing that
+// lets an author's PRs onto the rule.
 import { githubUserId } from "./github/users.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
@@ -23,7 +26,8 @@ export type Rule = { minMerged: number; minRate: number };
 
 export type Contributor = {
   login: string;
-  merged: number;
+  merged: number;          // merges a person was behind: merged on GitHub by a person, or by AutoCraft on a person's approval or command
+  rule_merged: number;     // merges AutoCraft made on the automatic merge rule's approval alone; not in merged, closed or rate
   closed: number;          // closed without merge
   open: number;
   rate: number | null;     // merged / (merged + closed); null with no finished PRs
@@ -58,7 +62,7 @@ export function tierOf(merged: number, closed: number, override: string | null, 
 export type AuthorRef = { login: string; id: number | null };
 export const tierKey = (a: AuthorRef): string => `${a.login}\0${a.id ?? ""}`;
 
-type Standing = { merged: number; closed: number; override: "allow" | "deny" | null };
+type Standing = { merged: number; ruleMerged: number; closed: number; override: "allow" | "deny" | null };
 
 /**
  * The history and override that count for each author account. A login string can pass to another GitHub account, so history is
@@ -73,11 +77,11 @@ function standingsOf(i: WhitelistInput): Map<string, Standing> {
   for (const a of i.authors) {
     const owner = i.bound.get(a.login);
     const account = a.id ?? owner ?? null;
-    let merged = 0, closed = 0;
-    if (account !== null) for (const r of rows.get(a.login) ?? []) if (r.author_id === account || (r.author_id === null && owner === account)) { merged += r.merged; closed += r.closed; }
+    let merged = 0, ruleMerged = 0, closed = 0;
+    if (account !== null) for (const r of rows.get(a.login) ?? []) if (r.author_id === account || (r.author_id === null && owner === account)) { merged += r.merged; ruleMerged += r.ruleMerged; closed += r.closed; }
     const o = i.overrides.get(a.login.toLowerCase());
     const override = o?.status === "deny" ? "deny" : o?.status === "allow" && account !== null && o.githubId === account ? "allow" : null;
-    out.set(tierKey(a), { merged, closed, override });
+    out.set(tierKey(a), { merged, ruleMerged, closed, override });
   }
   return out;
 }
@@ -141,7 +145,7 @@ export async function contributors(db: Db, opts: { repo?: string; login?: string
   return rows.map((r) => {
     const s = st.get(tierKey({ login: r.login, id: null }))!;
     const o = r.override;
-    return { login: r.login, merged: s.merged, closed: s.closed, open: r.open, last_merge: r.last_merge, repos: r.repos, override: (o?.status as Contributor["override"]) ?? null,
+    return { login: r.login, merged: s.merged, rule_merged: s.ruleMerged, closed: s.closed, open: r.open, last_merge: r.last_merge, repos: r.repos, override: (o?.status as Contributor["override"]) ?? null,
       note: o?.note ?? null, override_by: o?.by ?? null, override_at: o?.at ?? null,
       override_in_effect: !!o && s.override === o.status, tier: tierOf(s.merged, s.closed, s.override, input.rule), rate: s.merged + s.closed > 0 ? s.merged / (s.merged + s.closed) : null };
   });
@@ -208,7 +212,8 @@ async function show(args: string[]): Promise<void> {
     console.log(`${login}: no PRs in the mirror; ${w.ok ? "allowed" : "not allowed"} (${w.reason})`);
     return;
   }
-  console.log(`${c.login}\n  tier: ${TIER_LABEL[c.tier]} (${w.reason})\n  merged ${c.merged}, closed unmerged ${c.closed}, open ${c.open}\n  last merge: ${c.last_merge ?? "-"}\n  repos: ${c.repos}`);
+  const byRule = c.rule_merged ? ` (and ${c.rule_merged} merged by the automatic merge rule alone, not counted)` : "";
+  console.log(`${c.login}\n  tier: ${TIER_LABEL[c.tier]} (${w.reason})\n  merged ${c.merged}${byRule}, closed unmerged ${c.closed}, open ${c.open}\n  last merge: ${c.last_merge ?? "-"}\n  repos: ${c.repos}`);
   if (c.override) console.log(`  override: ${c.override}${c.note ? ` — ${c.note}` : ""}`);
 }
 

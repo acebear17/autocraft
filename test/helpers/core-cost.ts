@@ -1,5 +1,6 @@
 // The worlds of the item core's cost tests (test/reduce-batch-cost.test.ts, test/sweep-cost.test.ts) and of their budgets
 // (test/budgets/reduce-batch.test.ts, test/budgets/sweep-page.test.ts).
+import { refreshWriteSettings } from "../budgets/budget.ts";
 import type { ItemEvent } from "../../src/item/contract.ts";
 import { installFactsDeps } from "../../src/item/facts.ts";
 import { sweep } from "../../src/item/sweep.ts";
@@ -30,11 +31,13 @@ export const comments = (nums: number[], per: number, round: string): ItemEvent[
 
 /**
  * Tracked repo "app" with open PRs 1..n against the default branch, CI running at their heads, each approved for merge and
- * working; then swept until a sweep changes nothing: each waits for a workspace for its final review.
+ * working; then swept until a sweep changes nothing: each waits for a workspace for its final review. `before` sets up the world
+ * before the sweeps (an environment, the workspaces that hold its slots).
  */
-export async function settled(n: number): Promise<World> {
+export async function settled(n: number, before?: (db: World["db"]) => Promise<void>): Promise<World> {
   const w = await (await world()).repo();
   installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
+  await before?.(w.db);
   for (let i = 1; i <= n; i++) {
     const head = `${i}`.padEnd(40, "a");
     await w.pr(i, { head, author: `dev${i}`, ci: "pending" });
@@ -45,6 +48,7 @@ export async function settled(n: number): Promise<World> {
   // The first sweeps queue the reviews and write the waits; one whose statements repeat the last one's took no step that writes.
   let prev = -1;
   for (let round = 0; round < 6; round++) {
+    await refreshWriteSettings(w.db);
     const { value, stats } = await w.db.meter(() => sweep(w.db, T1));
     if (!value.corrected.length && stats.statements === prev) return w;
     prev = stats.statements;

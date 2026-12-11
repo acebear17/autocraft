@@ -159,7 +159,10 @@ export interface Contributor {
   overrideNote?: string | null;
   overrideBy: string | null;
   overrideAt: string | null;
+  /** Merged PRs a person was behind: merged on GitHub by a person, or by AutoCraft on a person's approval or command. */
   merged: number;
+  /** Merged PRs AutoCraft merged on the automatic merge rule's approval alone: left out of `merged` and the rate. */
+  ruleMerged: number;
   closedUnmerged: number;
   open: number;
   /** merged / (merged + closed unmerged); null with no finished PRs */

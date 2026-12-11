@@ -107,7 +107,7 @@ function toContributor(c: Row, rule: Rule, operator: boolean): Contributor {
   const out: Contributor = {
     login: c.login, tier: TIER[c.tier], autoTier: tierOf(c.merged, c.closed, null, rule) === "whitelisted" ? "whitelisted" : "not",
     override: c.override, overrideInEffect: c.override_in_effect, overrideBy: c.override_by, overrideAt: c.override_at,
-    merged: c.merged, closedUnmerged: c.closed, open: c.open, mergeRate: c.rate, lastMerge: c.last_merge,
+    merged: c.merged, ruleMerged: c.rule_merged, closedUnmerged: c.closed, open: c.open, mergeRate: c.rate, lastMerge: c.last_merge,
     repos: c.repos.split(",").filter(Boolean),
   };
   if (operator) out.overrideNote = c.note;
@@ -261,7 +261,7 @@ export async function override(db: Db, req: Req, lookup: GithubUserLookup): Prom
   const c = (await contributors(db, { login })).find((x) => x.login === login);
   return c ? toContributor(c, rule, true) : {
     login, tier: "not", autoTier: "not", override: null, overrideInEffect: false, overrideNote: null, overrideBy: null, overrideAt: null,
-    merged: 0, closedUnmerged: 0, open: 0, mergeRate: null, lastMerge: null, repos: [],
+    merged: 0, ruleMerged: 0, closedUnmerged: 0, open: 0, mergeRate: null, lastMerge: null, repos: [],
   };
 }
 

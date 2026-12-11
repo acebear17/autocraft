@@ -1427,6 +1427,15 @@ export async function loadSlotUse(db: Db, env: string, states: readonly Workspac
 }
 
 /**
+ * The enabled environments (loadEnvs) and the slot use of the workspaces in `states` of every environment, which slotUseOf narrows to
+ * one (slotUseColumns' rows), in one statement: what the session environment's pool reads (src/item/facts.ts loadPool).
+ */
+export async function loadEnvsAndSlotUse(db: Db, states: readonly WorkspaceStateName[], nowMs: number): Promise<{ envs: EnvRecord[]; use: Parameters<typeof slotUseOf>[0] }> {
+  const r = await kx.readColumns(db, { ...envsColumns(db, { enabled: true }), ...slotUseColumns(db, states) }, "task.loadEnvsAndSlotUse");
+  return { envs: envsOf(r.envs ?? [], r.running ?? [], r.logSteps ?? [], nowMs), use: r };
+}
+
+/**
  * The queries of loadSlotUse as columns (`kx.readColumns`), for a statement that reads them beside its own; without `env`, the
  * workspaces of every environment, which slotUseOf narrows to one.
  */

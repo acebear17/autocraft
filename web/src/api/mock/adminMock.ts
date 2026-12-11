@@ -30,6 +30,8 @@ const wait = <T>(v: T, ms = 50) => new Promise<T>((r) => setTimeout(() => r(stru
 interface Author {
   login: string;
   merged: number;
+  /** Merges by the automatic merge rule alone, not in `merged`. */
+  ruleMerged?: number;
   closed: number;
   open: number;
   lastMerge: string | null;
@@ -64,7 +66,7 @@ function buildAuthors(): Author[] {
     const merged = Math.floor(r() ** 2 * (heavy ? 60 : 8));
     const closed = Math.floor(r() ** 1.5 * (heavy ? 12 : 6));
     out.push({
-      login, merged, closed, open: Math.floor(r() ** 3 * 9), lastMerge: merged ? iso(r() * 60 * D) : null, repos: repos(1 + Math.floor(r() * (heavy ? 5 : 2))),
+      login, merged, ruleMerged: heavy ? Math.floor(merged / 6) : 0, closed, open: Math.floor(r() ** 3 * 9), lastMerge: merged ? iso(r() * 60 * D) : null, repos: repos(1 + Math.floor(r() * (heavy ? 5 : 2))),
       override: null, note: null, by: null, at: null,
     });
   }
@@ -249,7 +251,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
   const view = (a: Author): Contributor => {
     const c: Contributor = {
       login: a.login, tier: tierOf(a, rule), autoTier: autoTier(a, rule), override: a.override, overrideInEffect: a.override !== null && !a.otherAccount, overrideBy: a.by, overrideAt: a.at,
-      merged: a.merged, closedUnmerged: a.closed, open: a.open, mergeRate: rate(a), lastMerge: a.lastMerge, repos: a.repos,
+      merged: a.merged, ruleMerged: a.ruleMerged ?? 0, closedUnmerged: a.closed, open: a.open, mergeRate: rate(a), lastMerge: a.lastMerge, repos: a.repos,
     };
     if (me.role !== "viewer") c.overrideNote = a.note;
     return c;

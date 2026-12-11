@@ -7,6 +7,7 @@ import { afterEach, test } from "node:test";
 import type { DbStats } from "../src/db/index.ts";
 import { installFactsDeps, shadowFacts } from "../src/item/facts.ts";
 import { sweep, type SweepReport } from "../src/item/sweep.ts";
+import { refreshWriteSettings } from "./budgets/budget.ts";
 import { settled } from "./helpers/core-cost.ts";
 import { T1, type World } from "./world-db.ts";
 
@@ -24,7 +25,10 @@ shadowFacts(null);
 afterEach(() => { installFactsDeps({}); });
 
 const shown = (s: DbStats): string => `${s.statements} statements${s.roundTrips ? `, ${s.roundTrips} round trips` : ""}`;
-const metered = (w: World): Promise<{ value: SweepReport; stats: DbStats }> => w.db.meter(() => sweep(w.db, T1));
+const metered = async (w: World): Promise<{ value: SweepReport; stats: DbStats }> => {
+  await refreshWriteSettings(w.db);
+  return w.db.meter(() => sweep(w.db, T1));
+};
 
 test("a sweep where nothing changes costs no more at 60 items than at 10, and one where k change about a locked step each more", async () => {
   const small = await settled(10);
