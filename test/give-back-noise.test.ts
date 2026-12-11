@@ -26,7 +26,7 @@ function runsOf() {
   let id = 0;
   const runs: Run[] = [];
   const run = (taskId: number, n: number, claimed: number, o: Partial<Run>): void => {
-    runs.push({ id: ++id, taskId, kind: "review", repo: "app", number: 100 + taskId, try: n, claimedAt: iso(claimed), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: null, firstCallId: null, taskState: "done", ...o });
+    runs.push({ id: ++id, taskId, kind: "review", repo: "app", number: 100 + taskId, try: n, claimedAt: iso(claimed), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: null, firstCallId: null, taskState: "done", moved: false, ...o });
   };
   const back = (taskId: number, n: number, end: number, o: Partial<Run> = {}): void => run(taskId, n, end - 10 * M, { endedAt: iso(end), endKind: "infra", layer: "runner", error: backErr, ...o });
   return { runs, run, back };

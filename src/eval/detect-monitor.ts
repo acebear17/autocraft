@@ -308,10 +308,10 @@ type TaskRunRow = EvalFacts["taskRuns"][number];
 const noRoom = (r: TaskRunRow): boolean => r.endKind === "infra" && (r.error ?? "").startsWith(NO_ROOM);
 /**
  * A run end that says nothing about a failure, as the retry rule counts (src/data/task triesAt): a progress stop (kept as
- * `infra`), a source over its size limit (kept so too), a run whose task was cancelled while it ran (cancelledRun), no room, a call
- * given back by its Task Runner or a report lost with its session.
+ * `infra`), a source over its size limit (kept so too), a run whose task was cancelled while it ran (cancelledRun), a run at a head
+ * the PR had left (`moved`), no room, a call given back by its Task Runner or a report lost with its session.
  */
-const noFailure = (r: TaskRunRow): boolean => r.endKind === "infra" && (isStopLayer(r.layer) || r.layer === SOURCE_SIZE_LAYER || cancelledRun(r.endKind, r.layer, r.error) || noRoom(r)
+const noFailure = (r: TaskRunRow): boolean => r.endKind === "infra" && (isStopLayer(r.layer) || r.layer === SOURCE_SIZE_LAYER || cancelledRun(r.endKind, r.layer, r.error) || r.moved || noRoom(r)
   || (r.layer === "runner" && ((r.error ?? "").startsWith(GIVEN_BACK) || (r.error ?? "").startsWith(REPORT_LOST))));
 
 function rateDrops(out: Out, f: EvalFacts, m: MonitorFacts, now: number): void {

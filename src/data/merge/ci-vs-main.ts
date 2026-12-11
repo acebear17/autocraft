@@ -79,13 +79,25 @@ export type MainHead = Omit<Selectable<DB["main_ci"]>, "checks">;
  * Every default-branch head main_ci keeps for `repo` (at most its newest 50; without their check lists) and the stored failures of
  * each, read together: the inputs of a comparison with the default branch (src/mainci/no-new.ts). One round trip on Postgres.
  */
-export async function loadMainCiView(db: Db, repo: string): Promise<{ heads: MainHead[]; failures: Map<string, MainFailures> }> {
+export async function loadMainCiView(db: Db, repo: string): Promise<MainCiView> {
+  return (await loadMainCiViews(db, [repo])).get(repo)!;
+}
+
+/** A repo's default-branch heads and their stored failures by head (loadMainCiView). */
+export type MainCiView = { heads: MainHead[]; failures: Map<string, MainFailures> };
+
+/** loadMainCiView of each of `repos`, in the same one round trip: a repo with no kept head has an empty view. */
+export async function loadMainCiViews(db: Db, repos: readonly string[]): Promise<Map<string, MainCiView>> {
+  const out = new Map<string, MainCiView>(repos.map((r) => [r, { heads: [], failures: new Map() }]));
+  if (!repos.length) return out;
   const q = queryDb(db);
   const [heads, failures] = await db.together(() => Promise.all([
-    q.all(q.k.selectFrom("main.main_ci as m").select(kx.cols("main_ci", "m").filter((c) => c !== "m.checks")).where("m.repo", "=", repo)) as Promise<MainHead[]>,
-    q.all(q.k.selectFrom("main_ci_failures as f").select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"]).where("f.repo", "=", repo)),
+    q.all(q.k.selectFrom("main.main_ci as m").select(kx.cols("main_ci", "m").filter((c) => c !== "m.checks")).where(kx.inList(db, "m.repo", [...out.keys()]))) as Promise<MainHead[]>,
+    q.all(q.k.selectFrom("main_ci_failures as f").select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"]).where(kx.inList(db, "f.repo", [...out.keys()]))),
   ]));
-  return { heads, failures: new Map(failures.map((r) => [r.head_sha, failuresOf<MainFailures>(r)])) };
+  for (const h of heads) out.get(h.repo)?.heads.push(h);
+  for (const r of failures) out.get(r.repo)?.failures.set(r.head_sha, failuresOf<MainFailures>(r));
+  return out;
 }
 
 /** Stores the failures of a default-branch head; rows of the repo's heads main_ci no longer keeps go. */

@@ -13,9 +13,11 @@
 // A path whose cost a change cuts lowers its budget in the same change, so the next one cannot spend it again.
 import assert from "node:assert/strict";
 import { after, mock } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Db } from "../../src/db/index.ts";
 import { testRedirect } from "../../src/db/role.ts";
-import { withSettingsSnapshot } from "../../src/data/control/index.ts";
+import { loadTrackedRepos, settingsReading, withSettingsSnapshot } from "../../src/data/control/index.ts";
+import { readingMark } from "../../src/data/control/held.ts";
 import { startLatencyProxy, type LatencyProxy } from "../../scripts/latency-proxy.ts";
 import { connectDb } from "../helpers/raw-db.ts";
 import { grownSites, measure, type Measured } from "../helpers/query-count.ts";
@@ -89,9 +91,37 @@ function latency(): Promise<LatencyProxy> | undefined {
   return (proxy ??= startLatencyProxy({ host, port: Number(server.port || 5432) }, { delayMs: DELAY_MS }));
 }
 
+/** Connections a warmed handle has open, as a running service's pool has them: a path's reads that run at once each find one. */
+const WARM_CONNECTIONS = 4;
+
 /**
- * The handle a unit is measured on: on a TCP Postgres a second handle on its database through the latency proxy, warmed with
- * one read so the measured run finds a connection open; anywhere else the unit's own handle.
+ * Brings a fresh handle to the state a running service's handle is in, so the measured run counts the path's statements and not
+ * the handle's first use: its pool has connections open, it listens on the settings channel and holds its readings of the settings
+ * and the tracked repos (src/data/control/held.ts), and it has read how its writes begin (src/db/postgres.ts reads that once
+ * before a write's BEGIN, and again only after DOMAINS_TTL_MS).
+ */
+async function warmHandle(db: Awaited<ReturnType<typeof connectDb>>): Promise<void> {
+  await Promise.all(Array.from({ length: WARM_CONNECTIONS }, () => db.prepare("SELECT 1 AS one").get()));
+  for (const end = Date.now() + 10_000; readingMark(db) === null;) {
+    if (Date.now() > end) throw new Error("the measured handle does not listen on the settings channel after 10 s");
+    await sleep(20);
+  }
+  await Promise.all([settingsReading(db), loadTrackedRepos(db)]);
+  await refreshWriteSettings(db);
+}
+
+/**
+ * Reads the write settings into the handle's cache (src/db/postgres.ts, valid for DOMAINS_TTL_MS) by a write that changes no row:
+ * its BEGIN reads them. Called right before a metered run that is compared with another, so a slow machine cannot let the cache
+ * expire inside one of them and give it a statement the other lacks.
+ */
+export async function refreshWriteSettings(db: Awaited<ReturnType<typeof connectDb>>): Promise<void> {
+  await db.run(db.k.updateTable("jobs").set({ progress: null }).where("id", "<", 0));
+}
+
+/**
+ * The handle a unit is measured on: on a TCP Postgres a second handle on its database through the latency proxy, warmed as a
+ * running service's handle is (warmHandle); anywhere else the unit's own handle.
  */
 async function measuredHandle(u: BudgetUnit): Promise<{ db: Db; delayed: boolean; close(): Promise<void> }> {
   const p = latency();
@@ -101,7 +131,7 @@ async function measuredHandle(u: BudgetUnit): Promise<{ db: Db; delayed: boolean
   url.port = String((await p).port);
   const db = await connectDb(url.toString());
   try {
-    await db.prepare("SELECT 1 AS one").get();
+    await warmHandle(db);
   } catch (e) {
     await db.close().catch(() => {});
     throw e;
