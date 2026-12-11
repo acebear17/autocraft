@@ -9,7 +9,7 @@ import { readFailure, type CiFailure, type CompareRead, type FailedCheck, type R
 import { crashed, failedTargets, missedTests, summaryTests, testLocations } from "../core/failure-locations.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
-import { failureIds, failureKey, loadMainCiView, loadMainCiViews, type MainCiView, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun, type MainFailures, type MainHead, type PrHeadFailures } from "../data/merge/index.ts";
+import { failureIds, failureKey, loadMainCiView, type MainCiView, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun, type MainFailures, type MainHead, type PrHeadFailures } from "../data/merge/index.ts";
 import { SETTLED, type LatestMainHead } from "../data/mirror/index.ts";
 import { logSignals } from "../task/ci-triage.ts";
 import { slugOf } from "../owners.ts";
@@ -162,11 +162,6 @@ export class MainView {
 
   static of(v: MainCiView): MainView {
     return new MainView(v.heads, v.failures);
-  }
-
-  /** The views of `repos`, read in one round trip (loadMainCiViews). */
-  static async loadMany(db: Db, repos: readonly string[]): Promise<Map<string, MainView>> {
-    return new Map([...(await loadMainCiViews(db, repos))].map(([r, v]) => [r, MainView.of(v)]));
   }
 
   row(sha: string): MainHead | undefined {
@@ -338,7 +333,7 @@ export const readHead: HeadRead = readHeadLive;
 export type HeadReadsInTx = { given?: ReadonlyMap<string, Reading>; missed?: () => void; stored?: StoredReads };
 export type StoredReads = {
   prHead?: (repo: string, head: string) => PrHeadFailures | null | undefined; latestMain?: (repo: string) => LatestMainHead | null | undefined;
-  /** A repo's default-branch view as the caller's load read it (MainView.loadMany): read once per repo for all its comparisons. */
+  /** A repo's default-branch view as the caller's load read it: read once per repo for all its comparisons. */
   mainView?: (repo: string) => Promise<MainView>;
 };
 

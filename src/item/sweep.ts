@@ -97,7 +97,7 @@ export type SweepDeps = {
    * The steps of the items of a page whose dry run would read or write, in rounds (src/item/batch.ts reduceRound): one facts load
    * and one write for the round's items, and an item's own locked step only where the round cannot take it.
    */
-  recheckRound: (db: Db, items: readonly ItemKey[], at: string) => Promise<Map<string, RoundOutcome>>;
+  recheckRound: (db: Db, items: readonly ItemKey[], at: string, stop?: () => Promise<boolean>) => Promise<Map<string, RoundOutcome>>;
   mergeCallsLive: typeof mergeCallsLive;
   /** Lifts the merge breakers left by post-merge reviews, which no longer pause merges (src/item/merge-breaker.ts). */
   liftPostMergeTrips: (db: Db) => Promise<string[]>;
@@ -121,7 +121,7 @@ export const SWEEP_DEPS: SweepDeps = {
   preloadFactsMany: (db, items, now, o) => preloadFactsMany(db, items, now, o),
   dryRecheck: (db, item, at, loaded) => sweepDry(db, item, at, loaded),
   recheckItem: (db, item, at, o) => recheckItem(db, item, at, "sweep", o),
-  recheckRound: (db, items, at) => reduceRound(db, items.map((item) => ({ item, events: [], at, kind: "sweep" })), undefined, { ownIfLoadFails: true }),
+  recheckRound: (db, items, at, stop) => reduceRound(db, items.map((item) => ({ item, events: [], at, kind: "sweep" })), undefined, { ownIfLoadFails: true, ...(stop ? { stop } : {}) }),
   mergeCallsLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftPostMergeTrips: (db) => liftPostMergeTrips(db), rowsOffMirror: itemData.rowsOffMirror,
   strandedTasks: taskData.strandedTasks,
   reduceItem: (db, event) => reduceItem(db, event),
@@ -263,7 +263,8 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
     for await (const page of pages(db, d, SWEPT_STATES, start)) {
       if (last && o.timeUp && await o.timeUp()) { report.resumeAfter = last; return; }
       const read = await readPage(page);
-      const reran: ItemKey[] = [];
+      const lastBefore = last;
+      let reran: ItemKey[] = [];
       // `full`: the items that took a step beyond their dry run, or failed; `again`: those whose rows are read again for the check.
       const full = new Set<string>(), again = new Set<string>();
       // The items whose dry run reads or writes, with the rows their page read: their steps run in rounds after the dry runs.
@@ -303,24 +304,47 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
         }
       }
       if (round.length) {
-        let done: Map<string, RoundOutcome>;
-        try {
-          done = await d.recheckRound(db, round.map((x) => x.item), now);
-        } catch (e) {
-          if (e instanceof JobEndedError || currentScope()?.ended) throw e;
-          done = new Map(round.map((x) => [itemId(x.item), { ok: false, error: e }]));
+        const items = round.map((x) => x.item);
+        // The job's time slice also ends the round: the items it reaches no step for (each would take its own) are left to the next
+        // sweep. A sweep that re-ran no item before goes on without the slice, so every sweep re-runs at least one.
+        const run = async (todo: ItemKey[], stop?: () => Promise<boolean>): Promise<Map<string, RoundOutcome>> => {
+          try {
+            return await d.recheckRound(db, todo, now, stop);
+          } catch (e) {
+            if (e instanceof JobEndedError || currentScope()?.ended) throw e;
+            return new Map(todo.map((k) => [itemId(k), { ok: false, error: e }]));
+          }
+        };
+        const done = await run(items, o.timeUp);
+        const firstLeft = (): number => reran.findIndex((k) => round.some((x) => itemId(x.item) === itemId(k)) && !done.has(itemId(k)));
+        if (firstLeft() === 0 && lastBefore === null) {
+          const left = items.filter((k) => !done.has(itemId(k)));
+          for (const [id, v] of await run(left)) done.set(id, v);
         }
         for (const { item, before } of round) {
           const id = itemId(item);
-          full.add(id);
           const r = done.get(id);
-          if (r?.ok) {
-            correct(item, before, r.reduced);
-            if (r.reduced.changed) again.add(id);
+          if (!r) continue;
+          full.add(id);
+          if (r.ok) {
+            // A step that changed nothing corrected nothing, though the row may have moved by an event since the page read it.
+            if (r.reduced.changed) {
+              correct(item, before, r.reduced);
+              again.add(id);
+            }
           } else {
             again.add(id);
-            failed(item, "the re-run", r ? r.error : new Error("the round gave no outcome"));
+            failed(item, "the re-run", r.error);
           }
+        }
+        // The re-runs of this sweep end before the first item the round left: the items after it are re-run by the next sweep.
+        const cut = firstLeft();
+        if (cut >= 0) {
+          report.checked -= reran.length - cut;
+          reran = reran.slice(0, cut);
+          last = reran.at(-1) ?? lastBefore;
+          report.resumeAfter = last;
+          stopped = true;
         }
       }
       // The cursor is saved after the page's steps: a restart repeats at most the page's, which cost what one item's do.

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
-import { saveMainFailures, savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
+import { loadMainCiViews, saveMainFailures, savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
 import { noNewFailures } from "../src/mainci/no-new.ts";
 import type { PrFacts } from "../src/item/contract.ts";
 
@@ -587,4 +587,22 @@ test("failures the default branch fixed since go to a car while its newest head 
   await head(fixedRedElse, t3, ["a::t9"]);
   const car = await plan("2026-11-29T03:30:00.000Z");
   assert.ok(car.type === "merge", `the default branch fixed the PR's failure: ${car.why}`);
+});
+
+test("the default-branch views of several repos, read together, give each repo its own heads and stored failures", async () => {
+  const db = await connectDb(":memory:");
+  await putRepos(db, [{ name: "app" }, { name: "lib" }]);
+  const at = "2026-11-29T00:00:00.000Z";
+  const check: CheckFailures = { steps: [], tests: ["t"], summary: null, bad: null, runId: 1 };
+  for (const [repo, sha] of [["app", "a".repeat(40)], ["lib", "b".repeat(40)]] as const) {
+    await db.run(db.k.insertInto("main_ci").values({ repo, head_sha: sha, branch: "main", state: "red", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at }));
+    await saveMainFailures(db, { repo, headSha: sha, state: "read", keys: { [`${repo} / test`]: check }, reason: null, readAt: at });
+  }
+  const views = await loadMainCiViews(db, ["app", "lib", "none"]);
+  assert.deepEqual(views.get("app")?.heads.map((h) => h.head_sha), ["a".repeat(40)]);
+  assert.deepEqual([...views.get("app")!.failures.keys()], ["a".repeat(40)]);
+  assert.deepEqual(views.get("lib")?.heads.map((h) => h.head_sha), ["b".repeat(40)]);
+  assert.deepEqual(Object.keys(views.get("lib")!.failures.get("b".repeat(40))!.keys), ["lib / test"]);
+  assert.deepEqual(views.get("none")?.heads, [], "a repo with no kept head has an empty view");
+  await db.close();
 });

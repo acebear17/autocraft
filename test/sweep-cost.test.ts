@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { DbStats } from "../src/db/index.ts";
 import { installFactsDeps, shadowFacts } from "../src/item/facts.ts";
-import { sweep, type SweepReport } from "../src/item/sweep.ts";
+import { sweep, SWEEP_DEPS, type SweepReport } from "../src/item/sweep.ts";
 import { refreshWriteSettings } from "./budgets/budget.ts";
 import { settled } from "./helpers/core-cost.ts";
 import { T1, type World } from "./world-db.ts";
@@ -65,4 +65,18 @@ test("a sweep where nothing changes costs no more at 60 items than at 10, and on
   const after = await metered(large);
   assert.deepEqual(after.value.corrected, [], "the next sweep corrects nothing");
   assert.ok(after.stats.statements <= quiet60.stats.statements, "and costs what a sweep where nothing changes costs");
+});
+
+test("a row whose wait an event moves between the page's read and its round, where the round finds nothing to do, is no correction", async () => {
+  const w = await settled(10);
+  // Item 7 waits on a stale layer when the page reads it; an event puts it back on the workspace before its round runs.
+  await w.db.prepare("UPDATE item_state SET wait_ref = 'pod' WHERE repo = 'app' AND number = 7").run();
+  const report = await sweep(w.db, T1, {
+    recheckRound: async (db, items, at, stop) => {
+      await w.db.prepare("UPDATE item_state SET wait_ref = 'workspace', version = version + 1 WHERE repo = 'app' AND number = 7").run();
+      return await SWEEP_DEPS.recheckRound(db, items, at, stop);
+    },
+  });
+  assert.deepEqual(report.corrected, [], "no missed event is reported");
+  assert.deepEqual(report.violations, [], "and no fault");
 });

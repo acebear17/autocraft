@@ -1112,32 +1112,35 @@ const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "opti
 /** `round`: the rows a round read (gather with `oneQuery`), which answer `heads` for the repos it asked. */
 /**
  * `view`: a repo's default-branch heads with their stored failures, which every comparison with the default branch of the load
- * reads (noNewFailures); `views` reads those of several repos at once, before the comparisons that need them.
+ * reads (noNewFailures), read when the first comparison of the repo needs it. Like the round's heads, it is as fresh as the load.
  */
 type RepoReads = {
   heads: (repo: string) => Promise<MainHeadSummary[]>; red: (repo: string) => Promise<RedMainState>; round: RoundRows | null;
-  view: (repo: string) => Promise<MainView>; views: (repos: readonly string[]) => Promise<void>;
+  view: (repo: string) => Promise<MainView>;
   /** A repo's known flakes (loadFlakes), read once per load: the first read's `since` serves its other items. */
   flakes: typeof loadFlakes;
 };
+
+/** `read` of `key` once per load: a read that fails is not kept, so the next use reads again. */
+function once<T>(kept: Map<string, Promise<T>>, key: string, read: () => Promise<T>): Promise<T> {
+  const held = kept.get(key);
+  if (held) return held;
+  const p = read();
+  kept.set(key, p);
+  void p.catch(() => { if (kept.get(key) === p) kept.delete(key); });
+  return p;
+}
 
 function loadCache(db: Db): RepoReads {
   const heads = new Map<string, Promise<MainHeadSummary[]>>(), red = new Map<string, Promise<RedMainState>>();
   const views = new Map<string, Promise<MainView>>(), flakes = new Map<string, ReturnType<typeof loadFlakes>>();
   const reads: RepoReads = {
-    flakes: (db, repo, since) => flakes.get(repo) ?? flakes.set(repo, loadFlakes(db, repo, since)).get(repo)!,
+    flakes: (db, repo, since) => once(flakes, repo, () => loadFlakes(db, repo, since)),
     heads: (repo) => (reads.round?.asked.has(`mainCi:${repo}`) ? Promise.resolve(reads.round.mainCi.get(repo) ?? [])
       : heads.get(repo) ?? heads.set(repo, loadMainCi(db, { repos: [repo] }).then((m) => m.get(repo) ?? [])).get(repo)!),
     red: (repo) => red.get(repo) ?? red.set(repo, redMainState(db, repo)).get(repo)!,
     round: null,
-    view: (repo) => views.get(repo) ?? views.set(repo, MainView.load(db, repo)).get(repo)!,
-    views: async (repos) => {
-      const todo = [...new Set(repos)].filter((r) => !views.has(r));
-      if (!todo.length) return;
-      const many = MainView.loadMany(db, todo);
-      for (const r of todo) views.set(r, many.then((m) => m.get(r)!));
-      await Promise.all(todo.map((r) => views.get(r)));
-    },
+    view: (repo) => once(views, repo, () => MainView.load(db, repo)),
   };
   return reads;
 }
@@ -2272,9 +2275,6 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
       ids.length ? loadTasks(db, ids).then((m) => { for (const id of ids) g.later.set(needKey({ kind: "task", id }), m.get(id) ?? null); }) : null,
       ...rest.map(async (n) => { g.later.set(needKey(n), await one(n)); }),
     ]));
-    // The comparisons with the default branch read each repo's view once, for every repo in one round trip.
-    const compared = needs.flatMap((n) => (live(n) && (n.kind === "no-new" || n.kind === "from-default") ? [n.item.repo] : []));
-    if (compared.length) await repoReads.views(compared);
     for (const n of needs) if (live(n)) g.later.set(needKey(n), await one(n));
   };
 }
