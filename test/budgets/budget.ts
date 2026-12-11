@@ -107,7 +107,15 @@ async function warmHandle(db: Awaited<ReturnType<typeof connectDb>>): Promise<vo
     await sleep(20);
   }
   await Promise.all([settingsReading(db), loadTrackedRepos(db)]);
-  // A write that changes no row: its BEGIN reads the write settings.
+  await refreshWriteSettings(db);
+}
+
+/**
+ * Reads the write settings into the handle's cache (src/db/postgres.ts, valid for DOMAINS_TTL_MS) by a write that changes no row:
+ * its BEGIN reads them. Called right before a metered run that is compared with another, so a slow machine cannot let the cache
+ * expire inside one of them and give it a statement the other lacks.
+ */
+export async function refreshWriteSettings(db: Awaited<ReturnType<typeof connectDb>>): Promise<void> {
   await db.run(db.k.updateTable("jobs").set({ progress: null }).where("id", "<", 0));
 }
 
