@@ -48,7 +48,7 @@ import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.
 import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, olderVersion, settingsOf, WORKSPACE_HELPER, type RemoteView } from "./view.ts";
 import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
-import { outsideJob } from "../runner/job-scope.ts";
+import { currentScope, outsideJob } from "../runner/job-scope.ts";
 
 export { judges, olderVersion, roleFits, runnerTakes, WORKSPACE_HELPER };
 export type { Cand };
@@ -1201,13 +1201,30 @@ class CallPoller {
 
   /**
    * The next poll of call `id`: the first at once, later ones at its next read (see CallPoller), which comes by `by` at the latest
-   * when the caller's wait limit (maxWaitMs, a follow-up's stick) falls due then.
+   * when the caller's wait limit (maxWaitMs, a follow-up's stick) falls due then. A job's wait throws its JobEndedError as soon as
+   * the job is cut (killed, abandoned): the poller's reads are no job's, and a call read on its wakes may not be read again for
+   * minutes, so the cut job would otherwise run on until then.
    */
   next(id: number, by: number = Infinity): Promise<Polled> {
+    const signal = currentScope()?.signal;
+    if (signal?.aborted) return Promise.reject(signal.reason as Error);
     return new Promise((resolve, reject) => {
+      const onAbort = (): void => {
+        const list = this.#waiting.get(id);
+        const rest = list?.filter((w) => w !== waiter) ?? [];
+        if (rest.length) this.#waiting.set(id, rest);
+        else this.#waiting.delete(id);
+        reject(signal!.reason as Error);
+      };
+      const waiter = {
+        resolve: (p: Polled) => { signal?.removeEventListener("abort", onAbort); resolve(p); },
+        reject: (e: unknown) => { signal?.removeEventListener("abort", onAbort); reject(e); },
+        by,
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       const list = this.#waiting.get(id);
-      if (list) list.push({ resolve, reject, by });
-      else this.#waiting.set(id, [{ resolve, reject, by }]);
+      if (list) list.push(waiter);
+      else this.#waiting.set(id, [waiter]);
       this.#schedule();
     });
   }
