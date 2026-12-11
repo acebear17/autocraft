@@ -495,7 +495,40 @@ test("a session that fails after its last tool calls' execs never started waits 
   await t.close();
 });
 
-test("a task cancelled between a turn's stop check and its queue gets no call noted on its run: the call is withdrawn and the try stops", async () => {
+test("a task cancelled just before a turn queues its call gets no call: the queue refuses, the run notes none and the try stops", async () => {
+  const t = await testDatabase();
+  try {
+    const db = await t.open({ app: true });
+    await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
+    await putRepos(db, { name: item.repo, owner: "storytold", visibility: "public" });
+    const now = new Date().toISOString();
+    await db.run(db.k.insertInto("items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
+    const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: item.repo, base_sha: HEAD1, env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
+    let review: Awaited<ReturnType<typeof insertTask>> | null = null;
+    // The inputs are placed in the workspace, and the task is cancelled right after: the turn's queue is the next look at it.
+    const workspace: WorkspaceDeps = {
+      async workspaceFor(_d, s, seed) { return { id: String(ws), repo: s.item.repo, head: seed.ref ?? HEAD1 }; },
+      async placeInputs() { await moveTask(db, review!.id, ["running"], { state: "cancelled", at: now }); },
+      async readChange() { return null; }, async releaseWorkspace() {},
+    };
+    review = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD1 }, now);
+    assert.ok(await moveTask(db, review.id, ["queued"], { state: "running", at: now }));
+    const run = await insertRun(db, { taskId: review.id, try: 1, runner: { login: "op", helper: null }, callId: null, workspaceId: null, claimedAt: now });
+    const kind: KindModule = { kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "Review the change.", scopeSentence: () => null, end: () => { throw new Error("no report"); } };
+    const inputs: SessionDeps["inputs"] = {
+      item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
+      reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false, consumers: async () => [],
+    };
+    await assert.rejects(runTask(db, { ...review, state: "running" }, run, kind, { ...sessionDeps, workspace, inputs }), TaskStoppedError);
+    assert.equal((await db.all(db.k.selectFrom("remote_calls").select("id"))).length, 0, "the turn queued no call");
+    assert.equal((await db.get(db.k.selectFrom("workspaces").select("remote_call_id").where("id", "=", ws)))!.remote_call_id, null, "the workspace is bound to no call");
+    assert.equal((await db.get(db.k.selectFrom("task_runs").select("call_id").where("id", "=", run.id)))!.call_id, null, "the run notes no call");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a task cancelled between a pass turn's stop check and its queue gets its call withdrawn, and the try stops", async () => {
   const t = await testDatabase();
   try {
     const db = await t.open({ app: true });
@@ -511,22 +544,28 @@ test("a task cancelled between a turn's stop check and its queue gets no call no
     const review = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD1 }, now);
     assert.ok(await moveTask(db, review.id, ["queued"], { state: "running", at: now }));
     const run = await insertRun(db, { taskId: review.id, try: 1, runner: { login: "op", helper: null }, callId: null, workspaceId: null, claimedAt: now });
-    const kind: KindModule = { kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "Review the change.", scopeSentence: () => null, end: () => { throw new Error("no report"); } };
+    // A pass turn queues its call without noting it on the run (its record keeps it): the turn checks the task after queueing.
+    const kind: KindModule = {
+      kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "Review the change.", scopeSentence: () => null, end: () => { throw new Error("no report"); },
+      passes: async (_db, c) => {
+        await c.turn("Look at the change.", { promptId: "task.review.find", model: "opus", effort: "medium" }, null, { key: "pass 0" });
+        throw new Error("the pass went on");
+      },
+    };
     const inputs: SessionDeps["inputs"] = {
       item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
       reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false, consumers: async () => [],
     };
-    // The stop check before the turn finds the task running, and the task is cancelled right after it.
+    // The pass turn's stop check finds the task running, and the task is cancelled right after it.
     const taskState: SessionDeps["taskState"] = async () => {
       await moveTask(db, review.id, ["running"], { state: "cancelled", at: now });
       return "running";
     };
     await assert.rejects(runTask(db, { ...review, state: "running" }, run, kind, { ...sessionDeps, workspace, inputs, taskState }), TaskStoppedError);
     const calls = await db.all(db.k.selectFrom("remote_calls").select(["state", "error"]));
-    assert.equal(calls.length, 1, "the turn queued its call");
+    assert.equal(calls.length, 1, "the pass queued its call");
     assert.equal(calls[0]!.state, "failed");
     assert.match(String(calls[0]!.error), /withdrawn: task \d+ is cancelled/);
-    assert.equal((await db.get(db.k.selectFrom("task_runs").select("call_id").where("id", "=", run.id)))!.call_id, null, "the run notes no call");
   } finally {
     await t.close();
   }

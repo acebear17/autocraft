@@ -80,3 +80,29 @@ test("the lint-timeout question names the step, says the cap is AutoCraft's, and
   assert.ok(/answer with instructions/i.test(ask.text) && /new code is released/.test(ask.text), "it names what a person can do");
   assert.ok(!/raise the step|split the lint|answer yes/i.test(ask.text), "it does not ask for what nobody can do from the item");
 });
+
+test("a lint-timeout whose PR head moved during the lint ends the task without asking, while the same head or an issue still asks", () => {
+  const task: Task = {
+    id: 5, item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: HEAD,
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: NOW, endedAt: null,
+  };
+  const detail = "the clippy step of lint task 9 hit its 60-minute cap (3600 s) at aaa1111a, as lint task 8 did before";
+  const end: RunEnd = { end: "outcome", outcome: "failed", why: "the gate refused", cannot: { rule: "lint-timeout", detail } };
+  const ended: ItemEvent = { item, at: NOW, kind: "run-ended", taskId: 5, runId: 1 };
+
+  const moved = applyIntent(row("pr", { parts: [{ n: 1, title: "p", source: "review", blocking: false, state: "planned", recommended: true }] }), ended, { facts: pr({}, { head: MOVED }), task, end });
+  const move = moved.moves.find((m) => m.id === 5);
+  assert.equal(move?.patch.state, "done", "the task still ends failed");
+  assert.equal(move?.patch.outcome, "failed");
+  assert.equal(move?.patch.result?.cannot?.rule, "lint-timeout");
+  assert.deepEqual(moved.asks, [], "no stale lint-timeout question is asked once the PR head moved");
+  assert.equal(moved.row.parts[0]?.state, "planned", "recommended parts are not un-planned for a stale head");
+
+  const sameHead = applyIntent(row("pr"), ended, { facts: pr({}, { head: HEAD }), task, end });
+  const sameAsk = sameHead.asks[0];
+  assert.ok(sameAsk?.kind === "cannot" && sameAsk.cause.kind === "cannot" && sameAsk.cause.rule === "lint-timeout", "at the same PR head, the lint-timeout question is still asked");
+
+  const onIssue = applyIntent(row("issue"), ended, { facts: issue({}, MOVED), task, end });
+  const issueAsk = onIssue.asks[0];
+  assert.ok(issueAsk?.kind === "cannot" && issueAsk.cause.kind === "cannot" && issueAsk.cause.rule === "lint-timeout", "on an issue, a default-branch move does not suppress the lint-timeout question");
+});

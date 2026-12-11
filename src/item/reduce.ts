@@ -14,7 +14,7 @@ import { loadCars, releaseEjection } from "../data/merge/index.ts";
 import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
-import { readWaitState, waitHolds } from "./wait-check.ts";
+import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next } from "./next.ts";
 import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
@@ -301,9 +301,11 @@ async function recheckSome(db: Db, event: RecheckEvent, items: readonly ItemKey[
     else round.push(item);
   }
   // An item woken by its wait's own key ends on what that key names while its wait holds (src/item/wait-check.ts waitHolds): the
-  // rows and what the keys name are read for all of them in one wave. Any doubt, or a failed read, goes on to the round.
+  // rows and what the keys name are read for all of them in one wave, what they share (the pool, the settings) once for all of them
+  // (waitReads). Any doubt, or a failed read, goes on to the round.
   if (keyed.length) {
-    const quick = await db.read(() => db.together(() => Promise.all(keyed.map((x) => Promise.all([d.lockItemRow(db, x.item), d.readWaitState(db, x.item, x.on, event.at)])))))
+    const reads = waitReads(db, keyed, event.at);
+    const quick = await db.read(() => db.together(() => Promise.all(keyed.map((x) => Promise.all([d.lockItemRow(db, x.item), d.readWaitState(db, x.item, x.on, event.at, reads)])))))
       .catch(() => null);
     for (const [i, x] of keyed.entries()) {
       const [seenRow, state] = quick?.[i] ?? [null, null];
@@ -963,9 +965,9 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       const block: CannotBlock = { ...end.cannot, detail: textOr(end.cannot.detail) ?? (textOr(end.why, end.result?.summary)?.replace(/\.+$/, "") || noDetail(task)) };
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: block }, null, { tries: task.tries + 1 });
-      // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix.
-      if (task.trigger.carFix) return;
+      // A car's CI fix asks nobody, and neither does a lint-timeout whose PR head moved during the lint: its question would end at once.
       const rule = block.rule;
+      if (task.trigger.carFix || (rule === "lint-timeout" && liveHead !== null && task.headAtStart !== null && liveHead !== task.headAtStart)) return;
       const refused = rule === "fork-workflows" || rule === "cannot-push" ? rule : null;
       if (refused && carries(row, task, refused, carry)) {
         carryOut(it, task, block.detail, at, { kind: "cannot", rule: refused, detail: block.detail, triesLeft: tries.work + 1 < WORK_TRIES_MAX, ...(block.onHead && { onHead: true as const }) });

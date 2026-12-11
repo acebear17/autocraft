@@ -169,10 +169,10 @@ export function steerTracker(db: Db, task: Task, runId: number, read: () => Prom
     const r = await active();
     const adopted = o.adopt === undefined ? null : Number(o.adopt);
     const ids: number[] = adopted === null ? [] : [adopted];
-    const noted = o.noted;
+    const notes = o.notes;
     let req: TurnRequest = {
       ...o, queued: async (id) => { ids.push(Number(id)); await o.queued?.(id); },
-      ...(noted && { noted: async (id: string) => { ids.push(Number(id)); return await noted(id); } }),
+      ...(notes && { notes: { ...notes, told: (id: string) => { ids.push(Number(id)); notes.told?.(id); } } }),
     };
     // The record each call of this turn is informed of; null: none.
     let at: number | null = null;

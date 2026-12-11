@@ -1,7 +1,8 @@
 // Call reads (package runners-a).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { indexedBy, inList, literal, ref, schemaEb } from "../../db/kx.ts";
+import { indexedBy, inList, literal, ref, schemaEb, type AnyEb } from "../../db/kx.ts";
+import type { Expression, SqlBool } from "kysely";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { aliveOf, goneCallExpr } from "./calls-expiry.ts";
 import { loadQueueFor } from "./calls-queue-load.ts";
@@ -16,9 +17,13 @@ export async function loadCalls(db: Db, ids: number[]): Promise<Map<number, Call
   return callsOf(await queryDb(db).all(callsQuery(db, ids)));
 }
 
+/** The calls a query reads: by id, or those a condition on `remote_calls.id` names (a subquery of another statement's rows). */
+export type CallIds = readonly number[] | ((eb: AnyEb) => Expression<SqlBool>);
+const callIdsWhere = (db: Db, ids: CallIds) => (typeof ids === "function" ? ids : inList(db, "id", [...ids], "bigint"));
+
 /** The query of loadCalls, for a statement that reads it beside its own; callsOf maps its rows. */
-export const callsQuery = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("main.remote_calls")
-  .select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at"]).where(inList(db, "id", [...ids], "bigint"));
+export const callsQuery = (db: Db, ids: CallIds) => queryDb(db).k.selectFrom("main.remote_calls")
+  .select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at"]).where(callIdsWhere(db, ids) as never);
 
 /** Call summaries by id, as loadCalls gives them. Pure. */
 export function callsOf(rows: readonly Record<string, any>[]): Map<number, CallSummary> {
@@ -66,8 +71,8 @@ export type CallOrigin = { parentId: number | null; stdin: string | null };
  * The query of loadCallOrigin for calls `ids`, for a statement that reads it beside its own; callOriginOf maps a row. The bundle,
  * which holds the whole stdin, is read only for a call queued with no base_stdin.
  */
-export const callOriginsQuery = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("main.remote_calls")
-  .select((eb) => ["id", "parent_id", "base_stdin", eb.case().when("base_stdin", "is", null).then(eb.ref("bundle")).end().as("bundle")]).where(inList(db, "id", [...ids], "bigint"));
+export const callOriginsQuery = (db: Db, ids: CallIds) => queryDb(db).k.selectFrom("main.remote_calls")
+  .select((eb) => ["id", "parent_id", "base_stdin", eb.case().when("base_stdin", "is", null).then(eb.ref("bundle")).end().as("bundle")]).where(callIdsWhere(db, ids) as never);
 
 /** A row of callOriginsQuery as loadCallOrigin gives it: the prompt from the bundle when no base_stdin was kept. Pure. */
 export function callOriginOf(r: { parent_id: unknown; base_stdin: string | null; bundle: string | null }): CallOrigin {
@@ -142,9 +147,12 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
 /** Marks the done and failed calls that were read and clears their replies, so each is handed out once, a done one can no longer be adopted, and a failed one no longer wakes a park. 1 statement. */
 export async function takeReplies(db: Db, ids: number[], nowMs: number): Promise<void> {
   if (!ids.length) return;
-  const q = queryDb(db);
-  await q.run(q.k.updateTable("main.remote_calls").set({ reply: null, consumed_at: nowMs }).where(inList(db, "id", ids, "bigint")).where("state", "in", ["done", "failed"]).where("consumed_at", "is", null));
+  await queryDb(db).run(takeRepliesQuery(db, ids, nowMs));
 }
+
+/** takeReplies's statement, for a write that sends it with its own (a compare-and-set on the calls' own rows). */
+export const takeRepliesQuery = (db: Db, ids: readonly number[], nowMs: number) =>
+  queryDb(db).k.updateTable("main.remote_calls").set({ reply: null, consumed_at: nowMs }).where(inList(db, "id", [...ids], "bigint")).where("state", "in", ["done", "failed"]).where("consumed_at", "is", null);
 
 /** `GROUP BY job_id`: whether each job has queued calls (for a caller that polls) and when the last lease was taken. */
 export async function loadRemoteQueueStates(db: Db, jobIds: number[], now: number): Promise<Map<number, { queued: boolean; lastLeaseAt: number | null }>> {

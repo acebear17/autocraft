@@ -334,12 +334,11 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
   for (const c of landing.slice(0, -1)) {
     try { await ctx.ci.cancel(c); } catch (e) { ctx.log(`  ${c.branch}: runs not cancelled: ${String((e as Error).message ?? e).slice(0, 160)}`); }
   }
-  const approver = new Map(ctx.queue.map((w) => [w.item.number, w.approver]));
   const runId = `train:${repo}:${at}`;
   for (const c of landing) {
     await recordCarLanded(ctx.db, {
       repo, car: c.id, at, mainSha: sha, runId, by: ACTOR,
-      members: c.members.filter((m) => !moved.has(m.number)).map((m) => ({ number: m.number, head: m.head, path: approver.get(m.number) === null ? "rule" : "maintainer" })),
+      members: c.members.filter((m) => !moved.has(m.number)).map((m) => ({ number: m.number, head: m.head })),
     });
   }
   for (const c of landing) {

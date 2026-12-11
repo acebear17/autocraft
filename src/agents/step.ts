@@ -180,10 +180,7 @@ export async function runModelStep<I, V, C = void>(db: Db, step: ClaudeStep<I, V
     if (u.sink) {
       if (u.keepEarlier) await keepEarlierUsage(db, u.run, [u.agent]);
       u.sink.push(row);
-    } else if (u.keepEarlier) {
-      // The rename and the new row commit together: a crash between them would leave the old row renamed and no new one.
-      await db.write(async () => { await keepEarlierUsage(db, u.run, [u.agent]); await saveUsages(db, [row]); });
-    } else await saveUsages(db, [row]);
+    } else await saveUsages(db, [row], { keepEarlier: u.keepEarlier });
   }
   if (untaken) throw untaken;
   const runId = opts.usage?.run;
