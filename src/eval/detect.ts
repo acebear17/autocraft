@@ -259,6 +259,9 @@ const sourceSize = (r: Run): boolean => r.endKind === "infra" && r.layer === SOU
  */
 const stopped = (r: Run): boolean => r.endKind === "infra" && (r.layer === CANCELLED_LAYER || (r.layer === "runner" && (r.error ?? "").startsWith("the job was stopped:")));
 
+/** A run that ended at a head the PR had left: the work of the new head supersedes it, as the retry rule counts it (no try). */
+const superseded = (r: Run): boolean => r.endKind === "infra" && r.moved;
+
 /**
  * Whether a given-back run counts as a failure of its step. The designed hand-off re-queues the task at once (src/task/retry.ts),
  * and its next run is claimed once a runner has room and a workspace slot is free, which on a busy day can take minutes; so how
@@ -297,7 +300,7 @@ function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: n
     runs.forEach((r, i) => place.set(r, { runs, i }));
   }
   const failed = f.taskRuns.filter((r) => r.error && r.endedAt && Date.parse(r.endedAt) >= day && (r.endKind === "infra" || r.outcome === "failed")
-    && !stopped(r) && !sourceSize(r) && (!givenBack(r) || giveBackCounts(place.get(r)!.runs, place.get(r)!.i, now)));
+    && !stopped(r) && !sourceSize(r) && !superseded(r) && (!givenBack(r) || giveBackCounts(place.get(r)!.runs, place.get(r)!.i, now)));
   for (const [k, rows] of groupBy(failed, (r) => `${r.kind}\u0000${normalizeError(r.error!)}`)) {
     if (rows.length < L.failuresPerDay) continue;
     const [kind, norm] = k.split("\u0000") as [string, string];
@@ -307,7 +310,7 @@ function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: n
     const rows = all.filter((r) => !sourceSize(r));
     if (rows.length < L.taskRunsPerDay) continue;
     for (const r of rows) {
-      const end = r.endedAt === null ? "running" : r.endKind === "infra" && r.layer === CANCELLED_LAYER ? "cancelled" : r.endKind === "infra" ? `infrastructure failure${r.layer ? ` (${r.layer})` : ""}` : r.outcome ?? "ended";
+      const end = r.endedAt === null ? "running" : r.endKind === "infra" && r.layer === CANCELLED_LAYER ? "cancelled" : superseded(r) ? "superseded by a new head" : r.endKind === "infra" ? `infrastructure failure${r.layer ? ` (${r.layer})` : ""}` : r.outcome ?? "ended";
       collect(out, `retries:${r.kind}`, "retries", { id: `run:${r.id}`, at: r.claimedAt, note: `${r.kind} task ${r.taskId} try ${r.try}: ${end} (${rows.length} runs of this task in 24 h)`, ref: runRef(r) });
     }
   }

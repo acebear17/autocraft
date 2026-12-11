@@ -214,7 +214,7 @@ test("a resumed workspace pod is timed from when it was made, a workspace's firs
   pod(3, "ws-3-a", claimed + 10 * M, 5, 20);
   const run = (id: number, workspaceId: number): EvalFacts["taskRuns"][number] => ({
     id, taskId: id, kind: "ci-fix", repo: "app", number: id, try: 1, claimedAt: iso(claimed), endedAt: iso(claimed + 2 * H), endKind: "done", outcome: "pushed",
-    layer: null, error: null, workspaceId, firstCallId: null, taskState: "done",
+    layer: null, error: null, workspaceId, firstCallId: null, taskState: "done", moved: false,
   });
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [run(11, 1), run(12, 2), run(13, 3)], firstCalls: [], podPhases: phases };
   const evidence = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "pod-start-slow").flatMap((g) => g.evidence);
@@ -228,7 +228,7 @@ test("a task's start gap leaves out the queue wait for a busy Task Runner", () =
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [] };
   // A conflict task run whose workspace was seeded at `ready`, and its first call.
   const run = (id: number, ready: number, call: Omit<EvalFacts["firstCalls"][number], "id">) => {
-    facts.taskRuns.push({ id, taskId: id, kind: "conflict", repo: "app", number: id, try: 1, claimedAt: iso(ready - 3 * M), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: id, firstCallId: 100 + id, taskState: "running" });
+    facts.taskRuns.push({ id, taskId: id, kind: "conflict", repo: "app", number: id, try: 1, claimedAt: iso(ready - 3 * M), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: id, firstCallId: 100 + id, taskState: "running", moved: false });
     facts.firstCalls.push({ id: 100 + id, ...call });
     facts.podPhases.push(
       { kind: "workspace", refId: id, pod: `ws-${id}`, podCreatedAt: iso(ready - 2 * M), stage: null, phase: "created", startedAt: iso(ready - 2 * M), endedAt: null },

@@ -642,11 +642,10 @@ export class HarnessFault extends Error {}
  * (InfraEnd.movedTo): the reducer cancels the task on it, with no try and no infra failure counted, and the PR is read again.
  */
 async function headMovedEnd(db: Db, task: Task, run: TaskRun, kind: KindModule, e: HeadMovedError, rows: RunRows): Promise<RunEnd> {
-  const error = `the diff of ${task.item.repo}#${task.item.number} could not be read: ${e.message}`;
   // An implementation works on the issue, which no head move of a PR cancels: its end stays the github layer's failure, which
   // the retry rule bounds.
-  if (task.kind === "implement") return { end: "infra", layer: "github", error };
-  const moved: RunEnd = { end: "infra", layer: "github", error, movedTo: e.head };
+  if (task.kind === "implement") return { end: "infra", layer: "github", error: `the diff of ${task.item.repo}#${task.item.number} could not be read: ${e.message}` };
+  const moved: RunEnd = { end: "infra", layer: "github", error: `${task.item.repo}#${task.item.number}: ${e.message}; the work of the new head supersedes this run`, movedTo: e.head };
   const runs = rows.runs() ?? await runsOf(db, task.id);
   const ids = [...new Set([run.id, ...runs.map((r) => r.id)])].sort((a, b) => b - a);
   for (const id of ids) {
