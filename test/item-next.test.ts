@@ -933,6 +933,13 @@ describe("next() on a pull request", () => {
     const reset = decide(facts({ question: q, tries: { "ci-fix": { head: "aaa1111", since: null, work: 0, infra: 0, notOurs: [{ taskId: 50, tests: ["suite::slow"] }] } } }));
     assert.notEqual(reset.type, "done", JSON.stringify(reset));
     assert.equal(causeHolds(q, facts({ question: q, github: { ...pr().github, head: "bbb2222", defaultHead: "fff0000" }, review: { ...pr().review, finalCovered: true, headAccepted: false } })), false);
+    // next() no longer wants the update: CI green, the failures are not new, or they are the default branch's (fixed there since
+    // or still red there).
+    for (const ci of [pr().ci, { ...red, fromDefault: "eee9999" }, { ...red, noNewFailures: true as const }, { ...red, onDefault: { sha: "fff0000", checks: ["test"] } }]) {
+      assert.equal(causeHolds(q, facts({ question: q, ci })), false, JSON.stringify(ci));
+      const moved = decide(facts({ question: q, ci }));
+      assert.notEqual(moved.type, "ask", JSON.stringify(moved));
+    }
   });
 
   test("a failed-twice ci-fix question holds across pending, unread and unreported CI until CI is settled green", () => {
@@ -981,7 +988,7 @@ describe("next() on a pull request", () => {
     assert.equal(decide(conflictFacts("mergeable", conflictQ)).type, "merge");
   });
 
-  test("a failed-twice update question holds on a mergeable PR with settled CI at the same head until the head moves", () => {
+  test("a failed-twice update question holds on a mergeable PR with the not-ours failures at the same head until CI is settled green or the head moves", () => {
     const covered = { ...pr().review, finalCovered: true };
     const notOursRed = { ...pr().ci, state: "red" as const, failing: [{ id: "suite::slow", check: "test" }], failingChecks: ["test"], failingRunIds: ["r1"], noNewFailures: false as const };
     const updateFacts = (over: Partial<PrFacts> = {}) => pr({
@@ -998,7 +1005,6 @@ describe("next() on a pull request", () => {
     const updateQ: Question = { id: 13, item: { repo: REPO, number: 7 }, ...updateAsked.ask, text: `${updateAsked.ask.text} Last failure: pnpm run check failed.`, options: updateAsked.ask.options ?? [], taskId: 73, askedAt: NOW, inbox: ["mira"], state: "open" };
     for (const state of [
       { ci: notOursRed, merge: { ...pr().merge, mergeable: "mergeable" as const } },
-      { ci: pr().ci, merge: { ...pr().merge, mergeable: "mergeable" as const } },
       { ci: { ...notOursRed, state: "pending" as const, total: 1, running: 1 } },
       { merge: { ...pr().merge, mergeable: "unknown" as const } },
     ]) {
@@ -1006,6 +1012,7 @@ describe("next() on a pull request", () => {
       const held = decide(updateFacts({ question: updateQ, ...state }));
       assert.ok(held.type === "done" && held.state === "asking", `stays open with no second ask: ${JSON.stringify(held)}`);
     }
+    assert.equal(causeHolds(updateQ, updateFacts({ question: updateQ, ci: pr().ci })), false, "green CI ends the not-ours update failed-twice question");
     const moved = updateFacts({ question: updateQ, github: { ...pr().github, head: "bbb2222", defaultHead: "fff0000" }, review: { ...covered, headAccepted: false } });
     assert.equal(causeHolds(updateQ, moved), false, "a new head ends the update failed-twice question");
   });

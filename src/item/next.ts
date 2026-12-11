@@ -1364,16 +1364,27 @@ function uncleanAtDefault(f: PrFacts): boolean {
 }
 
 /**
+ * Whether none of what starts an `update` is left (the question does not say which started it): the conflict that asks for it
+ * (not settled mergeable, a refused conflict or an unclean update at the default branch), the CI fix's not-ours failures that
+ * still fail with the PR's own (green CI, no new failures, or the default branch's failures end that one), or a standing
+ * changes-requested review whose takeover merges the default branch first.
+ */
+function updateTriggerGone(f: PrFacts): boolean {
+  if (f.merge.mergeable !== "mergeable" || f.merge.refused?.conflict || uncleanAtDefault(f)) return false;
+  if ((f.tries["ci-fix"]?.notOurs?.length ?? 0) > 0 && !noOwnFailures(f.ci)) return false;
+  return !f.merge.changesRequested;
+}
+
+/**
  * Whether what starts a task of this kind is settled as gone: a failed-twice question is withdrawn only once it is, not while
- * a reading is in flight (pending, unread or unreported CI, or unknown mergeability). `update` is never gone by trigger: a
- * not-ours or takeover update has no conflict to clear, so its question ends on an answer, a new head, or new code.
+ * a reading is in flight (pending, unread or unreported CI, or unknown mergeability).
  */
 function triggerGone(f: Facts, kind: TaskKind): boolean {
   if (f.kind === "issue") return kind === "implement" ? f.implementationPr !== null : false;
   switch (kind) {
     case "ci-fix": return f.ci.state === "green" && f.merge.ejected === null && !f.merge.carFix;
     case "conflict": return f.merge.mergeable === "mergeable" && !f.merge.refused?.conflict && !uncleanAtDefault(f);
-    case "update": return false;
+    case "update": return updateTriggerGone(f);
     case "fix": return !f.row.parts.some((p) => p.state === "planned");
     default: return false;
   }
