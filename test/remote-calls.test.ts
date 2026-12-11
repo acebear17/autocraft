@@ -720,6 +720,30 @@ describe("user-local remote calls", async () => {
     assert.match((o as { why: string }).why, new RegExp(`session of call ${parent}`));
   });
 
+  test("a follow-up whose session's slot runs another call of its Task Runner falls back to a fresh session at once; a call in another slot leaves it queued", async () => {
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+    const bob = callers.bob!;
+    const slot = (n: number) => `/Users/bob/autocraft/slots/${n}`;
+    const now = Date.now();
+    const parent = await queue();
+    await db.run(db.k.updateTable("remote_calls").set({ state: "done", token_id: bob.tokenId, user_login: "bob", session_id: "s1", root: slot(1), ended_at: now - 60_000 }).where("id", "=", parent));
+    const lease = async (id: number, root: string) => await db.run(db.k.updateTable("remote_calls")
+      .set({ state: "leased", token_id: bob.tokenId, user_login: "bob", root, leased_at: Date.now(), heartbeat_at: Date.now() }).where("id", "=", id));
+    await lease(await queue(), slot(2));
+    const followUp = await enqueueCall(db, {
+      promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1287 }], level: 0, maxAttempts: 1, parentId: parent,
+      bundle: { promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: true, resume: { parentCallId: parent }, hints: {} },
+    });
+    const out = awaitCall(db, followUp, { stickyCap: false });
+    await sleep(200);
+    assert.equal((await db.get(db.k.selectFrom("remote_calls").select("state").where("id", "=", followUp)))!.state, "queued", "the session's slot is free: its next claim offers the follow-up");
+    await lease(await queue(), slot(1));
+    const o = await Promise.race([out, sleep(10_000).then(() => null)]);
+    if (o === null) { await withdrawCall(db, followUp, "test over", ["queued"]); await out.catch(() => {}); }
+    assert.equal(o?.state, "unclaimed", "the caller asks again in a fresh session instead of waiting for the slot");
+    assert.match((o as { why: string }).why, /slot holding the session/);
+  });
+
   test("a resume is refused before it is queued when its runner could never take it", () => {
     const now = Date.now();
     const parent = { id: 7, state: "done" as const, sessionId: "s1", userLogin: "bob", tokenId: 3, endedAt: now - 60_000, tokenLive: true };
