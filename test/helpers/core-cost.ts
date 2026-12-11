@@ -1,5 +1,6 @@
 // The worlds of the item core's cost tests (test/reduce-batch-cost.test.ts, test/sweep-cost.test.ts) and of their budgets
 // (test/budgets/reduce-batch.test.ts, test/budgets/sweep-page.test.ts).
+import { refreshWriteSettings } from "../budgets/budget.ts";
 import type { ItemEvent } from "../../src/item/contract.ts";
 import { installFactsDeps } from "../../src/item/facts.ts";
 import { sweep } from "../../src/item/sweep.ts";
@@ -47,6 +48,7 @@ export async function settled(n: number, before?: (db: World["db"]) => Promise<v
   // The first sweeps queue the reviews and write the waits; one whose statements repeat the last one's took no step that writes.
   let prev = -1;
   for (let round = 0; round < 6; round++) {
+    await refreshWriteSettings(w.db);
     const { value, stats } = await w.db.meter(() => sweep(w.db, T1));
     if (!value.corrected.length && stats.statements === prev) return w;
     prev = stats.statements;
