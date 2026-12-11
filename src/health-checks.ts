@@ -742,14 +742,14 @@ async function coreFaultsCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   return out.length ? out : [ok("core-faults", "/pipeline", { group: "steps" })];
 }
 
-/** A repo's merge pass or CI read in the core's merge job that failed, until that pass succeeds there (src/runner/core-pass-faults.ts). */
+/** A repo's merge pass or CI read in the core's merge job, or its clone's compaction, that failed, until that pass succeeds there (src/runner/core-pass-faults.ts). */
 async function corePassChecks({ db, f }: CheckCtx): Promise<Check[]> {
   if (!f.core.on) return [];
   const faults = await (await import("./runner/core-pass-faults.ts")).loadPassFaults(db);
   const out: Check[] = faults.map((x) => ({
     id: `core-pass:${x.pass}:${x.repo}`, state: "warn", group: "steps", repo: x.repo, since: x.at, to: "/pipeline",
-    text: `${x.pass === "merge" ? "The merge pass" : "The CI read"} on ${x.repo} failed at ${x.at.slice(11, 16)} UTC: ${clip(x.error, 200)}`,
-    brief: x.pass === "merge" ? "A merge pass failed" : "Reading CI failed",
+    text: `${x.pass === "merge" ? "The merge pass" : x.pass === "ci" ? "The CI read" : "Compacting the cached clone"} on ${x.repo} failed at ${x.at.slice(11, 16)} UTC: ${clip(x.error, 200)}`,
+    brief: x.pass === "merge" ? "A merge pass failed" : x.pass === "ci" ? "Reading CI failed" : "Compacting a cached clone failed",
   }) satisfies Check);
   return out.length ? out : [ok("core-passes", "/pipeline", { group: "steps" })];
 }

@@ -22,6 +22,13 @@ export async function loadEnvs(db: Db, opt?: EnvsOpt): Promise<EnvRecord[]> {
   return envsOf(r.envs!, r.running!, r.logSteps!, opt?.nowMs);
 }
 
+/** The stored settings (JSON text) of workspace `workspaceId`'s environment; null for none or no such workspace. 1 statement. */
+export async function loadWorkspaceEnvSettings(db: Db, workspaceId: number): Promise<string | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("build_envs").select("settings").where("id", "=", (eb) => eb.selectFrom("workspaces").select("env_id").where("id", "=", workspaceId)));
+  return r?.settings ?? null;
+}
+
 /** The queries of loadEnvs, for a statement that reads them beside its own (`kx.readColumns`); envsOf maps their rows. */
 export function envsColumns(db: Db, opt?: EnvsOpt) {
   const k = queryDb(db).k;

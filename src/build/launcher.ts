@@ -67,7 +67,7 @@ import { byClaimOrder, chooseTasks, claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
 import { claimLevels, URGENT_TIER, weightTier } from "../remote/level.ts";
 import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, type FitTask, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
-import { WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadWorkspacePlacements, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
+import { TaskAccessError, WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadWorkspacePlacements, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
 import type { ClaimInputs, EnvRecord, PodRun, PodRunPatch } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { effect } from "../db/effects.ts";
@@ -374,6 +374,8 @@ type EnvCtx = {
   headWait?: EnvHeadWait & { line: string };
   /** The queued tasks' requests (requestFor), worked out once per pass for the head step and every one-at-a-time choice. */
   requests: Map<number, Promise<Res>>;
+  /** The runs' tasks as this pass read them, all in one read before it moves the runs on; podLog keeps their log sizes current. */
+  tasks: Map<number, TaskRow>;
 };
 
 /** A warm writer's claim reads the warm facts of its toolchain image (loadClaimInputs). */
@@ -403,7 +405,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     else if (env.health?.state !== "fail" && health?.state === "fail") await podsFailing(db);
   };
   const image = s.image ?? d.defaultImage;
-  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null, requests: new Map() };
+  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null, requests: new Map(), tasks: new Map() };
   let first: Run[] | null = firstRuns;
   const runs = async (): Promise<Run[]> => {
     if (first) {
@@ -452,7 +454,19 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
   }
 
   notePendingPods(env.id, started, ctx.pods, now());
-  for (const run of await runs()) await advance(ctx, run);
+  const moving = await runs();
+  ctx.tasks = await tasksOf(db, moving.map((r) => r.task_id));
+  for (const run of moving) {
+    try {
+      await advance(ctx, run);
+    } catch (e) {
+      // The task stopped being this environment's while the pass moved it on (cancelled, or gone): its run goes, as advance
+      // removes one it reads so; the pass goes on with the other runs.
+      if (!(e instanceof TaskAccessError)) throw e;
+      d.log(`pod launcher: task ${run.task_id}: ${e.message}`);
+      await removeRun(ctx, run);
+    }
+  }
 
   const back = state.backoff.get(env.id);
   const open = !!image && !access.missing.length && !(back && back.until > now());
@@ -694,10 +708,16 @@ async function holdHead(c: EnvCtx, writer: ClaimWriter): Promise<void> {
   });
 }
 
-const taskOf = async (db: Db, id: number): Promise<TaskRow | undefined> => {
-  const t = (await loadTasks(db, [id])).get(id);
-  return t && { id: t.id, step: t.step, state: t.state, env_id: t.envId, repo: t.repo, number: t.number, priority: t.priority, plan: JSON.stringify(t.plan), requires: JSON.stringify(t.requires), log_bytes: t.logBytes, warm_key: t.warmKey };
-};
+const taskOf = async (db: Db, id: number): Promise<TaskRow | undefined> => (await tasksOf(db, [id])).get(id);
+/** The tasks of `ids` as the launcher reads them, by id; a task that is gone is left out. 1 statement. */
+async function tasksOf(db: Db, ids: readonly number[]): Promise<Map<number, TaskRow>> {
+  const out = new Map<number, TaskRow>();
+  if (!ids.length) return out;
+  for (const t of (await loadTasks(db, [...ids])).values()) {
+    out.set(t.id, { id: t.id, step: t.step, state: t.state, env_id: t.envId, repo: t.repo, number: t.number, priority: t.priority, plan: JSON.stringify(t.plan), requires: JSON.stringify(t.requires), log_bytes: t.logBytes, warm_key: t.warmKey });
+  }
+  return out;
+}
 /** Patches the pod run of a task. */
 const patchRun = async (db: Db, taskId: number, patch: PodRunPatch): Promise<void> => void await savePodRuns(db, [{ taskId, patch }]);
 /** Whether group `index` is a warm producer's build pod: the last group of a warm task, offline, on a warm writer. */
@@ -1217,9 +1237,10 @@ async function podLog(c: EnvCtx, run: Run, container: string, step: string, live
   const id = `${run.pod}/${container}`;
   if (!run.pod || json<string[]>(run.logged, []).includes(id)) return;
   let budget = LOG_READ_BYTES;
+  const t = c.tasks.get(run.task_id) ?? (await taskOf(db, run.task_id));
+  if (!t) return;
+  c.tasks.set(t.id, t);
   for (;;) {
-    const t = await taskOf(db, run.task_id);
-    if (!t) return;
     const positions = json<Record<string, LogPos>>(run.log_positions, {});
     const pos = positions[id];
     let text: string | null = null;
@@ -1250,15 +1271,17 @@ async function podLog(c: EnvCtx, run: Run, container: string, step: string, live
       // A quarter of the chunk cap in characters stays under it in bytes.
       const pieces: string[] = [];
       for (let i = 0; i < took.text.length; i += MAX_CHUNK_BYTES / 4) pieces.push(took.text.slice(i, i + MAX_CHUNK_BYTES / 4));
-      const truncated = pieces.length ? (await appendTaskLogs(db, c.env.id, run.task_id, step.slice(0, 64), pieces)).truncated : false;
+      const appended = pieces.length ? await appendTaskLogs(db, c.env.id, run.task_id, step.slice(0, 64), pieces) : null;
+      const truncated = appended?.truncated ?? false;
       const finished = end || truncated || budget >= MAX_LOG_BYTES || t.log_bytes >= MAX_LOG_BYTES;
       // Positions are kept only for the run's current pod.
       const kept = Object.fromEntries(Object.entries(positions).filter(([k]) => k !== id && k.startsWith(`${run.pod}/`)));
       if (!finished && took.pos) kept[id] = took.pos;
       const patch = { log_positions: JSON.stringify(kept), logged: finished ? JSON.stringify([...json<string[]>(run.logged, []), id]) : run.logged };
       await patchRun(db, run.task_id, patch);
-      return { finished, patch };
+      return { finished, patch, logBytes: appended?.logBytes ?? t.log_bytes };
     }));
+    t.log_bytes = wrote.logBytes;
     run.log_positions = wrote.patch.log_positions;
     run.logged = wrote.patch.logged;
     if (wrote.finished || live) return;
@@ -1314,7 +1337,7 @@ async function trackWait(c: EnvCtx, run: Run, listed: KPod | undefined, onVolume
 async function advance(c: EnvCtx, run: Run): Promise<void> {
   const { db } = c.d;
   const now = c.now();
-  const t = await taskOf(db, run.task_id);
+  const t = c.tasks.get(run.task_id) ?? (await taskOf(db, run.task_id));
   if (!t || t.env_id !== c.env.id || (t.state !== "claimed" && t.state !== "running")) return removeRun(c, run);
   const listed = run.pod ? c.pods.find((p) => p.metadata.name === run.pod) : undefined;
   const onVolume = !!listed && waitsOnVolume(listed, c.pvcs.find((v) => v.metadata.name === run.pvc));
@@ -1738,7 +1761,11 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
   }
   if (run.stage === up) {
     await podLog(c, run, "upload", "artifacts");
-    if (statusOf(pod, "upload")?.state?.terminated?.exitCode !== 0) await appendLog(db, c.env.id, run.task_id, "artifacts", `artifact upload failed: ${podFailure(pod)}\n`);
+    if (statusOf(pod, "upload")?.state?.terminated?.exitCode !== 0) {
+      const why = `artifact upload failed: ${podFailure(pod)}`;
+      await appendLog(db, c.env.id, run.task_id, "artifacts", `${why}\n`);
+      if (run.failed === null) return lose(c, run, why);
+    }
     return finish(c, run, run.failed);
   }
   return lose(c, run, `The build pod run is at an unknown stage ${run.stage}`);
@@ -1757,8 +1784,12 @@ async function next(c: EnvCtx, run: Run, t: TaskRow, stage: number): Promise<voi
  * an API error) leaves the run at the stage without a pod and is retried with backoff; after CREATE_TRIES or
  * CREATE_GIVE_UP_MS the task is lost.
  */
-async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Promise<void> {
+async function createStage(c: EnvCtx, run: Run, given: TaskRow, stage: number): Promise<void> {
   const { db } = c.d;
+  // Read again before a pod starts: the pass read its runs' tasks once, and one may have been cancelled since.
+  const t = await taskOf(db, given.id);
+  if (!t || t.env_id !== c.env.id || (t.state !== "claimed" && t.state !== "running")) return removeRun(c, run);
+  c.tasks.set(t.id, t);
   const plan = json<TaskStep[]>(t.plan, []);
   const groups = groupsOf(plan);
   const left = leftSec(c, run);

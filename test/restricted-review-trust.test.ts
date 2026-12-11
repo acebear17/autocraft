@@ -78,6 +78,14 @@ test("a restricted review ends the poster's goal, posts as its author, and keeps
   assert.ok(trustedResult?.recommendation, "a trusted review keeps its recommendation");
 });
 
+test("with no facts of the item's author, a restricted review still ends the poster's goal and posts nothing", () => {
+  const r = row();
+  const ended = applyIntent(r, { item, at: NOW, kind: "run-ended", taskId: 41, runId: 9 } as ItemEvent, { facts: null, task: task({ restricted: true }), end: replied });
+  assert.equal(ended.row.goal, null, "the poster's review goal ends");
+  assert.equal(ended.row.started, null);
+  assert.ok(!ended.effects.some((e) => e.kind === "comment"), "nothing is posted without an author to post as");
+});
+
 test("after a maintainer approves the item for merge, the restricted review does not count and a new review goes to a trusted runner", () => {
   const done = task({ restricted: true, state: "done", outcome: "replied", result: { summary: "Looks good.", reply: "The change is sound." }, endedAt: NOW });
   const approved = row({ goal: "merge", started: MIRA, approved: MIRA, state: "idle" });
@@ -102,6 +110,37 @@ test("after a maintainer approves the item for merge, the restricted review does
   const after = routeTasks(view(), [{ task: queued, row: approved }]).get(42);
   assert.equal(after?.login, "mira");
   assert.ok(!after?.restricted, "never the restricted runner");
+});
+
+test("a maintainer's review start while the author's restricted review runs cancels it, and its end neither posts nor erases the start", () => {
+  const running = task({ restricted: true });
+  const facts = (r: ItemRow) => pr(r, { live: { pushing: null, readOnly: [{ task: running, claimed: true }] } });
+  // Mira sends `review` on lee's pull request while lee's own review runs on lee's restricted runner.
+  const own = row();
+  const sent = applyIntent(own, { item, at: MIRA.at, key: "comment:1", kind: "command", by: MIRA, commands: [{ word: "review" }], text: "review" } as ItemEvent, { facts: facts(own) });
+  assert.equal(sent.row.started?.login, "mira");
+  assert.ok(sent.cancel === "all" || sent.cancel.includes(41), "the restricted review is cancelled");
+
+  // Its end, arriving after that start, keeps mira's start and posts nothing.
+  const theirs = row({ started: MIRA });
+  const ended = applyIntent(theirs, { item, at: NOW, kind: "run-ended", taskId: 41, runId: 9 } as ItemEvent, { facts: facts(theirs), task: running, end: replied });
+  assert.equal(ended.row.goal, "review", "mira's review goal stays");
+  assert.equal(ended.row.started?.login, "mira");
+  assert.ok(!ended.effects.some((e) => e.kind === "comment"), "nothing is posted");
+});
+
+test("a review-channel review the restricted runner cannot take runs on a shared runner only within its poster's daily limit, and counts", () => {
+  const queued: Task = task({ id: 43, state: "queued" });
+  // Lee's restricted runner is not ready, and lee's start does not count toward the limit yet.
+  const notReady = (used: number): RouteView => {
+    const v = view();
+    return { ...v, reviewLimit: 20, snapshot: { ...v.snapshot, restricted: v.snapshot.restricted!.map((r) => ({ ...r, readiness: "paused" as const })),
+      reviewMarks: new Map([[`${REPO}#7`, { login: "lee", at: STARTED, counted: false, used }]]) } };
+  };
+  const within = routeTasks(notReady(19), [{ task: queued, row: row() }]).get(43);
+  assert.equal(within?.login, "mira", "a shared runner takes it within the limit");
+  assert.deepEqual(within?.counts, { at: STARTED, limit: 20 }, "and its claim counts the start");
+  assert.equal(routeTasks(notReady(20), [{ task: queued, row: row() }]).get(43), undefined, "at the limit it waits instead of running on a shared runner");
 });
 
 const runnerRow = (login: string, o: Partial<RunnerRow> = {}): RunnerRow => ({

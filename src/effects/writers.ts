@@ -24,6 +24,7 @@ import { writeMergeCheck } from "../merge/check.ts";
 import { CI_RERUN_ID, ciRepos, rerunCi } from "../autoci/index.ts";
 import { readLive } from "../github/live.ts";
 import { loadItemRow } from "../data/item/index.ts";
+import { loadRestrictedOf } from "../data/access/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadRunApprovals, notWaitingKey, RUNS_DENIED, saveRunResults } from "../data/merge/index.ts";
 import { NO_PERMISSION } from "../merge/ci-approval.ts";
@@ -87,7 +88,8 @@ const authorizeLine = (ref: string): string => {
 
 /**
  * A review that ran on its author's own restricted Task Runner (Effect `comment` with `own`, src/remote/restricted.ts), posted as that
- * author (`as`) with their GitHub App user token only (src/github/write.ts ghOwnReview), never as AutoCraft. With no usable token,
+ * author (`as`) with their GitHub App user token only (src/github/write.ts ghOwnReview), never as AutoCraft, and only while that
+ * runner is still connected (data/access loadRestrictedOf); otherwise nothing is posted. With no usable token,
  * or one GitHub refuses, nothing is posted anywhere, the poster is told how to authorize where they asked (`own.replyRef`), and the
  * effect ends: the next review after an authorization is posted. Only a review that was posted is also sent to the Discord request
  * (the bot's reply carries the text only after it went out as its author).
@@ -110,6 +112,12 @@ async function ownReview(db: Db, d: WriterDeps, e: Of<"comment">, row: EffectRow
     await tell(authorizeLine(itemId(e.item)), "authorize line");
     return { posted: false, as: e.as, why: "no posting authorization" };
   };
+  // Posted only while the author's restricted Task Runner is live and its Discord account still linked to them: a runner that was
+  // removed, unlinked or no longer allowed posts nothing, whatever authorization the author has (a dashboard user's sign-in too).
+  if (!await loadRestrictedOf(db, e.as)) {
+    await tell(t("The review of {ref} on your own Task Runner was not posted: that Task Runner is no longer connected.", { ref: itemId(e.item) }), "not-connected line");
+    return { posted: false, as: e.as, why: "no restricted Task Runner" };
+  }
   const lane = await (d.userLane ?? vaultLane)(db, e.as);
   if (lane === "transient") throw new InfraError("github", `${itemId(e.item)}: ${e.as}'s posting authorization could not be refreshed now`);
   if (!lane) return await unauthorized();

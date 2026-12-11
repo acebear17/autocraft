@@ -19,7 +19,7 @@ import { levelWith, type Level } from "../priority/score.ts";
 import type { KeySource } from "../data/keys.ts";
 import { listQuietPrs } from "../data/security/index.ts";
 import { loadLabeledNotes } from "../data/stages/index.ts";
-import { classifyRun, loadTriageFacts } from "../data/triage/index.ts";
+import { classifyRun, loadDupeState, loadTriageFacts } from "../data/triage/index.ts";
 import type { ClsRow } from "../data/triage/types.ts";
 import type { Db } from "../db/index.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
@@ -155,7 +155,7 @@ export async function loadTriage(db: Db, o: TriageLoad = {}): Promise<Triaged[]>
   const keys: KeySource = refs ? [...refs].map(asRef) : openItemKeys({ tracked: true, ...(o.repo ? { repos: [o.repo] } : {}) });
   const repos = o.repo ? [o.repo] : undefined;
   const [cfg, tracked, items, triage, inScope, started, backlog, own, batchPrs, quiet, stages] = await db.together(() => Promise.all([
-    freshConfig(db, [SETTINGS.pipelineEnabled.name]), loadTrackedRepos(db, repos), loadItemsWithHashes(db, keys), loadTriageFacts(db, keys, { model, run, nowMs: now }),
+    freshConfig(db, [SETTINGS.pipelineEnabled.name]), loadTrackedRepos(db, repos), loadItemsWithHashes(db, keys), loadTriageFacts(db, keys, { model, run, nowMs: now, ...(o.repo && { dupes: () => loadDupeState(db, { repo: o.repo }) }) }),
     loadInScope(db, keys), loadStartedRefs(db, { ...(repos ? { repos } : {}), people: true }), loadBacklogRefs(db, o.repo ? { repo: o.repo } : {}), loadOwnLogins(db),
     loadOwnIntegration(db, repos), listQuietPrs(db, o.repo ? { repo: o.repo } : {}), loadLabeledNotes(db, keys),
   ]));

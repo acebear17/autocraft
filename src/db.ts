@@ -789,10 +789,18 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // keyed hash of the Discord user who connected it.
   ["mcp_tokens", "restricted", "INTEGER NOT NULL DEFAULT 0"],
   ["mcp_tokens", "discord_user", "TEXT"],
+  // The Discord server a restricted Task Runner was connected on and the roles its member held there then (" id id "): the runner
+  // ends when the server stops allowing them (src/remote/restricted.ts removeUnqualified).
+  ["mcp_tokens", "discord_guild", "TEXT"],
+  ["mcp_tokens", "discord_roles", "TEXT"],
+  // A restricted Task Runner's Discord user id, sealed with the Discord key: the periodic member check reads the member's roles with it.
+  ["mcp_tokens", "discord_user_sealed", "TEXT"],
   // A channel where `/autocraft runner connect` and `setup` are allowed (a thread counts under its parent's).
   ["discord_channels", "runner", "INTEGER NOT NULL DEFAULT 0"],
   // A review that ran (or runs) on its starter's restricted Task Runner: its result is not used for any decision.
   ["tasks", "restricted", "INTEGER NOT NULL DEFAULT 0"],
+  // A try that ran on its starter's restricted Task Runner: its error is that runner's own text, which the self-eval does not read.
+  ["task_runs", "restricted", "INTEGER NOT NULL DEFAULT 0"],
   // A call of a restricted review's run: only then may a restricted Task Runner lease it.
   ["remote_calls", "restricted", "INTEGER NOT NULL DEFAULT 0"],
   // 0 for a review-channel review that went to the poster's own restricted Task Runner: not counted against the daily limit.
@@ -840,6 +848,8 @@ const STATE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS main.tasks_done_ended ON tasks(ended_at) WHERE state = 'done'",
   // One inbox row per event (src/data/item/inbox.ts addInbox inserts or finds it by its key).
   "CREATE UNIQUE INDEX IF NOT EXISTS main.item_event_inbox_key ON item_event_inbox(event_key)",
+  // One restricted Task Runner per login (src/data/access/tokens.ts approveRunnerLoginRestricted inserts on conflict do nothing).
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_restricted_runner ON mcp_tokens(login) WHERE restricted = 1 AND kind = 'runner'",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.

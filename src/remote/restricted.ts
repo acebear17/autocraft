@@ -3,7 +3,13 @@
 // channel (src/discord/review-channel.ts), and nothing else. Its credential is a runner credential with `restricted = 1` and no agent,
 // answering or command scope, one per verified login, bound to the keyed hash of the Discord user who connected it; while that
 // Discord account stays linked to the login, the credential reaches the Task Runner's claim and status routes and its own leases
-// (a RestrictedCaller, src/dash/mcp/tokens.ts): the dashboard API, MCP and the command routes refuse it.
+// (a RestrictedCaller, src/dash/mcp/tokens.ts): the dashboard API, MCP and the command routes refuse it. It ends, with its posting
+// authorization, when its member removes it (removeRestricted), when the account's link goes or is replaced by another login's
+// (removeUnlinked), and when its server stops allowing it: no runner channel of the server left, or none of the roles the member held
+// when connecting still allowed (removeUnqualified, after every change of the allowed channels and roles and Discord's deletes). The
+// member's roles are read from Discord again every 15 minutes (src/discord/runner-connect.ts sweepRunnerMembers, with the user id
+// sealed on the credential): a member who left the server or lost every allowed role loses the runner then; a member Discord could
+// not be asked about keeps it until the next check.
 //
 // What it leases (claimRestricted): only calls marked restricted (`remote_calls.restricted`: the turns of a restricted review's run,
 // src/task/session.ts) that are bound to its login (forLogin), and their follow-ups in its own sessions, and only while the call's one
@@ -14,7 +20,8 @@
 //
 // Where a review goes (src/runner/core-route.ts restrictedRoute): a review whose start is a review channel's goes to its starter's
 // restricted Task Runner while it is fresh, ready, claiming and has room; otherwise to shared runners as before, never to the
-// starter's own other runners. The review then runs restricted (tasks.restricted) and its result is used for no decision: the
+// starter's own other runners, and only within the poster's daily limit of reviews on shared runners, toward which it then counts
+// (core-route.ts sharedCount). A maintainer's start takes the item over (src/commands/apply.ts) and cancels the restricted review. The review then runs restricted (tasks.restricted) and its result is used for no decision: the
 // reducer ends the poster's review goal, records no finding, recommendation or question, and posts the review, labelled as run on
 // the author's own Task Runner, as the user (their GitHub App user authorization, kept in user_tokens; src/effects/writers.ts
 // ownReview); a reply that failed the review's checks is never posted. A later start or approval by a maintainer reviews the item
@@ -166,8 +173,8 @@ export async function claimRestricted(db: Db, caller: RestrictedCaller, claim: C
 
 /**
  * Removes a login's stored GitHub App user authorization (user_tokens) that its restricted Task Runner posted with, unless the login is
- * on the access list (a dashboard user's authorization serves their own sign-in and person actions too) or has a restricted Task Runner
- * again. Returns whether one went.
+ * on the access list (a dashboard user's authorization serves their own sign-in and person actions too) or has a live restricted Task
+ * Runner again whose Discord account is still linked to it. Returns whether one went (its revocation at GitHub is queued).
  */
 export async function dropPostingAuthorization(db: Db, login: string): Promise<boolean> {
   if ((await loadAccess(db, [login])).size) return false;
@@ -176,16 +183,36 @@ export async function dropPostingAuthorization(db: Db, login: string): Promise<b
   return await dropUserTokens(db, login);
 }
 
+/** Ends the restricted Task Runner credentials a revoke deleted: their helper rows and their logins' posting authorization. */
+async function ended(db: Db, rows: readonly { id: number; login: string }[]): Promise<string[]> {
+  if (!rows.length) return [];
+  await runners.removeHelpers(db, rows.map((r) => r.id));
+  const logins = [...new Set(rows.map((r) => r.login))];
+  for (const l of logins) await dropPostingAuthorization(db, l);
+  return logins;
+}
+
 /**
  * Ends the restricted Task Runner the Discord user (keyed hash) connected, with its helper row and the posting authorization of its
  * login (dropPostingAuthorization), in one write. Returns the logins whose runner went.
  */
 export async function removeRestricted(db: Db, discordUser: string): Promise<string[]> {
-  return await db.write(async () => {
-    const rows = await access.revokeRestrictedOf(db, discordUser);
-    if (rows.length) await runners.removeHelpers(db, rows.map((r) => r.id));
-    const logins = [...new Set(rows.map((r) => r.login))];
-    for (const l of logins) await dropPostingAuthorization(db, l);
-    return logins;
-  });
+  return await db.write(async () => await ended(db, await access.revokeRestrictedOf(db, discordUser)));
+}
+
+/**
+ * removeRestricted for a runner whose Discord account is no longer linked to its login: after a link of the account went or was
+ * replaced by another login's. Nothing goes while the link still names the runner's login. One statement when nothing goes.
+ */
+export async function removeUnlinked(db: Db, discordUser: string): Promise<string[]> {
+  return await db.write(async () => await ended(db, await access.revokeRestrictedUnlinked(db, discordUser)));
+}
+
+/**
+ * removeRestricted for every runner whose Discord server no longer allows its member to connect one (revokeRestrictedUnqualified):
+ * after an operator turns off a server's last runner channel or takes away the roles the member held, or Discord deletes them. One
+ * statement when nothing goes.
+ */
+export async function removeUnqualified(db: Db): Promise<string[]> {
+  return await db.write(async () => await ended(db, await access.revokeRestrictedUnqualified(db)));
 }

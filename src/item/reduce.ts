@@ -354,6 +354,18 @@ export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "rec
 }
 
 /**
+ * Re-checks a set of items a caller found itself (a setting or a health change of their repo), in rounds (reduceRound): one
+ * facts load and one write for up to roundSize() of them, as a keyed re-check's. `event` names the re-check in the history
+ * lines. Gives each item's outcome by its id (each item once).
+ */
+export async function recheckItems(db: Db, items: readonly ItemKey[], at: string, event: EventKind, deps?: Partial<ReduceDeps>): Promise<Map<string, RoundOutcome>> {
+  const seen = new Set<string>();
+  const todo = items.filter((item) => { const id = itemId(item); if (seen.has(id)) return false; seen.add(id); return true; });
+  if (!todo.length) return new Map();
+  return await reduceRound(db, todo.map((item) => ({ item, events: [], at, kind: event })), depsOf(deps), { ownIfLoadFails: true });
+}
+
+/**
  * The sweep's re-run of one item on what its page read (src/item/sweep.ts): the row, the item's facts (null: loadFacts gives
  * none) and the page's facts load. The step's body runs in memory, with no transaction and no statement: every seam that
  * reads or writes refuses, the row and the facts are the ones given. The step's result when it changes nothing; null when it
@@ -672,7 +684,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const applied = handedOver(commandsAt(fns, row, event.commands, event.by, f, { question: f?.question ?? null, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event) }), event, row);
       const answered = !!f?.question && answersQuestion(event.commands);
       const out = commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`, answered);
-      return { ...(answered ? carryOnYes(out, f, f?.question, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by) : out), ...newerMessage(f?.question, event.by.login) };
+      return { ...ownReviewTaken(answered ? carryOnYes(out, f, f?.question, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by) : out, f), ...newerMessage(f?.question, event.by.login) };
     }
     case "proposal": {
       const q = f?.question?.state === "open" ? f.question : null;
@@ -687,7 +699,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
       const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event) });
-      const out = carryOnYes(commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`, true), f, q, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by);
+      const out = ownReviewTaken(carryOnYes(commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`, true), f, q, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by), f);
       // A yes (or merge) on a failed-twice question of a ci-fix for a batch the PR failed alone in: batch it again, since the
       // same ci-fix at the same head would find the same nothing.
       const batch = q.kind === "failed-twice" && q.cause.kind === "failed-twice" && q.cause.task === "ci-fix" && ctx.causeTask?.id === q.cause.taskId ? ctx.causeTask.trigger.failedBatch : undefined;
@@ -951,9 +963,9 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       const block: CannotBlock = { ...end.cannot, detail: textOr(end.cannot.detail) ?? (textOr(end.why, end.result?.summary)?.replace(/\.+$/, "") || noDetail(task)) };
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: block }, null, { tries: task.tries + 1 });
-      // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix.
-      if (task.trigger.carFix) return;
+      // A car's CI fix asks nobody, and neither does a lint-timeout whose PR head moved during the lint: its question would end at once.
       const rule = block.rule;
+      if (task.trigger.carFix || (rule === "lint-timeout" && liveHead !== null && task.headAtStart !== null && liveHead !== task.headAtStart)) return;
       const refused = rule === "fork-workflows" || rule === "cannot-push" ? rule : null;
       if (refused && carries(row, task, refused, carry)) {
         carryOut(it, task, block.detail, at, { kind: "cannot", rule: refused, detail: block.detail, triesLeft: tries.work + 1 < WORK_TRIES_MAX, ...(block.onHead && { onHead: true as const }) });
@@ -1387,9 +1399,10 @@ function restrictedEnds(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEn
     const r = end.result;
     const result: TaskResult = { summary: r.summary, ...(r.model !== undefined && { model: r.model }), ...(r.steeredTo !== undefined && { steeredTo: r.steeredTo }), ...(r.reply && { reply: r.reply }) };
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "replied", result } });
-    // Its author ran it, and only their own item is reviewed on their restricted Task Runner (src/remote/restricted.ts).
-    if (r.reply && author) postOwnReview(it, task, result, r.reply, author);
-    endsOwnReview(it.row);
+    // Its author ran it, and only their own item is reviewed on their restricted Task Runner (src/remote/restricted.ts). Once a
+    // maintainer started or approved the item, its text is not posted.
+    if (r.reply && author && ownReviewHolds(it.row, author)) postOwnReview(it, task, result, r.reply, author);
+    endsOwnReview(it.row, task, author);
     return;
   }
   const stopsHere = (): boolean => {
@@ -1401,7 +1414,7 @@ function restrictedEnds(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEn
   if (!stopsHere()) return retry(it, task, end as Parameters<typeof retry>[2], tries, at, fns, stops, liveHead);
   const why = end.end === "outcome" ? (end.outcome === "failed" ? end.why : t("a review reported a push")) : "error" in end ? end.error : t("the review did not finish");
   it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: { summary: why }, tries: task.tries + (end.end === "outcome" ? 1 : 0) } });
-  endsOwnReview(it.row);
+  endsOwnReview(it.row, task, author);
   const to = task.trigger.replyTo;
   if (to?.via === "discord") {
     const body = t("The review of {ref} on your own Task Runner did not finish, so nothing was posted. Post the link again to try once more.", { ref: itemId(it.row.item) });
@@ -1410,16 +1423,37 @@ function restrictedEnds(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEn
 }
 
 /**
- * Ends the poster's review goal after their own Task Runner's review (restrictedEnds): a goal review its author started, with no
- * approval, comes to rest with nothing started, so next() starts no other review and asks nobody. A goal a maintainer started or
- * approved meanwhile stays, and next() reviews it on a trusted runner, as the restricted review counts for nothing.
+ * Whether the row's goal is still the review the item's `author` started, with no approval, started at or before `at` when given:
+ * what a review on the author's restricted Task Runner runs for (src/remote/restricted.ts restrictedStarter).
  */
-function endsOwnReview(row: ItemRow): void {
-  if (row.goal !== "review" || row.approved !== null || !row.started || row.started.login === AUTO_RULE) return;
+function ownReviewHolds(row: ItemRow, author: string | null, at?: string): boolean {
+  const s = row.started;
+  return row.goal === "review" && row.approved === null && !!s && s.login !== AUTO_RULE && !!author && s.login.toLowerCase() === author.toLowerCase() && (at === undefined || s.at <= at);
+}
+
+/**
+ * Ends the poster's review goal after their own Task Runner's review (restrictedEnds): the goal review its author started before the
+ * task, with no approval, comes to rest with nothing started, so next() starts no other review and asks nobody. A goal a maintainer
+ * started or approved meanwhile stays, and next() reviews it on a trusted runner, as the restricted review counts for nothing. With
+ * no author in the mirror, the start before the task is the poster's: only their own start routes a review to their restricted Task
+ * Runner, and a maintainer's start or approval since is later than the task or sets `approved`.
+ */
+function endsOwnReview(row: ItemRow, task: Task, author: string | null): void {
+  if (!ownReviewHolds(row, author ?? row.started?.login ?? null, task.createdAt)) return;
   row.goal = null;
   row.started = null;
   row.afterReview = null;
   row.fullReview = false;
+}
+
+/**
+ * Cancels the live reviews on the author's restricted Task Runner once a command or answer took the item's goal from the author's
+ * own review (ownReviewHolds): a maintainer started or approved it, and the restricted review's text must not be posted after that.
+ */
+function ownReviewTaken(it: Intent, f: Facts | null): Intent {
+  if (it.refused || it.cancel === "all" || ownReviewHolds(it.row, f?.github.author ?? null)) return it;
+  const ids = liveList(f).filter((t) => t.restricted && t.kind === "review").map((t) => t.id);
+  return ids.length ? { ...it, cancel: [...new Set([...it.cancel, ...ids])] } : it;
 }
 
 /**

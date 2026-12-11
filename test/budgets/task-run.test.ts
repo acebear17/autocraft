@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { saveSettings } from "../../src/data/control/settings.ts";
-import { bindTaskSession, endRun, insertRun, insertSession, insertTask, moveTask, updateSession } from "../../src/data/task/index.ts";
+import { bindTaskSession, endRun, insertRun, insertSession, insertTask, moveTask, noteRunIfRunning, updateSession } from "../../src/data/task/index.ts";
 import type { KindModule } from "../../src/task/contract.ts";
 import { runTask, type SessionDeps } from "../../src/task/session.ts";
 import type { WorkspaceDeps } from "../../src/task/workspace.ts";
@@ -76,7 +76,11 @@ test("a task run's session reads its history once, however many tries and tasks 
     const turn: SessionDeps["turn"] = async (o) => {
       const id = String(1000 + prompts.length);
       prompts.push(o.prompt);
-      if (o.noted) assert.ok(await o.noted(id), "the task still runs");
+      // The real turn notes its call on the run in the statement that queues it.
+      if (o.notes) {
+        assert.ok(await noteRunIfRunning(o.db, o.notes.runId, { callId: id }), "the task still runs");
+        o.notes.told?.(id);
+      }
       else await o.queued?.(id);
       return prompts.length === 1 ? { callId: id, cost: 0, model: "opus", report: null, error: "not JSON" } : { callId: id, cost: 0, model: "opus", report: { outcome: "replied", summary: "Looked." } };
     };

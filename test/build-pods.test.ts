@@ -572,6 +572,63 @@ const runOf = async (id: number) => await db.get(db.k.selectFrom("build_pod_runs
 const simple = async () => await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
 const SOURCE_OK = JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], checkouts: [] });
 
+test("a failed artifact upload after passing steps loses the task instead of marking it done", async () => {
+  const id = await createTask(db, {
+    step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] },
+    plan: [{ name: "test", cmd: ["cargo", "test"], network: "none", timeoutSec: 600, artifacts: ["report.json"] }],
+  });
+  try {
+    await pass();
+    kube.end(kube.only(id));
+    await pass();
+    kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+    await pass();
+    kube.end(kube.only(id));
+    await pass();
+    const upload = kube.only(id);
+    assert.equal(upload.metadata.labels!["craft.build/network"], "api");
+    kube.end(upload, { upload: { exitCode: 1 } });
+    await pass();
+    // Upload failure after passing steps loses the task: requeued and claimed again, never done.
+    assert.equal((await getTask(db, id))!.state, "running");
+    assert.equal((await queued(id)).attempts, 2);
+  } finally {
+    await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+    await pass();
+  }
+  assert.equal(kube.pods.size, 0);
+  assert.equal(kube.pvcs.size, 0);
+});
+
+test("a failed artifact upload after a failed step keeps the step failure instead of losing the task", async () => {
+  const id = await createTask(db, {
+    step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] },
+    plan: [{ name: "test", cmd: ["cargo", "test"], network: "none", timeoutSec: 600, artifacts: ["report.json"] }],
+  });
+  await pass();
+  kube.end(kube.only(id));
+  await pass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await pass();
+  kube.end(kube.only(id), { "step-0": { exitCode: 2 } });
+  await pass();
+  const upload = kube.only(id);
+  kube.end(upload, { upload: { exitCode: 1 } });
+  await pass();
+  const t = (await getTask(db, id))!;
+  assert.equal(t.state, "failed");
+  assert.equal((await queued(id)).attempts, 1, "not requeued when a step already failed");
+  assert.equal(t.results.length, 1);
+  assert.equal(t.results[0]!.exitCode, 2);
+  assert.match(t.summary ?? "", /test.*2/);
+  assert.doesNotMatch(t.summary ?? "", /artifact upload failed/);
+  const log = (await db.all(db.k.selectFrom("build_task_logs").select(["step", "chunk"]).where("task_id", "=", id).orderBy("seq")))
+    .filter((r) => r.step === "artifacts").map((r) => r.chunk).join("");
+  assert.match(log, /artifact upload failed/);
+  assert.equal(kube.pods.size, 0);
+  assert.equal(kube.pvcs.size, 0);
+});
+
 test("claims that cannot start go back to the queue without using an attempt", async () => {
   const a = await simple(), b = await simple();
   kube.refuse = (kind) => kind === "pvc";

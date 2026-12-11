@@ -4,7 +4,7 @@ import type { Db, Param } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/audit.ts";
-import { addStageEvents } from "../stages/index.ts";
+import { stageInserts } from "../stages/index.ts";
 import { withdrawGoneItemCalls } from "../runners/index.ts";
 import { advanceOrgHighWater } from "./sync.ts";
 import { gateReplaces, gatesFrom, gatesQuery, upsertGates } from "./checks.ts";
@@ -24,14 +24,22 @@ const lastOf = <T extends { repo: string; number: number }>(xs: readonly T[]): T
 async function updateItemsFrom(db: Db, rows: Record<string, Param>[], cols: Parameters<typeof kx.valuesTable>[2], set: (eb: kx.AnyEb) => Record<string, Expression<unknown>>, more: (eb: kx.AnyEb) => Expression<SqlBool>[] = () => []): Promise<RefKey[]> {
   const q = queryDb(db);
   const out: RefKey[] = [];
-  for (const chunk of kx.chunks(rows)) {
-    const v = kx.valuesTable(db, chunk.map(keyed), keyedCols(cols), "v");
-    const hit = await q.all((q.k.updateTable("main.items as it") as any).from(v).set(set)
-      .where((eb: kx.AnyEb) => eb.and([eb("it.repo", "=", eb.ref("v.k_repo")), eb("it.number", "=", eb.ref("v.k_number")), ...more(eb)]))
-      .returning(["repo", "number"]), { label: "mirror.applyLocal" }) as { repo: string; number: number }[];
+  for (const update of itemUpdates(db, rows, cols, set, more)) {
+    const hit = await q.all(update, { label: "mirror.applyLocal" }) as { repo: string; number: number }[];
     for (const r of hit) out.push(refKey(r.repo, r.number));
   }
   return out;
+}
+
+/** The statements of updateItemsFrom, each returning the items it matched. */
+function itemUpdates(db: Db, rows: Record<string, Param>[], cols: Parameters<typeof kx.valuesTable>[2], set: (eb: kx.AnyEb) => Record<string, Expression<unknown>>, more: (eb: kx.AnyEb) => Expression<SqlBool>[] = () => []): Compilable<unknown>[] {
+  const q = queryDb(db);
+  return kx.chunks(rows).map((chunk) => {
+    const v = kx.valuesTable(db, chunk.map(keyed), keyedCols(cols), "v");
+    return (q.k.updateTable("main.items as it") as any).from(v).set(set)
+      .where((eb: kx.AnyEb) => eb.and([eb("it.repo", "=", eb.ref("v.k_repo")), eb("it.number", "=", eb.ref("v.k_number")), ...more(eb)]))
+      .returning(["repo", "number"]);
+  });
 }
 
 const ONE = { repo: "text", number: "bigint" } as const;
@@ -48,16 +56,22 @@ const keyedCols = ({ repo, number, ...rest }: Parameters<typeof kx.valuesTable>[
 /**
  * The one writer for local state after a GitHub write: one `db.write`, one statement per patch kind present (a `comment` patch: its
  * upsert and, for a new comment, the item's count and update time), the audit rows of base changes
- * through `control.addAudit`, the stage rows of label patches through `planner.addStageEvents`, and a `diff_facts` delete for a `base` patch
+ * through `control.addAudit`, the stage rows of label patches (stages stageInserts), and a `diff_facts` delete for a `base` patch
  * without `keepDiff`, and the withdrawal of the queued model calls whose items it merged or closed (runners withdrawGoneItemCalls). Each patch writes only while its guard holds (`merged`, `state`: the item is OPEN; `live`: the PR's head); `changed`
  * lists the items a statement matched. A patch of an item given twice in one kind: the last wins. The items a `state` patch ended
- * and the PRs a `base` patch moved send their item events in the same transaction (src/mirror-events.ts emitLocal).
+ * and the PRs a `base` patch moved send their item events in the same transaction (src/mirror-events.ts emitLocal). Label and
+ * assignee patches alone go out in one message (QueryDb.batch).
  */
 export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ changed: RefKey[] }> {
   if (!patches.length) return { changed: [] };
   const q = queryDb(db);
   const of = <K extends LocalPatch["kind"]>(k: K): Kind<K>[] => lastOf(patches.filter((p): p is Kind<K> => p.kind === k));
   const merged = of("merged"), state = of("state"), labels = of("labels"), base = of("base"), live = of("live"), assignees = of("assignees"), comments = of("comment");
+  // Labels and assignees alone: statements that depend on no read and send no event, so the write goes out in one message.
+  if (patches.every((p) => p.kind === "labels" || p.kind === "assignees")) {
+    const out = await q.batch(labelWrites(db, labels, assignees));
+    return { changed: [...new Set(out.flatMap((r) => r.rows.flatMap((x) => (x.repo === undefined || x.repo === null ? [] : [refKey(String(x.repo), Number(x.number))]))))] };
+  }
   return await db.write(async () => {
     const changed = new Set<RefKey>();
     const add = (refs: RefKey[]) => refs.forEach((r) => changed.add(r));
@@ -73,18 +87,12 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
     add(ended);
     // The queued model calls of items that left the pipeline go with them.
     await withdrawGoneItemCalls(db, ended.map(splitKey));
-    if (labels.length) {
-      add(await updateItemsFrom(db, labels.map((p) => ({ repo: p.repo, number: p.number, labels: JSON.stringify(p.labels), before: p.updatedAt?.before ?? null, after: p.updatedAt?.after ?? null })),
-        { ...ONE, labels: "text", before: "text", after: "text" }, (eb) => ({
-          labels: eb.ref("v.labels"),
-          updated_at: ownUpdate(eb),
-        })));
-      const stages = labels.flatMap((p) => (p.stage ? [{ repo: p.repo, number: p.number, stage: "labeled", ...p.stage }] : []));
-      if (stages.length) await addStageEvents(db, stages);
-    }
-    if (assignees.length) {
-      add(await updateItemsFrom(db, assignees.map((p) => ({ repo: p.repo, number: p.number, assignees: JSON.stringify(p.assignees), before: p.updatedAt?.before ?? null, after: p.updatedAt?.after ?? null })),
-        { ...ONE, assignees: "text", before: "text", after: "text" }, (eb) => ({ assignees: eb.ref("v.assignees"), updated_at: ownUpdate(eb) })));
+    if (labels.length || assignees.length) {
+      const writes = labelWrites(db, labels, assignees);
+      for (const w of writes) {
+        const hit = await q.all(w, { label: "mirror.applyLocal" }) as { repo?: string; number?: number }[];
+        add(hit.flatMap((r) => (r.repo === undefined ? [] : [refKey(r.repo, Number(r.number))])));
+      }
     }
     if (comments.length) {
       // The count and the update time move together, from the item as it was just before the write: held before the comment's time,
@@ -151,6 +159,18 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
     await emitLocal(db, { ended: stated.map((r) => ({ item: splitKey(r), state: byRef.get(r)! })), based });
     return { changed: [...changed] };
   });
+}
+
+/** The statements of label and assignee patches: the items' updates (each returning the items it matched) and the label patches' stage rows. */
+function labelWrites(db: Db, labels: Kind<"labels">[], assignees: Kind<"assignees">[]): Compilable<unknown>[] {
+  const stages = labels.flatMap((p) => (p.stage ? [{ repo: p.repo, number: p.number, stage: "labeled", ...p.stage }] : []));
+  return [
+    ...(labels.length ? itemUpdates(db, labels.map((p) => ({ repo: p.repo, number: p.number, labels: JSON.stringify(p.labels), before: p.updatedAt?.before ?? null, after: p.updatedAt?.after ?? null })),
+      { ...ONE, labels: "text", before: "text", after: "text" }, (eb) => ({ labels: eb.ref("v.labels"), updated_at: ownUpdate(eb) })) : []),
+    ...stageInserts(db, stages),
+    ...(assignees.length ? itemUpdates(db, assignees.map((p) => ({ repo: p.repo, number: p.number, assignees: JSON.stringify(p.assignees), before: p.updatedAt?.before ?? null, after: p.updatedAt?.after ?? null })),
+      { ...ONE, assignees: "text", before: "text", after: "text" }, (eb) => ({ assignees: eb.ref("v.assignees"), updated_at: ownUpdate(eb) })) : []),
+  ];
 }
 
 /** Items GitHub no longer returns: CLOSED (closed_at kept when set) with an `item-gone` audit row for each item that was still OPEN, their queued model calls withdrawn, and a `closed` item event in the same transaction. Returns the items closed. */

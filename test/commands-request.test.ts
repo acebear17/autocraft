@@ -73,6 +73,9 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question; a
     write: async (_db, fn) => await fn(),
     slug: async () => [],
   };
+  // The set reads and writes readMessage makes, over the stubs above.
+  store.factsOf = async (db, items, now) => new Map(await Promise.all(items.map(async (i) => [`${i.repo}#${i.number}`, (await store.facts!(db, i, now))!] as const)));
+  store.reduceEach = async (db, es) => { for (const e of es) await store.reduce!(db, e); };
   return { store, events, notes, queued, tasks, now: () => state };
 }
 

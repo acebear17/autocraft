@@ -78,15 +78,11 @@ both("listJobs pages and counts together, and loadLiveJobs lists queued and runn
 test("the runner tick reads the same number of statements for 1 and 6 running jobs and 2 and 12 queued", async () => {
   await expectFlat(flat(async (db, size) => {
     await seedJobs(db, Array.from({ length: size }, (_, i) => ({ step: "review", state: "running", repo: `r${i}` })));
-    const queued = await seedJobs(db, Array.from({ length: size * 2 }, (_, i) => ({ step: "verify", repo: `q${i}`, resumes: i % 2 })));
-    const q = queryDb(db);
-    await q.run(q.k.insertInto("job_log_chunks").values(queued.filter((_, i) => i % 2).map((id) => ({ job_id: id, seq: 1, start: 0, next_start: 4, chunk: "héé\n", at: "2026-01-01T00:00:00.000Z" }))));
+    await seedJobs(db, Array.from({ length: size * 2 }, (_, i) => ({ step: "verify", repo: `q${i}`, resumes: i % 2 })));
     return async () => {
       const t = await loadRunnerTick(db, Date.now());
       assert.equal(t.running.length, size);
       assert.equal(t.queued.length, size * 2);
-      assert.equal(t.logCursors.size, size);
-      assert.deepEqual([...t.logCursors.values()][0], { lastSeq: 1, lastNextStart: 4, bytes: [6] });
     };
   }), 1, 6);
 });

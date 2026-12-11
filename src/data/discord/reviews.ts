@@ -9,7 +9,8 @@ export const REVIEW_WINDOW_MS = 24 * 3_600_000;
 
 /**
  * Records one review the poster `author` (keyed hash) started on the item at `head` (null for an issue); `shared` false for one that
- * goes to the poster's own restricted Task Runner, which the daily limit does not count. With `login`, the item's review-channel mark
+ * goes to the poster's own restricted Task Runner, which the daily limit does not count unless it is claimed on a shared Task Runner
+ * after all (countReviewStart). With `login`, the item's review-channel mark
  * too (reviewChannelMarks): the review the poster's linked login started there, and when.
  */
 export async function addReviewStart(db: Db, row: { author: string; repo: string; number: number; head: string | null; at: string; shared?: boolean; login?: string }): Promise<void> {
@@ -33,19 +34,32 @@ export async function reviewChannelMarks(db: Db, items: readonly { repo: string;
   return out;
 }
 
-/**
- * The times of the reviews on shared Task Runners `author` started within the day before `now`, oldest first. Rows of every poster older than the day are
- * removed first; one write.
- */
+/** The times of the reviews on shared Task Runners `author` started within the day before `now`, oldest first. */
 export async function reviewStartsSince(db: Db, author: string, now: string): Promise<string[]> {
   const q = queryDb(db);
   const since = new Date(Date.parse(now) - REVIEW_WINDOW_MS).toISOString();
-  return await db.write(async () => {
-    await q.run(q.k.deleteFrom("main.discord_review_starts").where("at", "<=", since));
-    const rows = await q.all(q.k.selectFrom("main.discord_review_starts").select("at").where("author", "=", author).where("at", ">", since).where("shared", "=", 1).orderBy("at"), { label: "discord.reviewStartsSince" });
-    return rows.map((r) => r.at);
+  const rows = await q.all(q.k.selectFrom("main.discord_review_starts").select("at").where("author", "=", author).where("at", ">", since).where("shared", "=", 1).orderBy("at"), { label: "discord.reviewStartsSince" });
+  return rows.map((r) => r.at);
+}
+
+/**
+ * Removes the starts and review-channel marks older than the day before `nowMs`, except those of an item whose review is still queued or
+ * running: its mark still routes it, and an uncounted start of it still counts when a shared Task Runner claims it (countReviewStart).
+ * One transaction.
+ */
+export async function pruneReviewStarts(db: Db, nowMs: number): Promise<void> {
+  const q = queryDb(db);
+  const since = new Date(nowMs - REVIEW_WINDOW_MS).toISOString();
+  await db.write(async () => {
+    await q.run(q.k.deleteFrom("main.discord_review_starts as d").where("d.at", "<=", since).where((eb) => eb.or([eb("d.shared", "=", 1), eb.not(unfinishedReview(eb, "d"))])));
+    await q.run(q.k.deleteFrom("main.review_channel_items as m").where("m.at", "<=", since).where((eb) => eb.not(unfinishedReview(eb, "m"))));
   });
 }
+
+/** Whether the item of row `t` (`repo`, `number`) has a review queued or running. */
+export const unfinishedReview = (eb: kx.Eb, t: string) =>
+  eb.exists(eb.selectFrom("main.tasks as rt").select(eb.lit(1).as("one")).where("rt.repo", "=", eb.ref(`${t}.repo`)).where("rt.number", "=", eb.ref(`${t}.number`))
+    .where("rt.kind", "=", "review").where("rt.state", "in", ["queued", "running"]));
 
 /**
  * How many items `author` (keyed hash) started a review of in the last day that went uncounted (`shared` false, for the restricted
@@ -63,6 +77,24 @@ export async function uncountedInFlight(db: Db, author: string, now: string): Pr
     live += new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`)).size;
   }
   return live;
+}
+
+/**
+ * Counts the review-channel start of `item` at `at` toward its poster's daily limit, as its review is claimed on a shared Task Runner:
+ * the start's row becomes `shared` while fewer than `limit` of the poster's starts in the day before `now` count. True when it counts
+ * (or did already); false at the limit, or when the row is gone (removed past the window, where it would count for nothing). One statement.
+ */
+export async function countReviewStart(db: Db, item: { repo: string; number: number }, at: string, limit: number, now: string): Promise<boolean> {
+  const q = queryDb(db);
+  const since = new Date(Date.parse(now) - REVIEW_WINDOW_MS).toISOString();
+  const r = await q.run(q.k.updateTable("main.discord_review_starts as d").set({ shared: 1 })
+    .where("d.repo", "=", item.repo).where("d.number", "=", item.number).where("d.at", "=", at)
+    .where((eb) => eb.or([
+      eb("d.shared", "=", 1),
+      eb(eb.selectFrom("main.discord_review_starts as u").select((e) => e.fn.countAll<number>().as("n"))
+        .where("u.author", "=", eb.ref("d.author")).where("u.shared", "=", 1).where("u.at", ">", since), "<", limit),
+    ])));
+  return Number(r.changes) > 0;
 }
 
 /** Part of a deletion request by Discord user id: the poster's rows. Returns how many. */

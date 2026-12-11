@@ -2,7 +2,7 @@
 // connection state are written by the runner's gateway client (src/discord/); this file only reads them.
 import type { DiscordAccount, DiscordFilingAdded, DiscordLinkCode, DiscordInfo, DiscordSetup, DiscordUsage } from "../../../web/src/api/types.ts";
 import { envVar } from "../../env.ts";
-import { listLinks as loadLinks, loadRestrictedOf } from "../../data/access/index.ts";
+import { listLinks as loadLinks } from "../../data/access/index.ts";
 import { setting, settings, writeSetting } from "../../data/control/index.ts";
 import { listGuildRoles, loadChannelNames, loadDiscordSetup, loadMentionCounts, loadMentionsOfItems, loadRunnerRoles, markReview, markRunner, markWatched, offeredRepos, setDefaultRepo, setRunnerRoles, type MentionRow } from "../../data/discord/index.ts";
 import { loadPromptSpend } from "../../data/inference/index.ts";
@@ -21,7 +21,7 @@ import { ROLE_CHANNEL_KEY, ROLE_ID_KEY, RoleConfigError, rolePanelState, setRole
 import type { Req } from "../types.ts";
 import type { Db } from "../../db/index.ts";
 import { interactiveTakers } from "../../health-checks.ts";
-import { removeRestricted } from "../../remote/restricted.ts";
+import { removeUnqualified } from "../../remote/restricted.ts";
 
 const PRIVACY_PATH = DISCORD_PRIVACY_PATH;
 
@@ -167,7 +167,9 @@ export async function putChannel(db: Db, req: Req, o: { via?: string } = {}): Pr
     }
     if (typeof runner === "boolean") {
       if (!await markRunner(db, id, runner)) throw new HttpError(404, "the bot has not reported that channel");
-      await audit(db, req.user.login, runner ? "discord-runner-channel" : "discord-unrunner-channel", id, details);
+      // A server with no runner channel left allows nobody: the restricted Task Runners connected there end.
+      const runners = runner ? [] : await removeUnqualified(db);
+      await audit(db, req.user.login, runner ? "discord-runner-channel" : "discord-unrunner-channel", id, runners.length ? { ...details, runners: runners.length } : details);
     }
   });
   return await setupOf(db);
@@ -187,7 +189,10 @@ export async function putRunnerRoles(db: Db, req: Req, o: { via?: string } = {})
   const ids = [...new Set(roleIds as string[])].sort();
   await db.write(async () => {
     const before = await setRunnerRoles(db, guildId, ids);
-    if (before.join(",") !== ids.join(",")) await audit(db, req.user.login, "discord-runner-roles", guildId, { before, after: ids, ...(o.via ? { via: o.via } : {}) });
+    if (before.join(",") === ids.join(",")) return;
+    // The restricted Task Runners whose member held none of the roles still allowed end.
+    const runners = await removeUnqualified(db);
+    await audit(db, req.user.login, "discord-runner-roles", guildId, { before, after: ids, ...(o.via ? { via: o.via } : {}), ...(runners.length ? { runners: runners.length } : {}) });
   });
   return await setupOf(db);
 }
@@ -285,9 +290,8 @@ export async function linkCode(db: Db, req: Req): Promise<DiscordLinkCode> {
 
 export async function unlinkOwn(db: Db, req: Req): Promise<DiscordAccount> {
   // A restricted Task Runner holds only while its Discord account stays linked: it goes, with its leases' credential and posting authorization.
-  const own = await loadRestrictedOf(db, req.user.login);
-  const runners = own?.discordUser ? (await removeRestricted(db, own.discordUser)).length : 0;
-  const n = await unlinkLogin(db, req.user.login);
+  const { links: n, runners: gone } = await unlinkLogin(db, req.user.login);
+  const runners = gone.length;
   if (n || runners) await audit(db, req.user.login, "discord-unlink", req.user.login, { links: n, ...(runners > 0 && { runners }) });
   return await account(db, req);
 }
@@ -297,9 +301,9 @@ export async function removeLink(db: Db, req: Req): Promise<DiscordSetup> {
   const id = body(req).id;
   if (typeof id !== "string") throw new HttpError(400, "id is required");
   // The restricted Task Runner the linked Discord account connected goes with the link, with its posting authorization.
-  const runners = (await removeRestricted(db, id)).length;
-  const login = await unlinkRow(db, id);
+  const { login, runners: gone } = await unlinkRow(db, id);
   if (login === null) throw new HttpError(404, "no such link");
+  const runners = gone.length;
   await audit(db, req.user.login, "discord-unlink", login, { by: "operator", ...(runners > 0 && { runners }) });
   return await setupOf(db);
 }

@@ -126,6 +126,11 @@ export class Interactions {
     this.#completers.set(key, choices);
   }
 
+  /** The keys of the registered commands (as `command` takes them) and the custom_id prefixes of the registered components. */
+  registered(): { commands: string[]; components: string[] } {
+    return { commands: [...this.#commands.keys()], components: [...this.#components.keys()] };
+  }
+
   /** Adds a handler for the buttons and submitted modals whose custom_id is `prefix` or starts with `prefix:`. */
   component(prefix: string, handler: Handler, opts: EntryOpts = {}): void {
     this.#components.set(prefix, { handler, ephemeral: opts.ephemeral ?? true, immediate: opts.immediate ?? false });

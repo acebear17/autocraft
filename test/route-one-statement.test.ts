@@ -71,11 +71,14 @@ async function routeByLoaders(w: World, nowMs: number) {
   const db = w.db;
   forgetEstimates(db);
   forgetMergeOdds(db);
-  const [snapshot, accepted, runs, , score, cap] = await Promise.all([
+  const [snapshot, accepted, runs, , score, cap, reviews] = await Promise.all([
     loadRunnerSnapshot(db, nowMs, { started: async () => ({ live: [], prs: [] }), denials: loadPermissionDenials }), acceptedModels(db), liveRunLanes(db, nowMs), ensurePrompts(db), loadScoreContext(db, nowMs),
-    setting(db, SETTINGS.restrictedRunnerMaxCalls.name),
+    setting(db, SETTINGS.restrictedRunnerMaxCalls.name), setting(db, SETTINGS.discordReviewsPerDay.name),
   ]);
-  return { snapshot, accepted, ...pendingOf(runs), now: nowMs, score: withRunnerUnits(db, score, snapshot, nowMs), restrictedCap: SETTINGS.restrictedRunnerMaxCalls.read(cap) };
+  return {
+    snapshot, accepted, ...pendingOf(runs), now: nowMs, score: withRunnerUnits(db, score, snapshot, nowMs),
+    restrictedCap: SETTINGS.restrictedRunnerMaxCalls.read(cap), reviewLimit: SETTINGS.discordReviewsPerDay.read(reviews),
+  };
 }
 
 test("the one-statement routing, environment and slot-use reads give what their queries read one by one give", async () => {

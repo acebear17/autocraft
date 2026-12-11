@@ -17,6 +17,12 @@ export const IMAGE_MAX_BYTES = 3_750_000;
 export const SESSION_IMAGES = 300;
 export const READ_LINE_CHARS = 2000;
 export const FILE_MAX_BYTES = 2 * 1024 * 1024;
+/**
+ * Bytes a shell call's stdin holds at most, and so a workspace_open patch: its setup runs `git apply` with the patch on stdin
+ * (agent-workspaces.ts). Room for the diff of a long-lived branch (one of 2.3 MB was refused at 1 MiB). The in-pod helper's
+ * IN_LIMIT (deploy/container/ws) is the same.
+ */
+export const STDIN_MAX_BYTES = 5 * 1024 * 1024;
 export const GLOB_LIMIT = 500;
 
 /** Apps one session runs at once (the helper counts them in the pod). */
@@ -53,7 +59,7 @@ const SPECS = {
       command: { type: "string", description: "The bash command.", maxBytes: 64 * 1024 },
       cwd: path("Directory to run in"),
       timeout_sec: { type: "integer", description: "Time limit in seconds (default 120). A background command's limit is the session's remaining shell time.", min: 1, max: 600 },
-      stdin: { type: "string", description: "Text given to the command on stdin.", maxBytes: 1024 * 1024 },
+      stdin: { type: "string", description: "Text given to the command on stdin.", maxBytes: STDIN_MAX_BYTES },
       background: { type: "boolean", description: "Start the command and return its id without waiting (default false)." },
       in_workspace: { type: "boolean", description: "Run a build, test or lint command in the workspace itself instead of a build pod, for one that reaches an app or server the workspace runs (default false)." },
     },

@@ -20,7 +20,7 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import { startWorkspaceHost, toolHostMode, type WorkspaceHost } from "../build/workspace-host.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import {
-  beatJobWorker, claimReady, countQueuedRuns, JOBS_READY_CHANNEL, loadLogCursors, loadRunningStates, removeJobWorker, setPids,
+  beatJobWorker, claimReady, countQueuedRuns, JOBS_READY_CHANNEL, loadRunningStates, removeJobWorker, setPids,
 } from "../data/jobs/index.ts";
 import type { Db } from "../db/index.ts";
 import { closeDb, dbTarget, openDb, setDbRole } from "../db/open.ts";
@@ -216,13 +216,12 @@ export class JobWorker {
     // Every claimed job runs, or is given back at once: one left running in the row but not in `host.running` is never renewed.
     let next = 0;
     try {
-      const cursors = await loadLogCursors(db, claimed.filter((c) => c.resumes > 0).map((c) => c.id));
       const limits: DeadlineLimits = { sessionCapMinutes: cfg.sessionCapMinutes };
       for (; next < claimed.length && !signal?.aborted; next++) {
         const c = claimed[next]!;
         const step = steps.get(c.step)!;
         const logPath = host.logPath(c.id);
-        const started = await host.start(c, step.name, c.epoch, logPath, JobLogCopy.open(c.id, logPath, cursors.get(c.id)), host.deadline(step.name, c.limit ?? undefined, limits), limits, step.isolate ? "spawn" : "inproc");
+        const started = await host.start(c, step.name, c.epoch, logPath, JobLogCopy.open(c.id, logPath, c.epoch, c.resumes > 0), host.deadline(step.name, c.limit ?? undefined, limits), limits, step.isolate ? "spawn" : "inproc");
         // A process of its own: one that takes over on this machine stops what it left by its pid.
         if (started?.pid) await setPids(db, [{ id: c.id, pid: started.pid }]).catch((e: unknown) => this.log(`job ${c.id}: pid not stored: ${(e as Error).message}`));
       }

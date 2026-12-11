@@ -6,6 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { loadPermissionDenials } from "../access/index.ts";
 import { loadTrackedRepos } from "../control/index.ts";
+import { REVIEW_WINDOW_MS, unfinishedReview } from "../discord/reviews.ts";
 import { loadStartedWork } from "../control/started.ts";
 import { loadQueue } from "./calls-read.ts";
 import { ASK_PROMPT, FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, TASK_PROMPT_LIKE, onInteractiveSlots } from "./calls-shared.ts";
@@ -43,13 +44,11 @@ export function loadRunnerSnapshot(db: Db, now: number, deps?: SnapshotDeps): Pr
 async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<RunnerSnapshot> {
   const q = queryDb(db);
   const cols = snapshotColumns(db, now);
-  const [creds, settingRows, cooled, leases, started, denials] = await db.together(() => Promise.all([
-    q.all(cols.creds), q.all(cols.userSettings), q.all(cols.cooled), q.all(cols.leases),
+  const [creds, settingRows, cooled, leases, marks, started, denials] = await db.together(() => Promise.all([
+    q.all(cols.creds), q.all(cols.userSettings), q.all(cols.cooled), q.all(cols.leases), q.all(cols.marks),
     deps.started(db, now),
     deps.denials(db, { runners: true }, now),
   ]));
-  // The review-channel marks matter only to a restricted Task Runner: read only while one is live.
-  const marks = creds.some((c) => Number(c.restricted) === 1) ? await q.all(cols.marks) : [];
   return snapshotFrom({ creds, userSettings: settingRows, cooled, leases, marks }, now, startedOf(started), denials);
 }
 
@@ -57,14 +56,21 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
 export function snapshotColumns(db: Db, now: number) {
   const k = queryDb(db).k;
   const iso = new Date(now).toISOString();
+  const windowStart = new Date(now - REVIEW_WINDOW_MS).toISOString();
   return {
     creds: runnerCredentials(db, now).orderBy("t.id"),
     userSettings: k.selectFrom("main.user_settings").select(["login", "key", "value"]).where(kx.inList(db, "key", USER_SETTING_KEYS))
       .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", iso)),
     cooled: k.selectFrom("main.remote_runner_cooloffs").select(["token_id", "until", "reason"]).where("until", ">", now),
-    // The review-channel marks of the logins with a live restricted Task Runner (src/remote/restricted.ts).
-    marks: k.selectFrom("main.review_channel_items as m").select(["m.repo", "m.number", "m.login", "m.at"])
-      .where("m.login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("restricted", "=", 1).where("expires_at", ">", iso)),
+    // The review-channel marks (src/remote/restricted.ts) of the items whose review is queued or running, the only ones the routing
+    // and the restricted claim read, each with whether its start counts toward the daily limit and how many of its poster's starts in
+    // the window count (ReviewChannelMark). Marks of finished reviews older than the window are pruned (pruneReviewStarts).
+    marks: k.selectFrom("main.review_channel_items as m").select((eb) => {
+      const start = () => eb.selectFrom("main.discord_review_starts as s").where("s.repo", "=", eb.ref("m.repo")).where("s.number", "=", eb.ref("m.number")).where("s.at", "=", eb.ref("m.at"));
+      return ["m.repo", "m.number", "m.login", "m.at", start().select((e) => e.fn.min<number>("s.shared").as("x")).as("counted"),
+        eb.selectFrom("main.discord_review_starts as u").select((e) => e.fn.countAll<number>().as("n")).where("u.shared", "=", 1).where("u.at", ">", windowStart)
+          .where("u.author", "in", start().select("s.author")).as("used")];
+    }).where((eb) => unfinishedReview(eb, "m")),
     leases: k.selectFrom(kx.indexedBy(db, "main.remote_calls", "remote_calls_leased", "c"))
       .select((eb) => ["c.token_id", "c.user_login", "c.own_lane", eb.fn.countAll<number>().as("n"), eb.fn.max<number | null>("c.heartbeat_at").as("beat"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(onInteractiveSlots(db, eb, "c")).then(1).else(0).end()), eb.lit(0)).as("interactive"),
@@ -115,10 +121,10 @@ export function snapshotFrom(rows: SnapshotRows, now: number, started: StartedWo
   });
   // Restricted Task Runners stay out of `runners`: only their own route (src/runner/core-route.ts restrictedRoute) and claim read them.
   const runners = all.filter((r) => !r.restricted), restricted = all.filter((r) => r.restricted);
-  const marks = (rows.marks ?? []) as unknown as { repo: string; number: number | string; login: string; at: string }[];
+  const marks = (rows.marks ?? []) as unknown as { repo: string; number: number | string; login: string; at: string; counted: number | string | null; used: number | string | null }[];
   return {
     at: now, runners, ...(restricted.length && { restricted }),
-    ...(marks.length && { reviewMarks: new Map(marks.map((m) => [`${m.repo}#${Number(m.number)}`, { login: m.login, at: m.at }] as const)) }),
+    ...(marks.length && { reviewMarks: new Map(marks.map((m) => [`${m.repo}#${Number(m.number)}`, { login: m.login, at: m.at, counted: m.counted === null || Number(m.counted) === 1, used: Number(m.used ?? 0) }] as const)) }),
     settings: settingsByLogin(rows.userSettings as never, logins),
     cooled: new Map(cooled.map((c) => [Number(c.token_id), { until: new Date(Number(c.until)).toISOString(), reason: c.reason ?? DROP_REASON }] as const)),
     denied: new Set(denials.keys()), leasedByLogin, started,

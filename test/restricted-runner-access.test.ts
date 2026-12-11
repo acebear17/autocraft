@@ -32,7 +32,7 @@ before(async () => {
   // An outsider with a verified link (no access row) connects their runner from Discord.
   await linkProven(db, "user-hash-1", "olli", new Date().toISOString());
   const { userCode } = await startLogin(db, { credentialHash: sha256hex(credential), label: "laptop", machine: { hostname: "h", platform: "linux", arch: "x64" }, helperVersion: "1.16.5" }, "10.0.0.1", base);
-  const approved = await approveRestrictedLogin(db, "olli", "user-hash-1", userCode.replace("-", ""));
+  const approved = await approveRestrictedLogin(db, "olli", "user-hash-1", { guild: "g1", roles: ["r1"], userSealed: "" }, userCode.replace("-", ""));
   assert.ok(approved && approved !== "taken");
 });
 after(async () => {

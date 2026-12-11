@@ -7,7 +7,7 @@ import { detectMonitor } from "../src/eval/detect-monitor.ts";
 import { findProblems, monitorLines, roomLines } from "../src/eval/monitor.ts";
 import { yourWork } from "../src/dash/api/v2/monitor.ts";
 import { runEval, type EvalDeps } from "../src/eval/run.ts";
-import { loadEvalCauses } from "../src/data/eval/index.ts";
+import { loadEvalCauses, loadMonitorFacts } from "../src/data/eval/index.ts";
 import { setEvalRepo } from "../src/eval/schedule.ts";
 import type { MonitorFinding } from "../src/dash/api/v2/shapes.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
@@ -309,6 +309,62 @@ test("queued PRs with no landing since they queued are a drought; a landing afte
   assert.deepEqual(keys({ ...noMonitor(), items, landed: [{ id: 1, repo: "app", createdAt: iso(NOW - 2 * H), at: iso(NOW - H) }] }), []);
   const held = [{ ...items[0]!, state: "asking", waitKind: null, waitRef: null }, { ...items[1]!, waitKind: "paused", waitRef: "breaker:merge:app" }];
   assert.deepEqual(keys({ ...noMonitor(), items: held }), [], "PRs that ask or sit behind a paused breaker are no drought");
+});
+
+test("a lone PR in a live car with running CI or a pending fix is no drought; one past the bound with no car activity still is", () => {
+  const lone = [item(11, { mergeQueuedAt: iso(NOW - 3 * H), waitRef: "batch:2" })];
+  const rebuilt = (o: Partial<MonitorFacts["cars"][number]> = {}): MonitorFacts["cars"][number] => ({
+    id: 2, repo: "app", state: "open", summary: null, createdAt: iso(NOW - 30 * M), updatedAt: iso(NOW - 20 * M), belowId: null, side: false, prAt: iso(NOW - 30 * M),
+    firstFailedAt: null, failedJob: null, ciRerunAt: null, buildState: null, fixAt: null, fixTask: null, prs: [11], ...o,
+  });
+  const runningCi: MonitorFacts["carRuns"][number] = { batchId: 2, repo: "app", createdAt: iso(NOW - 25 * M), startedAt: iso(NOW - 25 * M), completedAt: null, conclusion: null, cancelled: false };
+  assert.deepEqual(keys({ ...noMonitor(), items: lone, cars: [rebuilt()], carRuns: [runningCi] }), [], "rebuilt car with running CI is not a drought");
+  assert.deepEqual(keys({ ...noMonitor(), items: lone, cars: [rebuilt({ fixAt: iso(NOW - 10 * M) })] }), [], "live car with a recent fix request is not a drought");
+  const liveFix: MonitorFacts["liveTasks"][number] = { id: 9, repo: "app", number: 11, kind: "ci-fix", state: "running", createdAt: iso(NOW - 20 * M), infraFailures: 0, headAtStart: null, runId: 10, runClaimedAt: iso(NOW - 15 * M) };
+  assert.deepEqual(keys({ ...noMonitor(), items: lone, cars: [rebuilt({ fixTask: 9 })], liveTasks: [liveFix] }), [], "live car with a live fix task is not a drought");
+  assert.deepEqual(keys({ ...noMonitor(), items: lone, cars: [rebuilt({ updatedAt: iso(NOW - 20 * M) })] }), ["drought:app"], "live car with no CI running or fix pending is a drought past the bound");
+});
+
+test("merge-drought measures landed cars from the first car in their parent_id chain and skips repos whose rebuilt car still runs", async () => {
+  const w = await newWorld();
+  // Five landed cars over the last 7 days, each rebuilt twice: 3 h from the first car to landing, only 1 h for the final merged row.
+  for (let i = 0; i < 5; i++) {
+    const landedAt = NOW - (i + 1) * 24 * H;
+    const first = 100 + i * 3, second = first + 1, final = first + 2;
+    await w.db.run(w.db.k.insertInto("merge_batches").values([
+      { id: first, repo: "app", branch: `b-${first}`, state: "superseded", base_sha: "b", commit_sha: `t${first}`, parent_id: null, created_at: iso(landedAt - 3 * H), updated_at: iso(landedAt - 2 * H) },
+      { id: second, repo: "app", branch: `b-${second}`, state: "superseded", base_sha: "b", commit_sha: `t${second}`, parent_id: first, created_at: iso(landedAt - 2 * H), updated_at: iso(landedAt - H) },
+      { id: final, repo: "app", branch: `b-${final}`, state: "merged", base_sha: "b", commit_sha: `t${final}`, parent_id: second, created_at: iso(landedAt - H), updated_at: iso(landedAt) },
+    ]));
+  }
+  const facts = await loadMonitorFacts(w.db, { nowMs: NOW });
+  assert.equal(facts.landed.length, 5);
+  assert.ok(facts.landed.every((c) => Date.parse(c.at) - Date.parse(c.createdAt) === 3 * H), "each landed car starts at the first car in its parent_id chain");
+
+  // With a 3 h chain p95, the drought bound is 6 h (without the parent chain, 1 h p95 would give the 2 h floor).
+  await w.db.run(w.db.k.insertInto("item_state").values({
+    repo: "app", number: 41, kind: "pr", state: "waiting", goal: "merge", wait_kind: "ci", wait_ref: "queue:app",
+    wait_since: iso(NOW - 4 * H), updated_at: iso(NOW - 4 * H), merge_head: "h41", merge_mode: "batch", merge_queued_at: iso(NOW - 4 * H),
+  }));
+  assert.ok(!flat((await find(w)).findings).some((f) => f.detector === "merge-drought"), "4 h wait is within the 6 h chain-based bound");
+
+  // Past the 6 h bound with no live car activity, the drought fires.
+  await w.db.run(w.db.k.updateTable("item_state").set({ merge_queued_at: iso(NOW - 7 * H), wait_since: iso(NOW - 7 * H), updated_at: iso(NOW - 7 * H) }).where("repo", "=", "app").where("number", "=", 41));
+  assert.ok(flat((await find(w)).findings).some((f) => f.detector === "merge-drought"), "7 h wait with no car activity is a drought");
+
+  // A first car went red and was superseded; the rebuilt car holding the PR still has CI running -> no drought.
+  await w.db.run(w.db.k.insertInto("merge_batches").values({
+    id: 200, repo: "app", branch: "b-200", state: "superseded", base_sha: "b", commit_sha: "t200", parent_id: null,
+    created_at: iso(NOW - 7 * H), updated_at: iso(NOW - 30 * M), first_failed_at: iso(NOW - 5 * H),
+  }));
+  await w.db.run(w.db.k.insertInto("merge_batches").values({
+    id: 201, repo: "app", branch: "b-201", state: "open", base_sha: "b", commit_sha: "t201", parent_id: 200,
+    pr_number: 2201, pr_at: iso(NOW - 25 * M), created_at: iso(NOW - 25 * M), updated_at: iso(NOW - 15 * M),
+  }));
+  await w.db.run(w.db.k.insertInto("merge_batch_prs").values({ batch_id: 201, number: 41, head_oid: "h41", position: 0 }));
+  await w.db.run(w.db.k.updateTable("item_state").set({ wait_ref: "batch:201" }).where("repo", "=", "app").where("number", "=", 41));
+  await carRun(w, 201, { created: NOW - 20 * M });
+  assert.ok(!flat((await find(w)).findings).some((f) => f.detector === "merge-drought"), "a rebuilt car with running CI is not a drought");
 });
 
 test("a running job, task or call is stalled only past the bound its own history gives", () => {

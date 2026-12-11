@@ -1402,28 +1402,39 @@ const RUN_OPEN = new Set(["queued", "in_progress", "waiting", "requested", "pend
 /** What a cancel of a run that had already completed gives: nothing was left to cancel. */
 const COMPLETED: ExecResult = { code: 0, stdout: "completed", stderr: "" };
 
+/** What a cancel of a run GitHub has not queued yet gives: nothing can be cancelled yet. */
+const NOT_QUEUED: ExecResult = { code: 0, stdout: "not queued", stderr: "" };
+
 /**
  * Cancels one workflow run, made once per job (`ci-cancel`, keyed by the run). A run that ended between the read and the cancel
  * counts as done, recorded with `completed: true` and no error; `completed` says so. GitHub answers that race with HTTP 409 in one of
- * two wordings: "Cannot cancel a workflow run that is completed" or "Cannot cancel a workflow run that is not in progress". Every other
- * failure is recorded as failed.
+ * two wordings: "Cannot cancel a workflow run that is completed" or "Cannot cancel a workflow run that is not in progress". A run GitHub
+ * has not queued yet ("Cannot cancel a workflow run that has not been queued yet") is also not a failure, recorded with `notQueued: true`,
+ * no error, and no `writeKey` so a resumed run of the same job tries cancelling it again rather than replaying `notQueued`; `notQueued`
+ * says so. Every other failure is recorded as failed.
  */
-async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: string; target: string; runId: number; head: string }, details: Details): Promise<{ r: ExecResult; completed: boolean }> {
+async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: string; target: string; runId: number; head: string }, details: Details): Promise<{ r: ExecResult; completed: boolean; notQueued: boolean }> {
   const r = await recorded(w, identity, "ci-cancel", o.target, { ...details, run: o.runId, head: o.head },
     async () => {
       const x = await exec("gh", ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${o.runId}/cancel`], identity === "legacy" ? { inherit: true } : undefined);
-      return x.code !== 0 && httpStatus(x) === 409 && /completed|not in progress/i.test(`${x.stderr} ${x.stdout}`) ? COMPLETED : x;
+      if (x.code !== 0 && httpStatus(x) === 409) {
+        const msg = `${x.stderr} ${x.stdout}`;
+        if (/completed|not in progress/i.test(msg)) return COMPLETED;
+        if (/has not been queued/i.test(msg)) return NOT_QUEUED;
+      }
+      return x;
     },
-    (x) => (x === COMPLETED ? { completed: true } : {}),
+    (x) => (x === COMPLETED ? { completed: true } : x === NOT_QUEUED ? { notQueued: true, writeKey: undefined } : {}),
     (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
     { key: onceKey("cancel", o.runId), replay: (d) => (d.completed === true ? COMPLETED : ghReplay(d)) });
-  return { r, completed: r === COMPLETED };
+  return { r, completed: r === COMPLETED, notQueued: r === NOT_QUEUED };
 }
 
 /**
  * Cancels the workflow runs still open at the tip of one of AutoCraft's own batches that ended (a superseded or closed car): its CI no
  * longer decides anything. Part of the close-own cleanup, so a close-own grant makes it too. A run waiting for a maintainer's approval
- * uses no runner and is left alone. A run that completed before its cancel counts as done and is not in `cancelled`.
+ * uses no runner and is left alone. A run that completed before its cancel or has not been queued yet is not a failure and is not in
+ * `cancelled` (the retry loop in `src/merge/train/failure.ts` retries unqueued runs on a later pass; one-shot cleanups leave them alone).
  */
 export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: number; repo: string; commit_sha: string }, details: Details = {}): Promise<{ cancelled: number[] } | { off: ExecResult }> {
   covers(g, b.repo, undefined, { closeOwn: true });
@@ -1443,7 +1454,7 @@ export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: 
   const cancelled: number[] = [];
   for (const run of open) {
     const c = await cancelRun(w, identity, exec, { repo: o.repo, target: `${o.repo}:${o.head.slice(0, 8)}`, runId: run.id, head: o.head }, details);
-    if (c.completed) continue;
+    if (c.completed || c.notQueued) continue;
     if (c.r.code !== 0) return { off: c.r };
     cancelled.push(run.id);
   }
@@ -1454,8 +1465,9 @@ export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: 
  * Restarts CI at a PR's head commit that never reported a check (design 5.1): each first-attempt workflow run still open is
  * cancelled, and each first-attempt run that ended cancelled is rerun in full, once (the rerun is attempt 2, which a later call
  * leaves alone). A run that completed before its cancel counts as done: it is not in `cancelled`, and it is rerun only if it
- * ended cancelled. A run whose cancel has not ended yet is left in `waiting`: the caller sends again. Runs waiting for a
- * maintainer's approval are left to the fork-run approval.
+ * ended cancelled. A run GitHub has not queued yet is also not a failure: it is not in `cancelled`, and if still open on the
+ * follow-up read it goes into `waiting`. A run whose cancel has not ended yet is left in `waiting`: the caller sends again. Runs
+ * waiting for a maintainer's approval are left to the fork-run approval.
  */
 export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, details: Details = {}): Promise<{ runs: number; cancelled: number[]; rerun: number[]; waiting: number[] } | { off: ExecResult }> {
   exec = await laneExec(w, g, exec);
@@ -1475,7 +1487,7 @@ export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, 
   for (const run of first.filter((x) => RUN_OPEN.has(x.status))) {
     const c = await cancelRun(w, identity, exec, { repo: g.repo, target: refOf(g.repo, g.number), runId: run.id, head: g.head }, details);
     asked = true;
-    if (c.completed) continue;
+    if (c.completed || c.notQueued) continue;
     if (c.r.code !== 0) return { off: c.r };
     cancelled.push(run.id);
   }

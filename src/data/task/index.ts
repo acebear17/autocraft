@@ -974,12 +974,12 @@ const runOf = (r: RunDbRow): TaskRun => ({
   ...(r.no_log_checks !== null && { noLogChecks: parse<string[] | null>(r.no_log_checks, null) }),
 });
 
-export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun> {
+export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">, restricted: 0 | 1 = 0): Promise<TaskRun> {
   const q = queryDb(db);
   return db.write(async () => {
     const r = await q.get(q.k.insertInto("task_runs").values({
       task_id: run.taskId, try: run.try, runner_login: run.runner?.login ?? null, runner_helper: run.runner?.helper ?? null, call_id: run.callId,
-      workspace_id: run.workspaceId, claimed_at: run.claimedAt,
+      workspace_id: run.workspaceId, claimed_at: run.claimedAt, restricted,
     }).returning(RUN_COLS));
     return runOf(r as RunDbRow);
   });
@@ -989,18 +989,20 @@ export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "e
  * Moves a queued task to running and inserts its run: null when the task was not queued (moveTask's guard), else the run. On
  * Postgres one statement (the update as a CTE the insert reads), on SQLite the two statements in turn.
  */
-export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">, o: { id?: number | null } = {}): Promise<TaskRun | null> {
-  if (db.dialect !== "postgres") return (await moveTask(db, taskId, ["queued"], { state: "running", at: run.claimedAt })) ? await insertRun(db, run) : null;
+export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">, o: { id?: number | null; restricted?: boolean } = {}): Promise<TaskRun | null> {
+  const restricted = o.restricted === true ? 1 : 0;
+  if (db.dialect !== "postgres") return (await moveTask(db, taskId, ["queued"], { state: "running", at: run.claimedAt })) ? await insertRun(db, run, restricted) : null;
   const q = queryDb(db);
   return db.write(async () => {
     const k = q.k as any;
     const id = o.id ?? null;
     const moved = k.with("m", () => k.updateTable("main.tasks").set({ state: "running", ended_at: null }).where("id", "=", taskId).where("state", "in", ["queued"]).returning("id"));
-    const insert = (b: any) => b.insertInto("main.task_runs").columns([...(id === null ? [] : ["id"]), "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at"])
+    const insert = (b: any) => b.insertInto("main.task_runs").columns([...(id === null ? [] : ["id"]), "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "restricted"])
       .expression((eb: any) => eb.selectFrom("m").select([
         ...(id === null ? [] : [eb.cast(eb.val(id), "bigint").as("id")]),
         "m.id", eb.cast(eb.val(run.try), "bigint").as("try"), eb.cast(eb.val(run.runner?.login ?? null), "text").as("runner_login"), eb.cast(eb.val(run.runner?.helper ?? null), "text").as("runner_helper"),
         eb.cast(eb.val(run.callId), "text").as("call_id"), eb.cast(eb.val(run.workspaceId), "text").as("workspace_id"), eb.cast(eb.val(run.claimedAt), "text").as("claimed_at"),
+        eb.cast(eb.val(restricted), "bigint").as("restricted"),
       ]));
     // With its id taken beforehand (nextRunId), deferred in a pipelined write (predicted: the task was still queued), so the
     // statements the claim issues next go in the same message. Data-modifying CTEs must be at the top level.
@@ -1224,6 +1226,8 @@ export type RunRowsWake = {
   try?: number;
   /** With `try`, the passes and steer records of the task's earlier runs that ended on infrastructure (what a fresh try carries). */
   records?: boolean;
+  /** The calls the run's passes record names, with the session each continues and the prompt it was queued with (an open one's). */
+  passCalls?: boolean;
 };
 
 /** The rows readRunRows read; a kept part it skipped is undefined, and so is a part it was not asked for. */
@@ -1246,6 +1250,8 @@ export type RunRowsRead = {
   records?: Map<number, RunRecords>;
   calls?: Map<number, CallSummary>;
   origins?: Map<number, CallOrigin>;
+  /** With `passCalls`, the ids of the calls the passes record names that `calls` holds (the others are gone). */
+  passCalls?: number[];
   bound?: BoundCall[];
   envs?: EnvRecord[];
   repo?: RepoRow | null;
@@ -1286,6 +1292,12 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
       cols.calls = callsQuery(db, ids);
       cols.origins = callOriginsQuery(db, ids);
     }
+    if (w.passCalls && o.runId !== undefined) {
+      const named = passCallIds(db, o.runId);
+      cols.passCalls = callsQuery(db, named);
+      // Only an open call is taken back, the only reader of its origin.
+      cols.passOrigins = callOriginsQuery(db, named).where((eb) => eb.or([eb("state", "in", ["queued", "leased"]), eb.and([eb("state", "=", "done"), eb("consumed_at", "is", null)])]));
+    }
     if (o.workspaceId !== null) cols.bound = boundCallsQuery(db, o.workspaceId);
     if (w.try !== undefined) {
       cols.runs = runsQuery(db, o.taskId);
@@ -1311,8 +1323,9 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
   if (w) {
     if (o.runId !== undefined) out.pass = runRecordOf<PassRecord>(r.pass?.[0], "pass_record");
     out.sessions = sessionRowsOf(r.sessions ?? []);
-    out.calls = callsOf(r.calls ?? []);
-    out.origins = new Map((r.origins ?? []).map((x) => [Number(x.id), callOriginOf(x as Parameters<typeof callOriginOf>[0])]));
+    out.calls = callsOf([...(r.calls ?? []), ...(r.passCalls ?? [])]);
+    out.origins = new Map([...(r.origins ?? []), ...(r.passOrigins ?? [])].map((x) => [Number(x.id), callOriginOf(x as Parameters<typeof callOriginOf>[0])]));
+    if (cols.passCalls) out.passCalls = [...new Set((r.passCalls ?? []).map((x) => Number(x.id)))];
     if (o.workspaceId !== null) out.bound = boundCallsOf(r.bound ?? []);
     if (w.try !== undefined) {
       out.runs = (r.runs ?? []).map((x) => runOf(x as unknown as RunDbRow));
@@ -1455,6 +1468,12 @@ export async function liveRunLanes(db: Db, nowMs: number): Promise<RunLane[]> {
 
 /** A live run as liveRunLanes gives it. */
 export type RunLane = { taskId: number; login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean; elsewhere: string[]; ownQueued: number };
+
+/** The calls run `runId`'s passes record names, as a condition on remote_calls.id (the record holds call ids as text). */
+function passCallIds(db: Db, runId: number) {
+  const pass = kx.jsonObjectValues(db, "pr.pass_record", "$.calls", "call", "pc");
+  return (eb: kx.AnyEb) => eb("id", "in", kx.schemaEb(eb).selectFrom("task_runs as pr").crossJoin(pass.from).select(kx.digitsInt(db, pass.value, 15).as("v")).where("pr.id", "=", runId));
+}
 
 /**
  * The queries of liveRunLanes in one statement's columns (`kx.readColumns`): `lanes` the runs, `queued` the queued calls among

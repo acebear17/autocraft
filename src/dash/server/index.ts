@@ -66,6 +66,7 @@ import { ENCODINGS, LIVE_BATCH_MAX, ROUTES, toolContent, TRANSCRIPT_MAX, type Cl
 import { userReserve } from "../../remote/reserve.ts";
 import { startLiveness } from "../../remote/liveness.ts";
 import { WORKSPACE_SERVER } from "../../build/workspace-tools.ts";
+import { STDIN_MAX_BYTES } from "../../build/workspace-tool-specs.ts";
 import { archiveOf, callTaskTool, LeaseGone, runnerUrl, TASK_TOOLS, taskLease, type TaskLease, type ToolResult } from "../../remote/tools.ts";
 import { useRunnerClient } from "../../remote/runner-client.ts";
 import { handleDelivery, WEBHOOK_BODY_LIMIT, WEBHOOK_PATH } from "../../github/webhooks.ts";
@@ -194,10 +195,11 @@ async function readBody(req: IncomingMessage): Promise<URLSearchParams> {
 
 /**
  * The body cap of an MCP message from a credential offered the workspace tools (one that sends commands, of an operator or
- * a maintainer with the workspaces permission): workspace_open takes a patch of up to 1 MiB and workspace_write a file, which
- * JSON escaping can grow; any other keeps BODY_LIMIT.
+ * a maintainer with the workspaces permission): workspace_open takes a patch of up to STDIN_MAX_BYTES and workspace_write a
+ * file, which JSON escaping can grow (tabs, quotes and backslashes to twice their size); four times leaves room. Any other
+ * keeps BODY_LIMIT.
  */
-const MCP_BODY_LIMIT = 4 * 1024 * 1024;
+const MCP_BODY_LIMIT = 4 * STDIN_MAX_BYTES;
 
 async function readJson(req: IncomingMessage, limit: number = BODY_LIMIT): Promise<unknown> {
   const raw = await readRaw(req, limit);

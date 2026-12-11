@@ -1757,9 +1757,10 @@ export type Chore = { name: string; run: () => Promise<void>; skipped?: () => Pr
 /**
  * The chores of a sync run that is neither --full nor --repo, whether it polls or not, in the order they run. Building the
  * list runs nothing. `client` is the one whose rate the log lines report; `mainCi.run()` runs the default-branch poll when it
- * is due, and `mainCi.idle()` waits for one its timer started.
+ * is due, and `mainCi.idle()` waits for one its timer started. `compact`: also the cached clones' compaction (the periodic
+ * process's chores lane).
  */
-export function syncChores(db: Db, querier: Querier, client: { remaining: number | null }, mainCi: { run(): Promise<void>; idle(): Promise<void> }): Chore[] {
+export function syncChores(db: Db, querier: Querier, client: { remaining: number | null }, mainCi: { run(): Promise<void>; idle(): Promise<void> }, o: { compact?: boolean } = {}): Chore[] {
   // Whether the activity chore read an item: it stores the file lists by which the deps chore picks some heads.
   let activityRead = 0;
   // Each chore's rounds are a path of their own (`chore:<name>`, src/db/path-meter.ts), its units what it handled. The
@@ -1799,6 +1800,9 @@ export function syncChores(db: Db, querier: Querier, client: { remaining: number
     chore("releases", async () => Number(await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)))),
     // GitHub App installations on accounts that are not allowed owners.
     chore("github app: sweep", async () => Number(await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db))),
+    // The cached clones' compaction: git's automatic gc is off for them (src/github/compact.ts). Last, as it may run for minutes;
+    // only in the periodic process, whose repack is not left running by a run that ends.
+    ...(o.compact ? [chore("git: compact", async () => (await import("./github/compact.ts")).compactClones((l) => console.log(l), undefined, { db }))] : []),
   ];
 }
 

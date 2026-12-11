@@ -18,6 +18,7 @@ import { readSecretFile, type DiscordKeys } from "../../discord/keys.ts";
 import type { MergedCheck } from "../../discord/role-panel.ts";
 import { finishVerifyFlow, loadRoleGrant, loadVerifyFlow, startVerifyFlow, takeVerifyState, verifyFlowToGithub } from "../../data/discord/index.ts";
 import { linkProven, loadRestrictedLoginOf } from "../../data/access/index.ts";
+import { removeUnlinked } from "../../remote/restricted.ts";
 import { envVar } from "../../env.ts";
 import { t } from "../../i18n/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -263,6 +264,9 @@ export async function verifyRoute(d: VerifyDeps, req: VerifyRequest): Promise<Ve
       const grantId = outcome === "requested" ? randomToken(16) : null;
       await d.db.write(async () => {
         await linkProven(d.db, user, who.login, iso);
+        // A restricted Task Runner the account connected for another login ends with that login's link.
+        const gone = await removeUnlinked(d.db, user);
+        if (gone.length) await audit(d.db, gone[0]!, "discord-runner-remove", gone[0]!, { by: "relink", user });
         await finishVerifyFlow(d.db, flowHash, { login: who.login, step: outcome, grant: grantId ? { id: grantId, userSealed: keys.sealText(userId, `discord_role_grants:${grantId}`), userHash: user } : null }, iso);
         // The runner records the role result of a request; the others end here.
         if (outcome !== "requested") await audit(d.db, who.login, "discord-role-verify", who.login, { result: outcome, user, via: m.via, from: "web" });

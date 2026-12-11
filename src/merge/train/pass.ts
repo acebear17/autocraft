@@ -30,7 +30,7 @@ import { handleOutside, isOutsidePush, outsideSettle, pausedMembers, rebuildFrom
 import { loadParams } from "./params.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
-import { aloneOf, forgetStale, staleRisk } from "./risk.ts";
+import { aloneOf, staleRisk } from "./risk.ts";
 import { placesOf } from "./status.ts";
 import { BRANCH_SWEEP, sweep } from "./sweep.ts";
 import type { Car, CarCi, CarCiReading, CarMember, CloseDecision, CloseWait, InFlight, NewCar, Params, PassCtx, QueueWait, Train, TrainDeps, Waiting } from "./types.ts";
@@ -54,7 +54,7 @@ export type PassOptions = {
    * True once the job's time is up (StepContext.timeUp). Asked in step 6 before each new place after the first: once true, the
    * places not told wait for the next pass, which starts telling at the first of them (placeFrom), and the pass has `left`.
    * Steps 1–5 always finish once started: they write car rows together with their events, and every pass that starts builds
-   * the queue's next car, however late in the job.
+   * the queue's next car, however late in the job. The stale CI read before them stops reading once it is true (risk.ts staleRisk).
    */
   timeUp?: () => Promise<boolean>;
 };
@@ -106,12 +106,16 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     dryRun ? Promise.resolve(null) : openSuccessMergeChecks(db, repo), dryRun ? Promise.resolve(null) : loadEndedCarBranches(db, repo, BRANCH_SWEEP * 5),
     loadTrainMarks(db, repo),
   ]));
-  // A release reads every head again and tries every car of one again: marks another code version noted are forgotten.
-  const marks: TrainMarks = stored.version === codeVersion() ? stored : { version: codeVersion(), unreadable: {}, single: {} };
+  // A release reads every head again and tries every car of one again: marks another code version noted are forgotten, except the
+  // stale CI answers (a git read of each PR head, which no release changes).
+  const marks: TrainMarks = stored.version === codeVersion() ? stored : { version: codeVersion(), unreadable: {}, single: {}, stale: stored.stale };
   const early = openChecks && ended ? { early: { openChecks, ended, cars: new Set(before.cars.map((c) => c.id)) } } : {};
   const mainHead = await d.mainHead(repo, branch);
-  // The stale-CI risk (risk.ts) reads git once the default branch head is known: the close and every repack see the same reasons.
-  const queue = mainHead ? await staleRisk(git, repo, branch, mainHead, queued, log) : queued;
+  // The stale-CI risk (risk.ts) reads git once the default branch head is known: the close and every repack see the same reasons. Its
+  // read is bounded by its share of the pass and by the job's time; its answers are kept in the marks, stored by the pass's marks
+  // write (forgetUnreadable, or before an early return).
+  const stale = mainHead ? await staleRisk(git, repo, branch, mainHead, queued, marks.stale, log, o.timeUp ? { timeUp: o.timeUp } : {}) : { queue: [...queued], changed: false };
+  const queue = stale.queue;
   const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, log, dryRun, gone, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.lane !== undefined ? { lane: o.lane } : {}), ...early, marks };
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
@@ -129,6 +133,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       if (settle.seen !== seen) await saveOutsideSeen(db, repo, settle.seen, now.toISOString());
       if (settle.until) {
         log(`merge ${repo}: the default branch moved to ${short(mainHead)} outside the merge queue; the train is rebuilt on it once it stays there, at ${settle.until.slice(11, 16)} UTC at the latest`);
+        if (stale.changed) await saveMarks(ctx);
         return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
       }
     }
@@ -148,6 +153,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   if (!dryRun && stranded(train, mainHead)) {
     // The rebuild did not happen (the head could not be fetched): no car lands or stacks on the old head; the next pass tries again.
     log(`merge ${repo}: the train waits to be rebuilt on ${short(mainHead)}`);
+    if (stale.changed) await saveMarks(ctx);
     return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
   }
   // A car with new failures that waits for its triage, its model read or the car below: nothing is stacked on it (step 5).
@@ -186,7 +192,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   }
   // 5. The close rule over the PRs in no car (anything the layers leave out stays waiting), then build and start what it closed. A PR
   // whose head the builder could not read twice in a row stays out of it for a while (TrainMarks `unreadable`).
-  await forgetUnreadable(ctx);
+  await forgetUnreadable(ctx, stale.changed);
   const waitingOf = (t: Train): Waiting[] => {
     const inCar = new Set(t.cars.flatMap((c) => c.members.map((m) => m.number)));
     return queue.filter((w) => !inCar.has(w.item.number) && !gone.has(`${w.item.number}@${w.head}`) && !setAside(ctx, w, now));
@@ -641,8 +647,8 @@ async function noteUnreadable(ctx: PassCtx, later: readonly LaterPr[], merged: r
   if (changed) await saveMarks(ctx);
 }
 
-/** Drops the marks of PRs that left the queue, and the unreadable heads of PRs with a new head. */
-async function forgetUnreadable(ctx: PassCtx): Promise<void> {
+/** Drops the marks of PRs that left the queue, and the unreadable heads of PRs with a new head; stores them when any changed or `changed`. */
+async function forgetUnreadable(ctx: PassCtx, changed: boolean): Promise<void> {
   const marks = ctx.marks;
   if (!marks) return;
   const heads = new Map(ctx.queue.map((w) => [String(w.item.number), w.head]));
@@ -650,7 +656,7 @@ async function forgetUnreadable(ctx: PassCtx): Promise<void> {
   const left = Object.keys(marks.single).filter((n) => !heads.has(n));
   for (const n of gone) delete marks.unreadable[n];
   for (const n of left) delete marks.single[n];
-  if (gone.length || left.length) await saveMarks(ctx);
+  if (changed || gone.length || left.length) await saveMarks(ctx);
 }
 
 /** Whether the PR stays out of cars now: its head failed to read twice or more in a row, and its wait has not ended. */
@@ -840,5 +846,4 @@ export function forgetTold(): void {
   placeTold.clear();
   placeFrom.clear();
   dryTold.clear();
-  forgetStale();
 }

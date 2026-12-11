@@ -13,7 +13,7 @@
  * - `.orderBy("x", (o) => o.asc().nullsFirst())`, `eb("a", "is distinct from", b)`, `eb.and/or/not`, `$if`
  * - `eb.fn.count/sum/max/min/coalesce`, `eb.case()`, `eb.exists(...)`, `with(...)`, `union(...)`, `returning(...)`
  */
-import type { AliasedRawBuilder, Expression, ExpressionBuilder, InsertObject, RawBuilder, SelectQueryBuilder, SqlBool } from "kysely";
+import type { AliasedRawBuilder, Compilable, Expression, ExpressionBuilder, InsertObject, RawBuilder, SelectQueryBuilder, SqlBool } from "kysely";
 import type { Db, Dialect, Param } from "./index.ts";
 import { nowParam, pgPath, quote, rowidOf } from "./portable.ts";
 import { queryDb } from "./query-db.ts";
@@ -531,15 +531,17 @@ export async function replaceRow<T extends keyof DB & string>(db: Db, table: T, 
  * rowids in the order given. Call inside `db.write`.
  */
 export async function replaceRows<T extends keyof DB & string>(db: Db, table: T, key: readonly string[], rows: readonly InsertObject<DB, T>[]): Promise<void> {
-  const q = queryDb(db), k = q.k as any;
-  for (const chunk of batches(rows)) {
-    if (db.dialect !== "postgres") {
-      await q.run(k.insertInto(table).orReplace().values(chunk));
-      continue;
-    }
-    await q.run(k.deleteFrom(table).where((eb: ExpressionBuilder<any, any>) => eb.or(chunk.map((row) => eb.and(key.map((c) => eb(c, "=", (row as Record<string, unknown>)[c])))))));
-    await q.run(k.insertInto(table).values(chunk));
-  }
+  const q = queryDb(db);
+  for (const stmt of replaceRowsStatements(db, table, key, rows)) await q.run(stmt);
+}
+
+/** replaceRows' statements, in order, for a write that sends them with its own (QueryDb.batch). */
+export function replaceRowsStatements<T extends keyof DB & string>(db: Db, table: T, key: readonly string[], rows: readonly InsertObject<DB, T>[]): Compilable<unknown>[] {
+  const k = queryDb(db).k as any;
+  return batches(rows).flatMap((chunk) => db.dialect !== "postgres" ? [k.insertInto(table).orReplace().values(chunk)] : [
+    k.deleteFrom(table).where((eb: ExpressionBuilder<any, any>) => eb.or(chunk.map((row) => eb.and(key.map((c) => eb(c, "=", (row as Record<string, unknown>)[c])))))),
+    k.insertInto(table).values(chunk),
+  ]);
 }
 
 // ---- full-text search -----------------------------------------------------------------------------------------------

@@ -85,15 +85,8 @@ export async function podsFailing(db: Db): Promise<void> {
     const items = new Map((await queuedTasks(db)).map((t) => [`${t.item.repo}#${t.item.number}`, t.item]));
     if (!items.size) return;
     // Loaded when used, as the event intake loads it: a static import would make the launcher load the whole core.
-    const { recheckItem } = await import("../item/reduce.ts");
-    const at = new Date().toISOString();
-    for (const item of items.values()) {
-      try {
-        await recheckItem(db, item, at, "recheck", { event: "health-changed" });
-      } catch (e) {
-        note(`health re-check of ${item.repo}#${item.number}`, e);
-      }
-    }
+    const { recheckItems } = await import("../item/reduce.ts");
+    for (const [id, r] of await recheckItems(db, [...items.values()], new Date().toISOString(), "health-changed")) if (!r.ok) note(`health re-check of ${id}`, r.error);
   } catch (e) {
     note("health re-check", e);
   }

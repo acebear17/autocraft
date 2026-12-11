@@ -267,15 +267,20 @@ export async function callWorkspaceId(db: Db, callId: number): Promise<number | 
  * Binds a remote call to a live workspace in the caller's transaction (after `runners.enqueueCalls`). A call that holds the
  * workspace alone (a session's turn) is refused while another call bound to it is queued or leased and is not the call's
  * parent, siblings included; a read-only `sibling` (src/build/workspace-call.ts) is refused only while a call holds the workspace
- * alone, and leaves remote_call_id as it is. Throws a 409 when refused or when the workspace is not live. Up to 4 statements.
+ * alone, and leaves remote_call_id as it is. Throws a 409 when refused or when the workspace is not live. One read round trip and
+ * one update.
  */
 export async function bindWorkspaceCall(db: Db, workspaceId: number, callId: number, o: { parentId?: number; sibling?: boolean } = {}): Promise<void> {
   const q = queryDb(db);
   await db.write(async () => {
-    const ws = await q.get(q.k.selectFrom("main.workspaces").select(["id", "remote_call_id"]).where("id", "=", workspaceId).where("state", "in", LIVE_STATES));
+    // The workspace and the calls bound to it in one round trip.
+    const [ws, bound] = await db.together(() => Promise.all([
+      q.get(q.k.selectFrom("main.workspaces").select(["id", "remote_call_id"]).where("id", "=", workspaceId).where("state", "in", LIVE_STATES)),
+      q.all(boundCallsQuery(db, workspaceId)),
+    ]));
     if (!ws) throw new WorkspaceError(409, `workspace ${workspaceId} is not live`);
     // Checked after the enqueue: a resumed job adopts its earlier call, which is then the one bound already.
-    const others = ((await liveBoundCalls(db, [ws])).get(workspaceId) ?? []).filter((c) => c.id !== callId && c.id !== o.parentId && (!o.sibling || c.alone));
+    const others = boundCallsOf(bound).filter((c) => c.id !== callId && c.id !== o.parentId && (!o.sibling || c.alone));
     const other = others[0];
     if (other) throw new WorkspaceError(409, `workspace ${workspaceId} is in use by call ${other.id}, which is ${other.state}`);
     if (!o.sibling) await q.run(q.k.updateTable("main.workspaces").set({ remote_call_id: callId, updated_at: new Date().toISOString() }).where("id", "=", workspaceId));

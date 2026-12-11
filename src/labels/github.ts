@@ -1,7 +1,7 @@
 // GitHub side of the Label stage: ensure the label set exists, add labels to items.
 // Every call goes through the mirror's Querier (gh api graphql, rate-limit aware).
 import { CLI_BY, type By } from "../github/guard.ts";
-import { guardLabels, guardRepo, type GuardedItem } from "../github/guard.ts";
+import { guardLabelsAll, guardRepo, type GuardedItem } from "../github/guard.ts";
 import { setTimeout as sleepMs } from "node:timers/promises";
 import { addLabels, createLabel, WritePacedError, type LabelApplied, type Writer } from "../github/write.ts";
 import { Transient, type Querier } from "../mirror.ts";
@@ -165,8 +165,9 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
     const idMap = new Map([...ids].map(([n, v]) => [n, v.id] as [number, string | null]));
     // Each item of the batch is guarded just before the batch's write: its planned labels must still be due.
     const grants = new Map<number, GuardedItem>();
+    const verdicts = await guardLabelsAll(db, writable.map((r) => ({ ref: { repo, number: r.number }, add: r.add })), o.by ?? CLI_BY, o.runId);
     for (const r of writable) {
-      const g = await guardLabels(db, { repo, number: r.number }, o.by ?? CLI_BY, o.runId, r.add);
+      const g = verdicts.get(`${repo}#${r.number}`)!;
       if ("refused" in g) { log(`${repo}#${r.number}: not labelled: ${g.refused}`); res.skipped++; } else grants.set(r.number, g);
     }
     const guarded = writable.filter((r) => grants.has(r.number));

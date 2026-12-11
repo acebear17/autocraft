@@ -6,7 +6,7 @@ import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
 import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
-import { enqueueCall, enqueueDomain } from "../remote/calls.ts";
+import { enqueueBoundCall, enqueueCall, enqueueDomain } from "../remote/calls.ts";
 import { domainWrite } from "../db/domain-write.ts";
 import { workspaceDomain } from "../db/domains.ts";
 import { callLevel } from "../remote/level.ts";
@@ -124,6 +124,27 @@ export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promi
     });
     return id;
   });
+}
+
+/**
+ * queueWorkspaceCall for a call that holds its workspace alone (no sibling), noted as the latest call of task run `runId` in the
+ * same write (src/remote/calls.ts enqueueBoundCall): on Postgres one round trip. Null, queuing nothing, when the run's task no longer
+ * runs or the run ended; a 409 when the workspace is not live or another call holds it.
+ */
+export async function queueNotedWorkspaceCall(db: Db, r: WorkspaceCallRequest, runId: number): Promise<number | null> {
+  if (r.sibling || r.forLogin === undefined) throw new BuildError(400, "a noted workspace call holds its workspace alone, on a bound Task Runner");
+  const { bundle, referenceRepo } = workspaceCallBundle(r);
+  // The claim level is read in the queueing statement, from the call's item.
+  const out = await enqueueBoundCall(db, {
+    promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, askedModel: r.model, items: r.items, maxAttempts: r.maxAttempts ?? 1,
+    ...(r.parentId !== undefined && { parentId: r.parentId }), ...(referenceRepo && { referenceRepo }),
+    forLogin: r.forLogin, boundSlot: r.boundSlot === true, ...(r.restricted && { restricted: true }), ...(r.lane && { lane: r.lane }),
+    bundle, workspaceId: r.workspaceId,
+  }, { runId, locks: [workspaceDomain(r.workspaceId)], liveStates: LIVE_STATES });
+  if ("id" in out) return out.id;
+  const why = out.refused;
+  if (why.why === "stopped") return null;
+  throw new BuildError(409, why.why === "not-live" ? `workspace ${r.workspaceId} is not live` : `workspace ${r.workspaceId} is in use by call ${why.other}, which is ${why.state}`);
 }
 
 const hhmm = (iso: string): string => `${iso.slice(11, 16)} UTC`;

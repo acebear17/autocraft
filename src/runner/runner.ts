@@ -56,7 +56,7 @@ const IDLE_KEEP_MS = 2 * SCALE_EVERY_MS;
 import { wakeDueJobs } from "./park.ts";
 import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
-import { claimJob, dispatchJobs, failQueued, loadDispatchRoom, loadLiveJobs, loadRunnerTick, saveLaneState, setPids, taskJobItems, type LogCursor, type QueuedJob } from "../data/jobs/index.ts";
+import { claimJob, dispatchJobs, failQueued, loadDispatchRoom, loadLiveJobs, loadRunnerTick, saveLaneState, setPids, taskJobItems, type QueuedJob } from "../data/jobs/index.ts";
 import { AUTO_RULE } from "../item/contract.ts";
 import { loadSyncState } from "../data/mirror/index.ts";
 import { refreshReadIdentity } from "../github/read.ts";
@@ -856,7 +856,7 @@ export class Runner {
         }
         // A step flagged `isolate`, and a job in two worker crashes, keep a process of their own.
         const pooled = pooledStep(poolSteps, step.name) && !step.isolate && !this.host.quarantined(q.id);
-        const spawned = await this.start(q, step, steps, cap, tick.logCursors.get(q.id), limits, pooled);
+        const spawned = await this.start(q, step, steps, cap, limits, pooled);
         if (spawned) {
           // Written at once, beside the next starts: a runner that takes over stops what the process left running by its pid (recover).
           if (spawned.pid !== null) pids.push(setPids(this.db, [{ id: q.id, pid: spawned.pid }]).catch((e: unknown) => this.fault(`job ${q.id}: pid not stored`, e)));
@@ -915,17 +915,16 @@ export class Runner {
 
   /** The job's claim, then its process; null when another job holds the step, the claim failed or the pool has no room for it. */
   /** `limits`: the settings the job's deadlines follow, as the tick read them; `pooled`: it runs in the worker pool. */
-  private async start(q: QueuedJob, step: StepDef, steps: Map<string, StepDef>, cap: number, cursor: LogCursor | undefined, limits: DeadlineLimits, pooled: boolean): Promise<{ pid: number | null } | null> {
+  private async start(q: QueuedJob, step: StepDef, steps: Map<string, StepDef>, cap: number, limits: DeadlineLimits, pooled: boolean): Promise<{ pid: number | null } | null> {
     const id = q.id, stepName = step.name;
     const pool = pooled ? this.host.workerPool() : null;
     if (pool && pool.room() <= 0) return null;
     const deadlineMin = this.host.deadline(stepName, q.limit ?? undefined, limits);
     const logPath = this.host.logPath(id);
-    const logCopy = JobLogCopy.open(id, logPath, cursor);
     // One guarded statement: a command-line run cannot take the step in between.
     const epoch = await claimJob(this.db, { ...claimRulesOf(q, step, steps, cap, logPath), id, holder: this.holder });
     if (epoch === null) return null;
-    return await this.host.start(q, stepName, epoch, logPath, logCopy, deadlineMin, limits, pooled ? "pool" : "spawn");
+    return await this.host.start(q, stepName, epoch, logPath, JobLogCopy.open(id, logPath, epoch, q.resumes > 0), deadlineMin, limits, pooled ? "pool" : "spawn");
   }
 
   /**

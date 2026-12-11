@@ -562,7 +562,7 @@ export async function rowsOffMirror(db: Db, limit = 500): Promise<{ item: ItemKe
 
 /**
  * The pull requests of `prs` a full review that read the code ended at, at their current head (the mirror's): the head it was
- * started at. By `repo#number`. 1 statement per chunk.
+ * started at. A review on its starter's restricted Task Runner decides nothing (src/remote/restricted.ts) and does not count. By `repo#number`. 1 statement per chunk.
  */
 export async function fullReviewedAtHeads(db: Db, prs: readonly ItemKey[]): Promise<Set<string>> {
   const out = new Set<string>();
@@ -570,7 +570,7 @@ export async function fullReviewedAtHeads(db: Db, prs: readonly ItemKey[]): Prom
   const q = queryDb(db);
   for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
     const rows = await q.all(q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
-      .select(["t.repo", "t.number"]).distinct().where(kx.refIn(db, "t", part)).where("t.kind", "=", "review").where("t.scope", "=", "full").where("t.state", "=", "done")
+      .select(["t.repo", "t.number"]).distinct().where(kx.refIn(db, "t", part)).where("t.kind", "=", "review").where("t.scope", "=", "full").where("t.state", "=", "done").where("t.restricted", "=", 0)
       .where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision", "nothing-to-do"]))
       .whereRef("t.head_at_start", "=", "i.head_oid"));
     for (const r of rows) out.add(keyOf({ repo: r.repo as string, number: Number(r.number) }));
@@ -878,10 +878,18 @@ export async function withdrawQuestion(db: Db, id: number, why: string, at: stri
 
 /** Open questions whose inbox names the login, oldest first. */
 export async function openQuestionsFor(db: Db, login: string): Promise<Question[]> {
+  return (await openQuestionsForMany(db, [login])).get(login) ?? [];
+}
+
+/** openQuestionsFor of several logins in one statement, by login. */
+export async function openQuestionsForMany(db: Db, logins: readonly string[]): Promise<Map<string, Question[]>> {
+  const out = new Map<string, Question[]>(logins.map((l) => [l, []]));
+  if (!logins.length) return out;
   const q = queryDb(db);
-  const needle = `%${kx.likeEscape(JSON.stringify(login))}%`;
-  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where((eb) => kx.like(db, "inbox", eb.val(needle), "\\")).orderBy("id"));
-  return rows.map((r) => questionOf(r as QuestionDbRow)).filter((x) => x.inbox.includes(login));
+  const needles = [...new Set(logins)].map((l) => `%${kx.likeEscape(JSON.stringify(l))}%`);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where((eb) => eb.or(needles.map((n) => kx.like(db, "inbox", eb.val(n), "\\")))).orderBy("id"));
+  for (const x of rows.map((r) => questionOf(r as QuestionDbRow))) for (const l of logins) if (x.inbox.includes(l)) out.get(l)!.push(x);
+  return out;
 }
 
 /** The started items of each repo (working, waiting or asking) and those asking a person. */

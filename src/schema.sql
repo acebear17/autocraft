@@ -271,7 +271,10 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
   can_agent INTEGER NOT NULL DEFAULT 0,
   parent_id INTEGER,                  -- the token that made this one (create_token); revoking the parent revokes it
   restricted INTEGER NOT NULL DEFAULT 0, -- 1: a restricted Task Runner (src/remote/restricted.ts), connected from Discord; no agent, answering or command scope
-  discord_user TEXT                   -- restricted: the keyed hash of the Discord user who connected it
+  discord_user TEXT,                  -- restricted: the keyed hash of the Discord user who connected it
+  discord_guild TEXT,                 -- restricted: the Discord server they connected it on
+  discord_roles TEXT,                 -- restricted: the role ids they held there (at connect, then at each member check), space-separated with a space at each end
+  discord_user_sealed TEXT            -- restricted: the Discord user id, sealed with the Discord key (AAD restrictedAad), for the member check
 );
 -- Leases that ended without a release or a reply (lost heartbeat, past a time limit), at most one per token in 10 minutes
 -- and one per call and token in 2 hours, newest 2 hours kept; counted per token toward its cool-off (src/remote/cooloff.ts).
@@ -3107,20 +3110,22 @@ CREATE TABLE IF NOT EXISTS discord_follow_status (
 
 -- The reviews a review channel started (src/discord/review-channel.ts), counted against `discord_reviews_per_day` per poster. `author` is
 -- the keyed hash of the poster's Discord user id; `head` the pull request head the review started at (NULL for an issue). Rows older
--- than a day are removed as new ones are counted, and a deletion request by user id removes the poster's rows.
+-- than a day are pruned unless the item's review is unfinished and the start not counted yet (pruneReviewStarts), and a deletion
+-- request by user id removes the poster's rows.
 CREATE TABLE IF NOT EXISTS discord_review_starts (
   author TEXT NOT NULL,
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
   head TEXT,
   at TEXT NOT NULL,
-  shared INTEGER NOT NULL DEFAULT 1   -- 0: the review went to the poster's own restricted Task Runner and does not count toward the limit
+  shared INTEGER NOT NULL DEFAULT 1   -- 0: the review went to the poster's own restricted Task Runner and does not count toward the limit; set to 1 when it is claimed on a shared one
 );
 CREATE INDEX IF NOT EXISTS discord_review_starts_author ON discord_review_starts (author, at);
 CREATE INDEX IF NOT EXISTS discord_review_starts_at ON discord_review_starts (at);
 
 -- The items whose review a review channel started (src/discord/review-channel.ts), by whom (the linked GitHub login) and when: a review of
--- the item runs on that login's restricted Task Runner (src/remote/restricted.ts) only while the item's start is this one.
+-- the item runs on that login's restricted Task Runner (src/remote/restricted.ts) only while the item's start is this one. Rows older than
+-- a day are pruned once the item's review is finished (pruneReviewStarts).
 CREATE TABLE IF NOT EXISTS review_channel_items (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
@@ -3874,6 +3879,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
   turns INTEGER NOT NULL DEFAULT 0,
   cost REAL NOT NULL DEFAULT 0,
   transcript TEXT,                    -- reference into the transcript store
+  restricted INTEGER NOT NULL DEFAULT 0, -- 1: the try ran on its starter's restricted Task Runner (src/remote/restricted.ts); its error is that runner's text
   CHECK ((ended_at IS NULL) = (end_kind IS NULL)),
   CHECK ((end_kind = 'outcome') = (outcome IS NOT NULL))
 );

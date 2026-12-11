@@ -11,6 +11,17 @@ export function isLockTimeout(e: unknown): boolean {
   return (typeof errcode === "number" && (errcode & 0xff) === 5) || pgCode(e) === "55P03";
 }
 
+/**
+ * Whether `e` is the database refusing the data itself: Postgres's data exception (class 22) or integrity constraint violation
+ * (class 23), SQLite's SQLITE_TOOBIG, SQLITE_CONSTRAINT or SQLITE_MISMATCH. Writing the same rows again fails the same way.
+ */
+export function isDataError(e: unknown): boolean {
+  const errcode = (e as { errcode?: unknown } | null)?.errcode;
+  if (typeof errcode === "number") return [18, 19, 20].includes(errcode & 0xff);
+  const c = pgCode(e);
+  return typeof c === "string" && /^2[23][0-9A-Z]{3}$/.test(c);
+}
+
 /** Whether `e` is a Postgres serialization failure (40001) or deadlock (40P01): the transaction may succeed if run again. */
 export function isConflict(e: unknown): boolean {
   const c = pgCode(e);

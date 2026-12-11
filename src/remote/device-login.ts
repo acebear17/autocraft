@@ -10,7 +10,7 @@ import { sha256hex } from "../dash/server/crypto.ts";
 import { HttpError } from "../dash/server/util.ts";
 import type { LoginPollReply, LoginStart, LoginStartReply, LoginState, Machine, PendingRunnerLogin } from "./protocol.ts";
 import type { Db } from "../db/index.ts";
-import { addRunnerLogin, approveRunnerLogin, approveRunnerLoginRestricted, credentialInUse, denyRunnerLogin, listPendingLoginIps, loadPendingLogin, pollRunnerLogin, TokenLimitError } from "../data/access/index.ts";
+import { addRunnerLogin, approveRunnerLogin, approveRunnerLoginRestricted, credentialInUse, denyRunnerLogin, listPendingLoginIps, loadPendingLogin, LoginNotPendingError, pollRunnerLogin, TokenLimitError, type RestrictedHeld } from "../data/access/index.ts";
 import { addHelper } from "../data/runners/index.ts";
 import { runnerConnectConfigured } from "../data/discord/index.ts";
 
@@ -160,19 +160,25 @@ export async function approveLogin(db: Db, login: string, code: string, rawLabel
 }
 
 /**
- * Approves a waiting login as `login`'s restricted Task Runner (src/remote/restricted.ts), from a Discord member who typed its code in
- * an allowed channel (src/discord/runner-connect.ts): with no agent, answering or command scope whatever the runner asked for, bound
- * to the Discord user (keyed hash). No address check: whoever holds the code typed it. "taken" when the login already has a
- * restricted Task Runner (one per verified login); null when no login waits under the code. The helper row is written with it.
+ * Approves a waiting login as `login`'s restricted Task Runner (src/remote/restricted.ts), from a Discord member who pressed Approve
+ * under the login's machine details (src/discord/runner-connect.ts): with no agent, answering or command scope whatever the runner asked
+ * for, bound to the Discord user (keyed hash) and the server and roles they hold (`held`). "taken" when the login already has a
+ * restricted Task Runner (one per verified login); null when no login waits under the code, or it stopped waiting meanwhile. The helper
+ * row is written with it.
  */
-export async function approveRestrictedLogin(db: Db, login: string, discordUser: string, code: string, nowMs: number = Date.now()): Promise<{ row: McpTokenRow; machine: Machine | null } | "taken" | null> {
-  return await db.write(async () => {
-    const res = await approveRunnerLoginRestricted(db, login, discordUser, code, nowMs);
-    if (res === null || res === "taken") return res;
-    const machine = res.machine ? JSON.parse(res.machine) as Machine : null;
-    await addHelper(db, { tokenId: Number(res.token.id), login, machine, helperVersion: res.helperVersion });
-    return { row: res.token as unknown as McpTokenRow, machine };
-  });
+export async function approveRestrictedLogin(db: Db, login: string, discordUser: string, held: RestrictedHeld, code: string, nowMs: number = Date.now()): Promise<{ row: McpTokenRow; machine: Machine | null } | "taken" | null> {
+  try {
+    return await db.write(async () => {
+      const res = await approveRunnerLoginRestricted(db, login, discordUser, held, code, nowMs);
+      if (res === null || res === "taken") return res;
+      const machine = res.machine ? JSON.parse(res.machine) as Machine : null;
+      await addHelper(db, { tokenId: Number(res.token.id), login, machine, helperVersion: res.helperVersion });
+      return { row: res.token as unknown as McpTokenRow, machine };
+    });
+  } catch (e) {
+    if (e instanceof LoginNotPendingError) return null;
+    throw e;
+  }
 }
 
 /** Denies a waiting login; what it asked for, or null when no login waits under the code. */

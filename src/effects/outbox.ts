@@ -124,7 +124,7 @@ const CLAIMED_WITH_WRITE: readonly EffectKind[] = ["merge-check", "status-commen
 /** Kinds that no longer make sense once the item is waiting on a person or parked. */
 const RUN_KINDS: readonly EffectKind[] = ["approve-runs", "rerun-failed", "restart-ci", "build-check"];
 
-type Tally = { /** The ids of the rows sent, kept while a run goes on for the `effects` round (src/db/path-meter.ts); not in the result. */ ids?: number[]; sent: number; failed: number; retried: number; paced: number; left: number; /** Follow-ups the daily cap held for the next day. */ capped?: number };
+type Tally = { /** The ids of the rows sent, kept while a run goes on for the `effects` round (src/db/path-meter.ts); not in the result. */ ids?: number[]; /** The items of the round's rows GitHub's limit began or stopped holding back (recheckHeld); not in the result. */ held?: Map<string, ItemKey>; sent: number; failed: number; retried: number; paced: number; left: number; /** Follow-ups the daily cap held for the next day. */ capped?: number };
 
 /**
  * Sends the due effects, each claimed first (a lease on next_at) so overlapping runs send a row once. Up to `atOnce` items'
@@ -198,6 +198,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
       } finally {
         // The round's writes count through their own audit rows now.
         await batch.budget?.release().catch((e) => console.error(`core: the outbox round's write budget was not released: ${e instanceof Error ? e.message : String(e)}`));
+        await recheckHeld(db, out, now);
       }
       if (failure) throw failure.e;
       // Items no worker took before the time was over: never claimed.
@@ -207,6 +208,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
     // For the round this run is part of (the `effects` path, src/db/path-meter.ts): the effects sent, aged from when each came due.
     const ids = out.ids ?? [];
     delete out.ids;
+    delete out.held;
     noteUnits(ids.length, { ages: ids.flatMap((id) => (waited.has(id) ? [waited.get(id)!] : [])) });
   }
   return out;
@@ -322,7 +324,7 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
       if (await settleWith(db, writes, 1, () => settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt, error: paced.reason, result: { paced: { ref: paced.ref, reason: paced.reason } } }))) {
         out.paced++;
         // The item's step reads the limit now: its wait names it instead of the step it holds back.
-        if (!wasPaced(row)) await recheckHeld(db, row, now);
+        if (!wasPaced(row)) noteHeld(out, row);
       }
       return false;
     }
@@ -354,7 +356,7 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
     const nextAt = new Date(Date.parse(now) + EFFECT_BACKOFF_MS[tries - 1]).toISOString();
     if (await settleWith(db, writes, 1, () => settleEffect(db, row.id, { state: "pending", tries, nextAt, error, ...(wasPaced(row) ? { result: null } : {}) }))) {
       out.retried++;
-      if (wasPaced(row)) await recheckHeld(db, row, now);
+      if (wasPaced(row)) noteHeld(out, row);
     }
     return false;
   }
@@ -369,7 +371,7 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
   releaseHeld(writes);
   if (failed) {
     out.failed++;
-    if (wasPaced(row)) await recheckHeld(db, row, now);
+    if (wasPaced(row)) noteHeld(out, row);
   }
   return true;
 }
@@ -420,14 +422,29 @@ async function carryFailed(db: Db, e: Extract<Effect, { kind: "carry-pr" }>, err
 /** Kinds no next() wait sends (bookkeeping, often in bulk): their holding back changes no item's step. */
 const NOT_WAITED_ON: readonly EffectKind[] = ["status-comment", "comment-edit", "merge-check", "notify", "assignment"];
 
+/** Notes the item of an effect that GitHub's limit began or stopped holding back, for the round's recheckHeld. A write no wait sends needs no step. */
+function noteHeld(out: Tally, row: EffectRow): void {
+  if (NOT_WAITED_ON.includes(row.effect.kind)) return;
+  (out.held ??= new Map()).set(itemId(row.effect.item), row.effect.item);
+}
+
 /**
- * The item of an effect that GitHub's limit began or stopped holding back: a waiting item's step reads the change at once
- * (src/item/next.ts pacedHold). A write no wait sends, or an item that is not waiting, needs no step.
+ * Re-checks the items noted in the round (noteHeld) together, once its sends are done: a waiting item's step reads the change
+ * (src/item/next.ts pacedHold). An item that is not waiting needs no step. A failure is logged; the sweep re-runs such items.
  */
-async function recheckHeld(db: Db, row: EffectRow, now: string): Promise<void> {
-  if (NOT_WAITED_ON.includes(row.effect.kind) || (await loadItemRow(db, row.effect.item))?.state !== "waiting") return;
-  const { recheckItem } = await import("../item/reduce.ts");
-  await recheckItem(db, row.effect.item, now, "recheck", { event: "github-budget" }).catch((e) => console.error(`core: ${itemId(row.effect.item)} not re-checked after a GitHub limit: ${e instanceof Error ? e.message : String(e)}`));
+async function recheckHeld(db: Db, out: Tally, now: string): Promise<void> {
+  const items = [...(out.held?.values() ?? [])];
+  out.held?.clear();
+  if (!items.length) return;
+  try {
+    const rows = await loadItemRows(db, items);
+    const waiting = items.filter((item) => rows.get(itemId(item))?.state === "waiting");
+    if (!waiting.length) return;
+    const { recheckItems } = await import("../item/reduce.ts");
+    for (const [id, r] of await recheckItems(db, waiting, now, "github-budget")) if (!r.ok) console.error(`core: ${id} not re-checked after a GitHub limit: ${r.error instanceof Error ? r.error.message : String(r.error)}`);
+  } catch (e) {
+    console.error(`core: ${items.map(itemId).join(", ")} not re-checked after a GitHub limit: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 /**

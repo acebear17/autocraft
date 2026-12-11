@@ -12,12 +12,15 @@ const noKeys = (keys: ItemKeys): boolean => Array.isArray(keys) && keys.length =
 
 const insertRow = (r: StageEventRow) => ({ repo: r.repo, number: r.number, stage: r.stage, at: r.at, actor: r.actor, note: r.note });
 
-/** The only writer of `stages`; joins the caller's transaction; 1 statement per 500 rows. */
+/** The inserts of stage rows, 1 statement per 500 rows, for a write that sends them with its own. */
+export const stageInserts = (db: Db, rows: readonly StageEventRow[]) => kx.batches(rows).map((part) => queryDb(db).k.insertInto("main.stages").values(part.map(insertRow)));
+
+/** The only writer of `stages` (with the writes that send `stageInserts`); joins the caller's transaction; 1 statement per 500 rows. */
 export async function addStageEvents(db: Db, rows: StageEventRow[]): Promise<void> {
   if (!rows.length) return;
   const q = queryDb(db);
   await db.write(async () => {
-    for (const part of kx.batches(rows)) await q.run(q.k.insertInto("main.stages").values(part.map(insertRow)));
+    for (const part of stageInserts(db, rows)) await q.run(part);
   });
 }
 

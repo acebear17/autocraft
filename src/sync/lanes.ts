@@ -297,7 +297,7 @@ export async function runLanes(db: Db, o: LaneOptions): Promise<void> {
     });
     const timer = setInterval(() => void mainCi.skip(), MAIN_CI_CHECK_MS);
     timer.unref();
-    const chores = o.chores ? o.chores(db, c) : syncChores(db, c, c, mainCi);
+    const chores = o.chores ? o.chores(db, c) : syncChores(db, c, c, mainCi, { compact: true });
     // Chores still running after CHORE_MS, by name: not started again until they end.
     const running = new Map<string, Promise<void>>();
     const dir = o.backup === false ? null : backupDir();

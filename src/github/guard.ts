@@ -16,7 +16,7 @@ import { AUTO_RULE, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contra
 import type { TaskKind } from "../task/contract.ts";
 import type { AskKind } from "./write.ts";
 import { repoOffText } from "../core/scope.ts";
-import { loadTriage, triageRefusal } from "../triage/select.ts";
+import { loadTriage, triageRefusal, type Triaged } from "../triage/select.ts";
 
 /** Who asks for a write: the pipeline itself, or an operator (a job they requested, or a command they ran). */
 export type By = "pipeline" | { operator: string };
@@ -232,13 +232,25 @@ export async function guardImplementTask(db: Db, ref: Ref, taskId: number): Prom
 }
 
 /**
- * The grant for a triage label write on an item (src/labels): every label of `add`, the planned write, is still due at the current classification run
- * (src/triage/select.ts) and may be written for `by` (the global switch for the pipeline's own jobs; the repo's switch unless
- * a person started or approved the item). Read just before the write (src/labels guards a whole batch, then writes it in one request). Made as the app.
+ * The grants for triage label writes on items of one batch (src/labels), from one reading of their triage state: for each item, every
+ * label of `add`, the planned write, is still due at the current classification run (src/triage/select.ts) and may be written for
+ * `by` (the global switch for the pipeline's own jobs; the repo's switch unless a person started or approved the item). Read just
+ * before the batch's write, which goes out in one request. Made as the app. Keyed by `repo#number`.
  */
-export async function guardLabels(db: Db, ref: Ref, by: By, run: string, add: readonly string[]): Promise<GuardedItem | Refused> {
-  const name = `${ref.repo}#${ref.number}`;
-  const [t] = await loadTriage(db, { refs: [name], run });
+export async function guardLabelsAll(db: Db, items: readonly { ref: Ref; add: readonly string[] }[], by: By, run: string): Promise<Map<string, GuardedItem | Refused>> {
+  const out = new Map<string, GuardedItem | Refused>();
+  if (!items.length) return out;
+  const names = items.map((i) => `${i.ref.repo}#${i.ref.number}`);
+  const repos = [...new Set(items.map((i) => i.ref.repo))];
+  const triaged = new Map((await loadTriage(db, { refs: names, run, ...(repos.length === 1 && { repo: repos[0] }) })).map((t) => [`${t.facts.repo}#${t.facts.number}`, t]));
+  items.forEach(({ ref, add }, k) => {
+    const name = names[k]!, t = triaged.get(name);
+    out.set(name, labelGrant(name, ref, t, by, add));
+  });
+  return out;
+}
+
+function labelGrant(name: string, ref: Ref, t: Triaged | undefined, by: By, add: readonly string[]): GuardedItem | Refused {
   if (!t) return { refused: `${name}: not an open item the pipeline tracks`, code: "untracked" };
   const due = t.actions.find((a) => a.kind === "label");
   if (!due) return { refused: `${name}: no labels are due for it any more`, code: "unplanned" };
@@ -249,6 +261,11 @@ export async function guardLabels(db: Db, ref: Ref, by: By, run: string, add: re
   const why = triageRefusal(t.facts, due, by);
   if (why) return { refused: `${name}: ${why}` };
   return { scope: "item", action: { kind: "label" }, repo: ref.repo, number: ref.number, as: "app" } as unknown as GuardedItem;
+}
+
+/** guardLabelsAll for one item. */
+export async function guardLabels(db: Db, ref: Ref, by: By, run: string, add: readonly string[]): Promise<GuardedItem | Refused> {
+  return (await guardLabelsAll(db, [{ ref, add }], by, run)).get(`${ref.repo}#${ref.number}`)!;
 }
 
 /**

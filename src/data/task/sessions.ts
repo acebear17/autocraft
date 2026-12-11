@@ -2,7 +2,9 @@
 // itself sets: which session a task ran in, and the call and workspace of a run. T1.5. Each write here is one statement on one row
 // (a compare-and-set, an insert the unique index guards), run as a row write (src/db/rows.ts): it takes no writer lock, so the
 // session's turns, a park and a resume never wait for the writes of other items.
+import type { Compilable } from "kysely";
 import type { Db } from "../../db/index.ts";
+import { takeRepliesQuery } from "../runners/calls-read.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
@@ -144,12 +146,21 @@ function runNote(db: Db, runId: number, p: RunNote) {
 /**
  * A session turn's bookkeeping in one write: updateSession's `session` patch of live session `sessionId` and noteRun's `run`
  * note of live run `runId`. On Postgres one round trip (a batch, BEGIN and COMMIT with it); SQLite runs them in one transaction.
+ * With `reply`, the turn's call's reply is taken and its run ended in the same write.
  */
-export async function recordTurn(db: Db, o: { sessionId: number; session: SessionPatch; runId: number; run: RunNote }): Promise<void> {
+export async function recordTurn(db: Db, o: { sessionId: number; session: SessionPatch; runId: number; run: RunNote }, reply?: TurnCallEnd): Promise<void> {
   const q = queryDb(db);
   const note = runNote(db, o.runId, o.run);
-  await retryRows(db, () => q.batch([sessionUpdate(db, o.sessionId, o.session), ...(note ? [note] : [])], { rows: true }));
+  const own = [sessionUpdate(db, o.sessionId, o.session), ...(note ? [note] : [])];
+  if (reply) return await reply.finish([takeRepliesQuery(db, [reply.callId], reply.nowMs), ...own]);
+  await retryRows(db, () => q.batch(own, { rows: true }));
 }
+
+/**
+ * The turn's call, whose reply its record takes (takeReplies) and whose run it ends: `finish` writes the run's end with the
+ * statements it is given, in one write (src/agents/runs.ts finishCallRunWith).
+ */
+export type TurnCallEnd = { callId: number; nowMs: number; finish: (also: readonly Compilable<unknown>[]) => Promise<void> };
 
 /**
  * A task job that did not run the open run before takes it over from a job that ended (src/runner/core-steps.ts taskStep): counts

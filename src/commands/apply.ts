@@ -369,8 +369,13 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const given = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
   const atSeen = (b: By): By => (given && (o.seenHead || b.login === by.login) ? { ...b, head: given } : b);
   const keepApproval = (): By => atSeen(r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
+  // Another person's start takes over the item author's own review start that nobody approved: the author may have started it from a
+  // review channel, where its review runs on their own Task Runner and decides nothing (src/remote/restricted.ts).
+  const lower = (s: string): string => s.toLowerCase();
+  const authorsOwnReview = (): boolean => r.goal === "review" && r.approved === null && r.started !== null && !!o.author && by.login !== AUTO_RULE
+    && lower(r.started.login) === lower(o.author) && lower(by.login) !== lower(o.author);
   const start = (goal: Goal): void => {
-    if (r.goal === null || r.started === null || r.started.login === AUTO_RULE) r.started = by;
+    if (r.goal === null || r.started === null || r.started.login === AUTO_RULE || authorsOwnReview()) r.started = by;
     r.started = atSeen(r.started);
     r.goal = goal;
     r.afterReview = null;

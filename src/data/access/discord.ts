@@ -79,13 +79,15 @@ export async function linkedSince(db: Db, logins: Login[]): Promise<Map<string, 
   return out;
 }
 
-/** Deletes links. */
-export async function unlinkLogins(db: Db, logins: Login[]): Promise<number> {
-  if (!logins.length) return 0;
+/** Deletes links; returns the keyed hashes of the Discord accounts whose links went. */
+export async function unlinkLogins(db: Db, logins: Login[]): Promise<string[]> {
+  if (!logins.length) return [];
   const q = queryDb(db);
-  let n = 0;
-  for (const part of kx.chunks(lowered(logins))) n += Number((await q.run(q.k.deleteFrom("main.discord_links").where(kx.inList(db, q.k.fn("lower", ["login"]), part)))).changes);
-  return n;
+  const out: string[] = [];
+  for (const part of kx.chunks(lowered(logins))) {
+    for (const r of await q.all(q.k.deleteFrom("main.discord_links").where(kx.inList(db, q.k.fn("lower", ["login"]), part)).returning("user_hash"))) out.push(r.user_hash);
+  }
+  return out;
 }
 
 /** `DELETE ... RETURNING login`. */

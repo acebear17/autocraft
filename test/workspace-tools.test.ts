@@ -16,6 +16,7 @@ import { createEnv } from "../src/build/envs.ts";
 import { kubeApi, type ExecOptions, type ExecResult, type KPod, type KubeApi } from "../src/build/kube-api.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { SESSION_LIMITS, WorkspaceSession } from "../src/build/workspace-tools.ts";
+import { STDIN_MAX_BYTES } from "../src/build/workspace-tool-specs.ts";
 import { createWorkspace, EXEC_START, moveWorkspace, takeCallNumber } from "../src/build/workspaces.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -95,6 +96,18 @@ test("long shell output keeps its head and tail with the cut noted", async () =>
   assert.ok(Buffer.byteLength(r.text) < 33 * 1024, `${Buffer.byteLength(r.text)} bytes`);
   assert.ok(r.text.includes("\n1\n2\n3\n"), "the head is kept");
   assert.ok(r.text.trimEnd().endsWith("40000\ndone"), "the tail is kept, stderr merged in order");
+});
+
+test("a patch near the workspace patch limit goes through the shell's stdin and git apply, as workspace_open's setup sends it, and one past it is refused", async () => {
+  const line = `+${"x".repeat(99)}\n`;
+  const lines = Math.floor((STDIN_MAX_BYTES - 200) / line.length);
+  const patch = `diff --git a/big.txt b/big.txt\nnew file mode 100644\n--- /dev/null\n+++ b/big.txt\n@@ -0,0 +1,${lines} @@\n${line.repeat(lines)}`;
+  assert.ok(Buffer.byteLength(patch) > 4 * 1024 * 1024 && Buffer.byteLength(patch) <= STDIN_MAX_BYTES, `${Buffer.byteLength(patch)} bytes`);
+  const r = await call("shell", { command: "git apply --whitespace=nowarn -", stdin: patch });
+  assert.match(r.text, /^exited 0 after /);
+  assert.equal(statSync(join(root, "src/big.txt")).size, lines * (line.length - 1));
+  const over = await call("shell", { command: "cat >/dev/null", stdin: "x".repeat(STDIN_MAX_BYTES + 1) });
+  assert.ok(over.isError && /stdin is longer than/.test(over.text), over.text);
 });
 
 test("writes keep the file's mode and write through a link inside /work", async () => {

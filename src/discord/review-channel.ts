@@ -36,6 +36,7 @@ import { t } from "../i18n/index.ts";
 import { publicRepoNames } from "../public/status.ts";
 import { REFUSAL_GAP_MS, startsWithCommandWord, statusRest, withoutMentions, type AtMessage } from "./at-commands.ts";
 import { audit } from "./audit.ts";
+import { addAudit } from "../data/control/index.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { MENTION_MAX_ITEMS } from "./limits.ts";
 import { loginOf, mayRunCommands } from "./links.ts";
@@ -209,7 +210,8 @@ export class ReviewChannel {
     // The daily limit: the reviews this sender started on shared Task Runners in the last 24 hours, then the ones this message would
     // start. The sender's jobs run one at a time (#serial), so what is counted here is written before the next message counts. The
     // reviews that go to the sender's own restricted Task Runner (connected, fresh, ready: src/remote/restricted.ts) have no limit, but
-    // only as many as it has free calls now; the others of the message go to shared runners and count.
+    // only as many as it has free calls now; the others of the message go to shared runners and count. One of those that its runner
+    // does not take after all falls to shared runners only within the limit, and counts as it is claimed there (core-route.ts sharedCount).
     // The room is what it has free now less the queued reviews an earlier message sent there that it has not claimed yet (the running ones hold leased calls already).
     const own = eligible.length > 0 ? Math.min(eligible.length, Math.max(0, await restrictedRunnerRoom(db, login, nowMs) - await dc.uncountedInFlight(db, author, now))) : 0;
     const max = SETTINGS.discordReviewsPerDay.read(await setting(db, SETTINGS.discordReviewsPerDay.name));
@@ -263,7 +265,7 @@ export class ReviewChannel {
     }
     // A message that started nothing is answered, and its refusals audited, for a few messages per sender within the gap only.
     if (!ran.length && !this.#refusals.allow(nowMs, [{ key: `items:${author}`, n: ITEM_REFUSAL_MESSAGES, ms: REFUSAL_GAP_MS }])) return;
-    for (const r of refusals) await audit(db, login, "discord-review-refused", r.target, { why: r.why });
+    await addAudit(db, refusals.map((r) => ({ login, action: "discord-review-refused", target: r.target, details: { why: r.why } })));
     // In the order the message named the items.
     const order = new Map(items.map((i, n) => [refOf(i), n]));
     lines.sort((a, b) => (order.get(refOf(a.item)) ?? 0) - (order.get(refOf(b.item)) ?? 0));

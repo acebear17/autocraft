@@ -34,10 +34,10 @@ import { commentLines } from "../github/comment-lines.ts";
 import { actRefusal } from "../github/identity.ts";
 import { mentionNames } from "../github/slugs.ts";
 import { ownedBy } from "../owners.ts";
-import { loadFacts } from "../item/facts.ts";
+import { loadFacts, loadFactsMany } from "../item/facts.ts";
 import { MISSING_READ_WAIT_MS, readMissing } from "../github/read-after.ts";
 import { taskRoute } from "../item/next.ts";
-import { reduceItem } from "../item/reduce.ts";
+import { reduceItem, reduceRound } from "../item/reduce.ts";
 import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
 import { itemId, planQuestion, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
@@ -61,6 +61,8 @@ export type RequestStore = {
   enabled(db: Db): Promise<boolean>;
   tracked(db: Db): Promise<ReadonlySet<string>>;
   facts(db: Db, item: ItemKey, now: string): Promise<Facts | null>;
+  /** The facts of several items in one load, by item id; an item with none is left out. */
+  factsOf(db: Db, items: ItemKey[], now: string): Promise<Map<string, Facts>>;
   /**
    * The facts of an item the mirror lacks (just opened, not read yet): read from GitHub first, waiting up to `waitMs` for the read.
    * `pending`: the read did not finish in time; else null facts mean GitHub gave no copy AutoCraft takes up.
@@ -75,6 +77,8 @@ export type RequestStore = {
    */
   refusal(db: Db, login: string, repo: string, at: string, canWrite: ((repo: string) => Promise<boolean>) | undefined): Promise<{ code: RefusedCode; line: string; noWrite?: boolean } | null>;
   reduce(db: Db, event: ItemEvent): Promise<Reduced>;
+  /** Applies one event to each of several items, together (the reducer's rounds); throws the first item's failure once all were tried. */
+  reduceEach(db: Db, events: ItemEvent[]): Promise<void>;
   view(db: Db, item: ItemKey): Promise<View | null>;
   /**
    * Whether the sender's `do` of this form on the item can run now (core-route.ts ownRunner): a change on a shared Task Runner whose
@@ -168,6 +172,7 @@ const STORE: RequestStore = {
   enabled: async (db) => SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name)),
   tracked: async (db) => new Set((await loadTrackedRepos(db)).keys()),
   facts: loadFacts,
+  factsOf: loadFactsMany,
   missing: async (db, item, now, waitMs) => {
     const m = await readMissing(db, item, () => loadFacts(db, item, now), waitMs);
     return { facts: m.found, pending: m.pending };
@@ -188,6 +193,11 @@ const STORE: RequestStore = {
   // answer's view including it. Inside a caller's write it runs after that one commits. A process that exits right after must
   // await db.settled() first: the read job's own process (execJob), or a pool worker at its stop (src/runner/worker-main.ts).
   reduce: (db, event) => reduceItem(db, event, undefined, { afterCommit: "background" }),
+  reduceEach: async (db, events) => {
+    if (events.length === 1) { await reduceItem(db, events[0]!, undefined, { afterCommit: "background" }); return; }
+    const done = await reduceRound(db, events.map((e) => ({ item: e.item, events: [e], at: e.at, kind: e.kind })));
+    for (const e of events) { const r = done.get(itemId(e.item)); if (r && !r.ok) throw r.error; }
+  },
   view,
   ownRunner: async (db, login, item, form, quiet) => ownRunner(await loadRouteView(db, Date.now()), login, item.repo, "do", form, { quiet, row: item.row }),
   talk: talkFor,
@@ -742,11 +752,8 @@ export async function readMessage(db: Db, m: { item: ItemKey; key: string }, o: 
   };
   const opts: RequestOptions = { ...o, slug: o.slug ?? await s.slug(db), refuseWithoutRunner: true };
   const now = o.now?.() ?? new Date().toISOString();
-  const targets: Target[] = [];
-  for (const key of items) {
-    const facts = await s.facts(db, key, now);
-    if (facts) targets.push({ key, facts });
-  }
+  const loaded = await s.factsOf(db, items, now);
+  const targets: Target[] = items.flatMap((key) => { const facts = loaded.get(itemId(key)); return facts ? [{ key, facts }] : []; });
   const said = `read:${m.key}`;
   let lines: ReplyLine[];
   let command: string | undefined;
@@ -759,7 +766,8 @@ export async function readMessage(db: Db, m: { item: ItemKey; key: string }, o: 
       const reading = await readTargets(db, req, s, opts, targets, { waitMs: READ_BACKGROUND_WAIT_MS, takeWaitMs: READ_BACKGROUND_WAIT_MS - READ_TAKE_WAIT_MS });
       // The items as they are once read: the reading took a while.
       const at = o.now?.() ?? new Date().toISOString();
-      const fresh = await Promise.all(targets.map(async (x) => ({ key: x.key, facts: (await s.facts(db, x.key, at)) ?? x.facts })));
+      const again = await s.factsOf(db, targets.map((x) => x.key), at);
+      const fresh = targets.map((x) => ({ key: x.key, facts: again.get(itemId(x.key)) ?? x.facts }));
       const r = await applyReading(db, req, { ...msg.by, at }, s, opts, fresh, [], reading, at, said);
       // A question is answered where it was asked: its reply follows nothing.
       if (r.kind === "applied" && !r.reading.commands.every((c) => c.word === "do" && c.form === "read-only")) command = r.reading.commands.map((c) => c.word).join(", ");
@@ -777,9 +785,7 @@ export async function readMessage(db: Db, m: { item: ItemKey; key: string }, o: 
   const replyTo = msg.replyTo
     ? { via: msg.by.via, ref: msg.replyTo, items: lines, ...(command ? { follow: { login: msg.by.login, command, ...(msg.replyAuthor ? { author: msg.replyAuthor } : {}) } } : {}) }
     : undefined;
-  for (const [i, x] of lines.entries()) {
-    await s.reduce(db, { item: x.item, at, key: `reply:${m.key}`, kind: "reply", to: m.key, text: x.line, ...(i === 0 && replyTo ? { replyTo } : {}) });
-  }
+  await s.reduceEach(db, lines.map((x, i): ItemEvent => ({ item: x.item, at, key: `reply:${m.key}`, kind: "reply", to: m.key, text: x.line, ...(i === 0 && replyTo ? { replyTo } : {}) })));
   return `${m.key}: read on ${targets.length} item${targets.length === 1 ? "" : "s"}`;
 }
 

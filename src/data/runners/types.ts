@@ -72,9 +72,10 @@ export type PollRow = {
 /** `parentLive`: for a queued follow-up, the helper that ran its parent holds a lease that heartbeats or reported its status lately (STATUS_FRESH_MS). */
 /**
  * The waits' fields of a queued call; `repos` are the repos of its items and its own repo, as in QueuedCall; `roomSeenAt`: when a
- * give-back check first found its bound login able to take it or not full (`room_seen_at`), else null.
+ * give-back check first found its bound login able to take it or not full (`room_seen_at`), else null; `refusedToken`: the runner
+ * token whose model declined the call (`refused_token`), else null.
  */
-export type QueuedWait = { parentId: number | null; queuedMs: number; queuedSince: number | null; since: number; promptId: string; tier: Tier; repos: string[]; roomSeenAt: number | null };
+export type QueuedWait = { parentId: number | null; queuedMs: number; queuedSince: number | null; since: number; promptId: string; tier: Tier; repos: string[]; roomSeenAt: number | null; refusedToken: number | null };
 export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since: number }; lost: boolean; gone: boolean; parentLive: boolean; queued: QueuedWait | null };
 
 export type UserSettings = {
@@ -129,8 +130,14 @@ export type RunnerSnapshot = {
    * The restricted Task Runners (src/remote/restricted.ts), apart from `runners`, so no routing, room or listing of shared runners sees
    * them; absent: none read. `reviewMarks`: the review-channel mark of each item whose review a review channel started, by `repo#number`.
    */
-  restricted?: RunnerRow[]; reviewMarks?: ReadonlyMap<string, { login: string; at: string }>;
+  restricted?: RunnerRow[]; reviewMarks?: ReadonlyMap<string, ReviewChannelMark>;
 };
+/**
+ * An item's review-channel mark (data/discord reviewChannelMarks): who started its review there, and when. `counted`: whether that start
+ * counts toward its poster's daily limit of reviews on shared Task Runners (`discord_review_starts.shared`; true when its row is older
+ * than the limit's window, where it would count for nothing); `used`: how many of the poster's starts in the window count.
+ */
+export type ReviewChannelMark = { login: string; at: string; counted?: boolean; used?: number };
 export type LiveLease = {
   id: number; jobId: number | null; runId: number | null; login: string; promptId: string; items: ItemRef[]; repo: string | null; root: string | null;
   /** The repos the call names for eligibility (callRepos): its stored list, else its items' repos and its job's repo. */

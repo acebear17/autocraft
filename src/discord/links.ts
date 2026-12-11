@@ -5,6 +5,7 @@ import { randomInt } from "node:crypto";
 import type { DiscordKeys } from "./keys.ts";
 import type { Db } from "../db/index.ts";
 import * as access from "../data/access/index.ts";
+import { removeUnlinked } from "../remote/restricted.ts";
 
 export const CODE_TTL_MS = 10 * 60_000;
 const CODE_LENGTH = 8;
@@ -50,15 +51,39 @@ export async function mayRunCommands(db: Db, keys: DiscordKeys, discordUserId: s
   return code && (role === "operator" || role === "maintainer");
 }
 
-/** Removes every link of a login; returns how many. */
-export const unlinkLogin = async (db: Db, login: string): Promise<number> => await access.unlinkLogins(db, [login]);
+// A restricted Task Runner holds only while the Discord account that connected it stays linked to its login: each removal of a link
+// ends the runners it leaves unlinked, with their posting authorization (src/remote/restricted.ts removeUnlinked), in its write.
 
-/** Removes one link by its row id (the keyed hash); returns the login it belonged to, or null. */
-export const unlinkRow = async (db: Db, id: string): Promise<string | null> => await access.unlinkRow(db, id);
+/** Removes every link of a login; returns how many, and the logins whose restricted Task Runners ended with them. */
+export async function unlinkLogin(db: Db, login: string): Promise<{ links: number; runners: string[] }> {
+  return await db.write(async () => {
+    const users = await access.unlinkLogins(db, [login]);
+    return { links: users.length, runners: await unlinked(db, users) };
+  });
+}
 
-/** Part of a deletion request by Discord user id. */
-export const forgetLink = async (db: Db, keys: DiscordKeys, discordUserId: string): Promise<number> =>
-  await access.forgetLinks(db, [userHash(keys, discordUserId)]);
+/** Removes one link by its row id (the keyed hash); returns the login it belonged to (or null), and the runners that ended with it. */
+export async function unlinkRow(db: Db, id: string): Promise<{ login: string | null; runners: string[] }> {
+  return await db.write(async () => {
+    const login = await access.unlinkRow(db, id);
+    return { login, runners: login === null ? [] : await unlinked(db, [id]) };
+  });
+}
+
+/** Part of a deletion request by Discord user id: its links, and the runners that ended with them. */
+export async function forgetLink(db: Db, keys: DiscordKeys, discordUserId: string): Promise<{ links: number; runners: string[] }> {
+  const user = userHash(keys, discordUserId);
+  return await db.write(async () => {
+    const links = await access.forgetLinks(db, [user]);
+    return { links, runners: links ? await unlinked(db, [user]) : [] };
+  });
+}
+
+const unlinked = async (db: Db, users: readonly string[]): Promise<string[]> => {
+  const out: string[] = [];
+  for (const u of new Set(users)) out.push(...await removeUnlinked(db, u));
+  return out;
+};
 
 export type LinkRow = { id: string; login: string; linkedAt: string };
 export const listLinks = async (db: Db): Promise<LinkRow[]> =>

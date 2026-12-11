@@ -3,7 +3,7 @@
 // this process beside its other jobs (a job worker's, src/jobworker/main.ts: src/runner/job-run.ts), with output to a per-job
 // log file. The host renews the jobs' leases, stops a job past its deadline, without progress or whose cancel was requested,
 // copies the jobs' logs and records each end (endJob). Claiming a job is the caller's (src/runner/runner.ts, src/jobworker/main.ts).
-import { copyLogs, type JobLogCopy } from "./job-log.ts";
+import { JobLogs, type JobLogCopy } from "./job-log.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, statSync, closeSync, openSync, readFileSync } from "node:fs";
 import { niceChild } from "./nice.ts";
@@ -89,6 +89,8 @@ function killGroup(pid: number, signal: NodeJS.Signals): void {
 export class JobHost {
   readonly db: Db;
   readonly running = new Map<number, Running>();
+  /** The log copies of the jobs this host runs. */
+  readonly logs = new JobLogs();
   /** Ended jobs whose end could not be recorded, with the claim number of their lease: every tick records them again, so their rows reach a final state. */
   readonly unrecorded = new Map<number, { e: PoolEnd; epoch: number }>();
   /** This process as the holder of its jobs' leases (src/build/holder.ts). */
@@ -171,7 +173,7 @@ export class JobHost {
 
   /** The new log lines of every running job, in one write (each job at most every JOB_LOG_FLUSH_MS). */
   async copyRunningLogs(): Promise<void> {
-    await section("logs", () => copyLogs(this.db, [...this.running.values()].map((r) => r.logCopy))).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`));
+    await section("logs", () => this.logs.copy(this.db, [...this.running.values()].map((r) => r.logCopy))).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`));
   }
 
   async checkRunning(states: RunningState[]): Promise<void> {
@@ -264,7 +266,7 @@ export class JobHost {
             this.o.log(`job ${id}: end not recorded: ${(err as Error).message}`);
           })
           // After the end is recorded (or not): resumeJob and the deadline notes append to the file first.
-          .then(() => copyLogs(this.db, [logCopy], true).catch((err: Error) => this.o.log(`job ${id}: log not stored: ${err.message}`)))
+          .then(() => this.logs.copy(this.db, [logCopy], true).catch((err: Error) => this.o.log(`job ${id}: log not stored: ${err.message}`)))
           .finally(() => {
             this.running.delete(id);
             resolve();

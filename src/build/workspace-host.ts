@@ -211,7 +211,11 @@ export class WorkspaceHost {
   async #passOnce(id: number, h: Hosted, nowMs: number): Promise<void> {
     // The model calls bound to the workspace now, and the end of each one served before: its queued calls are refused and a
     // failed one's shells killed, as a job does when its wait ends (WorkspaceRows.endCall).
-    const calls = await loadHostedCalls(this.db, id, [...h.calls]);
+    // With them, the workspace's own call (workspaces.remote_call_id): a call the workspace does not name as its own is a read-only
+    // sibling's. Read before the claim, so a failed read fails the pass with nothing claimed and the next pass retries.
+    const [calls, own] = await this.db.together(() => Promise.all([
+      loadHostedCalls(this.db, id, [...h.calls]), loadWorkspaces(this.db, { ids: [id] }).then((w) => w.get(id)?.remote_call_id),
+    ]));
     const open = (c: number): boolean => { const s = calls.get(c)?.state; return s === "queued" || s === "leased"; };
     for (const c of [...h.calls]) {
       if (open(c)) continue;
@@ -222,9 +226,6 @@ export class WorkspaceHost {
     for (const c of calls.keys()) if (open(c)) h.calls.add(c);
     await this.#adoptLeft(id, h);
     const callOfRun = new Map([...calls].flatMap(([c, v]) => (v.runId === null ? [] : [[v.runId, c] as const])));
-    // A call the workspace does not name as its own (workspaces.remote_call_id) is a read-only sibling's. Read before the claim,
-    // so a failed read fails the pass with nothing claimed and the next pass retries; the check then reads nothing.
-    const own = (await loadWorkspaces(this.db, { ids: [id] })).get(id)?.remote_call_id;
     await h.rows.serve(async (deadlineAt) => await claimHostedCalls(this.db, id, this.holder, deadlineAt), (run) => callOfRun.get(run),
       (call) => own === null || own === undefined || Number(own) !== call);
     if (h.calls.size || h.rows.running || h.left.size) {
