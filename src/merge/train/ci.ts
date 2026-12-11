@@ -100,7 +100,7 @@ export type TipRules = { optional: (name: string) => boolean; required: Readonly
 export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null; ended: boolean; unreported?: string[] };
 
 /** Results of an ended check, job or run that pass: skipped and neutral pass too, also for a required check (a path-filtered job). */
-const PASSED = new Set(["success", "skipped", "neutral"]);
+export const PASSED: ReadonlySet<string> = new Set(["success", "skipped", "neutral"]);
 /** Results of an ended check that failed (a cancelled one did not fail: it was stopped). */
 const FAILED_RESULTS = new Set(["failure", "timed_out", "startup_failure"]);
 const APPROVAL = "action_required";

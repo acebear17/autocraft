@@ -9,7 +9,9 @@ import { failureKey } from "../../data/merge/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { ciReportBoundMs, type FailingTest } from "../../item/contract.ts";
 import { checkFamily, checkLabel, mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
+import { rateLimited } from "../../github/unsent.ts";
 import { slugOf } from "../../owners.ts";
+import { FINAL_RERUN_REFUSAL } from "./ci.ts";
 import type { Car, CarCiReading, PassCtx, Train } from "./types.ts";
 
 /** A car's baseline: the commit it is compared with and that commit's failing set (`unread` while a log is not read). */
@@ -109,15 +111,18 @@ export async function passedOnRoot(ctx: PassCtx, root: string): Promise<(f: Fail
 }
 
 /** A workflow run on the default branch head, as GitHub lists it. `startedAt`: when its latest attempt started. */
-type MainRun = { id: number; status: string; attempt: number; startedAt: string | null };
+type MainRun = { id: number; status: string; conclusion: string | null; attempt: number; startedAt: string | null };
 
 async function mainRuns(ctx: PassCtx, sha: string): Promise<MainRun[] | null> {
   const r = await ctx.deps.exec("gh", ["api", `repos/${slugOf(ctx.repo)}/actions/runs?head_sha=${sha}&per_page=100`]);
   if (r.code !== 0) return null;
   try {
-    type Json = { id: number; head_sha?: string; status?: string | null; run_attempt?: number; run_started_at?: string | null };
+    type Json = { id: number; head_sha?: string; event?: string; status?: string | null; conclusion?: string | null; run_attempt?: number; run_started_at?: string | null };
     const runs = (JSON.parse(r.stdout) as { workflow_runs?: Json[] }).workflow_runs ?? [];
-    return runs.filter((x) => x.head_sha === sha).map((x) => ({ id: x.id, status: x.status ?? "", attempt: x.run_attempt ?? 1, startedAt: x.run_started_at ?? null }));
+    // A run GitHub starts on its own (event `dynamic`: a Dependabot update, a default code scan) is no CI of the repo's, and GitHub
+    // refuses to rerun it.
+    return runs.filter((x) => x.head_sha === sha && x.event !== "dynamic")
+      .map((x) => ({ id: x.id, status: x.status ?? "", conclusion: x.conclusion ?? null, attempt: x.run_attempt ?? 1, startedAt: x.run_started_at ?? null }));
   } catch {
     return null;
   }
@@ -155,7 +160,8 @@ export async function mainRerunWaits(ctx: PassCtx, train: Train, car: Car, faili
  * poll stores the head red with its failures, which excuses them in every car built on it, and its `main-ci` event opens the repo's
  * Fix red main PR (src/item/red-main.ts). Only one run is asked for per head: a run there past its first attempt was rerun already,
  * and its result stands. The red car (`car`) waits for that run (mainRerunWaits); nothing here holds the queue. `asked`: the rerun
- * was asked for; `running`: a run on the head still goes; `none`: nothing to wait for.
+ * was asked for; `running`: a run on the head still goes; `none`: nothing to wait for (no run GitHub reruns, or it refused every
+ * rerun for good).
  */
 export async function handleRedMain(ctx: PassCtx, train: Train, car: Car, failing: readonly FailingTest[]): Promise<"asked" | "running" | "none"> {
   if (!failing.length) return "none";
@@ -172,18 +178,26 @@ export async function handleRedMain(ctx: PassCtx, train: Train, car: Car, failin
     ctx.log(`  ${repo}: the default branch at ${sha.slice(0, 7)} was run again and does not fail ${failing.length} failure${failing.length === 1 ? "" : "s"} of the cars`);
     return "none";
   }
-  if (!runs.length || ctx.dryRun) { ctx.log(`  ${repo}: ${ctx.dryRun ? "dry run: would run" : "no run to repeat on"} the default branch at ${sha.slice(0, 7)}`); return "none"; }
+  // GitHub refuses to rerun a skipped run (a workflow whose jobs all were skipped).
+  const again = runs.filter((x) => x.conclusion !== "skipped");
+  if (!again.length || ctx.dryRun) { ctx.log(`  ${repo}: ${ctx.dryRun ? "dry run: would run" : "no run to repeat on"} the default branch at ${sha.slice(0, 7)}`); return "none"; }
   // The rerun serves the red car's PRs: the grant holds while each is in the merge queue at its car head, as the car's own CI writes.
   const rows = await loadItemRows(ctx.db, car.members.map((m) => ({ repo, number: m.number })));
   const members = car.members.map((m) => ({ ok: rows.get(`${repo}#${m.number}`)?.mergeQueued?.head === m.head }));
   const g = await guardRepo(ctx.db, repo, "merge", "pipeline", undefined, { members });
   if ("refused" in g) { ctx.log(`  ${g.refused}`); return "none"; }
   const w: Writer = { db: ctx.db, login: "merge", ...ctx.deps.writer };
-  for (const run of runs) {
+  let kept = 0;
+  for (const run of again) {
     // Every job runs again, not only the failed ones: the cars' failures may be in a job that passed there.
     const r = await ghRerunMainFailed(w, g, ctx.deps.exec, { repo, head: sha, runId: run.id, all: true }, { why: "red-main", failing: failing.slice(0, 10).map((f) => f.id) });
-    if (r.code !== 0) ctx.log(`  ${repo}: run ${run.id} on the default branch not rerun: ${(r.stderr || r.stdout).replace(/\s+/g, " ").slice(0, 160)}`);
+    if (r.code === 0) continue;
+    const why = (r.stderr || r.stdout).replace(/\s+/g, " ").slice(0, 160);
+    if (FINAL_RERUN_REFUSAL.test(why) && !rateLimited(why)) kept++;
+    ctx.log(`  ${repo}: run ${run.id} on the default branch not rerun: ${why}`);
   }
+  // Every run refused for good: no rerun comes, so nothing waits for one.
+  if (kept === again.length) return "none";
   ctx.log(`  ${repo}: ${failing.length} failure${failing.length === 1 ? "" : "s"} no PR explains; CI runs again on the default branch at ${sha.slice(0, 7)}`);
   return "asked";
 }
