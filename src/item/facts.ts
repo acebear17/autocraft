@@ -26,7 +26,7 @@ import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
 import { loadMadePushes, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey, SETTINGS, type Config, type LimitRow } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
-import { ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, notWaitingKey, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { ejectionReleased, loadFlakes, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, notWaitingKey, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow } from "../data/build/index.ts";
@@ -57,7 +57,7 @@ import { mergeCallLive, mergeCallLiveOf } from "../merge/adapter.ts";
 import { heldBy, instructionsOf, instructs, readReviewIds, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
 import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
-import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead, type StoredReads } from "../mainci/no-new.ts";
+import { headReadKey, knownHeadRead, MainView, noNewFailures, readHead, type HeadRead, type StoredReads } from "../mainci/no-new.ts";
 import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
 import type { Reading } from "../task/ci-logs.ts";
 import { mainNowOf, redMainHead, redMainIntentKey, redMainState, type MainNow, type RedMainState } from "./red-main.ts";
@@ -1110,15 +1110,34 @@ const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "opti
  */
 /** What fromDefault reads once per repo in one load: the stored default-branch heads and the red-main state. */
 /** `round`: the rows a round read (gather with `oneQuery`), which answer `heads` for the repos it asked. */
-type RepoReads = { heads: (repo: string) => Promise<MainHeadSummary[]>; red: (repo: string) => Promise<RedMainState>; round: RoundRows | null };
+/**
+ * `view`: a repo's default-branch heads with their stored failures, which every comparison with the default branch of the load
+ * reads (noNewFailures); `views` reads those of several repos at once, before the comparisons that need them.
+ */
+type RepoReads = {
+  heads: (repo: string) => Promise<MainHeadSummary[]>; red: (repo: string) => Promise<RedMainState>; round: RoundRows | null;
+  view: (repo: string) => Promise<MainView>; views: (repos: readonly string[]) => Promise<void>;
+  /** A repo's known flakes (loadFlakes), read once per load: the first read's `since` serves its other items. */
+  flakes: typeof loadFlakes;
+};
 
 function loadCache(db: Db): RepoReads {
   const heads = new Map<string, Promise<MainHeadSummary[]>>(), red = new Map<string, Promise<RedMainState>>();
+  const views = new Map<string, Promise<MainView>>(), flakes = new Map<string, ReturnType<typeof loadFlakes>>();
   const reads: RepoReads = {
+    flakes: (db, repo, since) => flakes.get(repo) ?? flakes.set(repo, loadFlakes(db, repo, since)).get(repo)!,
     heads: (repo) => (reads.round?.asked.has(`mainCi:${repo}`) ? Promise.resolve(reads.round.mainCi.get(repo) ?? [])
       : heads.get(repo) ?? heads.set(repo, loadMainCi(db, { repos: [repo] }).then((m) => m.get(repo) ?? [])).get(repo)!),
     red: (repo) => red.get(repo) ?? red.set(repo, redMainState(db, repo)).get(repo)!,
     round: null,
+    view: (repo) => views.get(repo) ?? views.set(repo, MainView.load(db, repo)).get(repo)!,
+    views: async (repos) => {
+      const todo = [...new Set(repos)].filter((r) => !views.has(r));
+      if (!todo.length) return;
+      const many = MainView.loadMany(db, todo);
+      for (const r of todo) views.set(r, many.then((m) => m.get(r)!));
+      await Promise.all(todo.map((r) => views.get(r)));
+    },
   };
   return reads;
 }
@@ -1273,7 +1292,7 @@ async function noNew(db: Db, repo: string, head: string, failing: FailingTest[],
  * made: a network or runner error with no error in the code makes it transient, and failed tests nothing ties to the PR's changed
  * files (`prFiles`) are flaky. Nothing while no read of the head exists yet: the reading after it comes back here.
  */
-async function triageAt(db: Db, repo: string, sum: Pick<CiFacts, "head" | "state" | "running" | "failingChecks" | "transient">, prFiles: string[], held: { stored?: StoredReads; config?: Pick<Config, "flakeReruns" | "flakeForgetDays"> } = {}): Promise<Partial<Pick<CiFacts, "transient" | "flakyTests" | "knownFlakes" | "tests">>> {
+async function triageAt(db: Db, repo: string, sum: Pick<CiFacts, "head" | "state" | "running" | "failingChecks" | "transient">, prFiles: string[], held: { stored?: StoredReads; config?: Pick<Config, "flakeReruns" | "flakeForgetDays">; flakes?: RepoReads["flakes"] } = {}): Promise<Partial<Pick<CiFacts, "transient" | "flakyTests" | "knownFlakes" | "tests">>> {
   if (sum.state !== "red" || sum.running > 0 || sum.transient) return {};
   const read = await knownHeadRead(db, repo, sum.head, held.stored);
   if (!read) return {};
@@ -1282,7 +1301,7 @@ async function triageAt(db: Db, repo: string, sum: Pick<CiFacts, "head" | "state
   // flakeConfig of the settings the caller read.
   const cfg = held.config ? { reruns: held.config.flakeReruns, since: new Date(Date.now() - held.config.flakeForgetDays * 86_400_000).toISOString() } : await flakeConfig(db, Date.now());
   const raw = testsOf(read, sum.failingChecks);
-  const known = cfg.reruns > 0 ? await knownFlakesIn(db, repo, raw, cfg) : null;
+  const known = cfg.reruns > 0 ? await knownFlakesIn(db, repo, raw, cfg, held.flakes) : null;
   // testsOf returns `{ id: check, check }` when a check's log names nothing; mark those as check names so callers tell them apart from tests.
   const tests = raw.map((t): FailingTest => (namedFailure(t) ? t : { id: `check:${t.check ?? t.id}`, check: t.check ?? t.id }));
   return { ...(tests.length ? { tests } : {}), ...(flaky.length ? { flakyTests: flaky } : {}), ...(known ? { knownFlakes: { entries: known.map((t) => t.id), reruns: cfg.reruns } } : {}) };
@@ -2151,10 +2170,13 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
   // what it did not foresee); the layers' health comes from the context's core health, as storedLayerHealthy reads it.
   const oneQuery = deps.oneQuery === true, ownHealth = oneQuery && deps.layerHealthy === realLayerHealthy;
   const asked = (set: string, key: string): boolean => g.round?.asked.has(`${set}:${key}`) === true;
-  const stored: StoredReads | undefined = oneQuery ? {
-    prHead: (repo, head) => (asked("prHeadFailures", `${repo}@${head}`) ? g.round!.prHeadFailures.get(`${repo}@${head}`) ?? null : undefined),
-    latestMain: (repo) => g.latestMain.get(repo) ?? null,
-  } : undefined;
+  const stored: StoredReads = {
+    ...(oneQuery ? {
+      prHead: (repo: string, head: string) => (asked("prHeadFailures", `${repo}@${head}`) ? g.round!.prHeadFailures.get(`${repo}@${head}`) ?? null : undefined),
+      latestMain: (repo: string) => g.latestMain.get(repo) ?? null,
+    } : {}),
+    mainView: (repo) => repoReads.view(repo),
+  };
   /** What a round reads for `needs` that the rows read so far do not answer. */
   const missing = (needs: readonly Need[]): RoundAsks => {
     const a = { ciRuns: [] as { repo: string; number: number; head: string }[], tasks: [] as number[], questions: [] as ItemKey[], history: [] as ItemKey[], ciTimes: [] as string[], required: [] as string[], prHeadFailures: [] as [string, string][], mainCi: [] as string[], jobs: [] as number[], batches: [] as number[] };
@@ -2210,10 +2232,10 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
         const { item: { repo }, head, failing, failingChecks, redMain } = n;
         return await noNew(db, repo, head, failing, failingChecks, redMain, deps.readHead, {
           ...(deferred ? { given: deps.headRead, missed: () => deps.readLater!(`logs:${headReadKey(repo, head)}`, () => noNew(db, repo, head, failing, failingChecks, redMain, deps.readHead)) } : {}),
-          ...(stored ? { stored } : {}),
+          stored,
         });
       }
-      case "triage": return await triageAt(db, n.item.repo, n.sum, n.prFiles, oneQuery ? { ...(stored ? { stored } : {}), config: g.cfg } : {});
+      case "triage": return await triageAt(db, n.item.repo, n.sum, n.prFiles, { ...(oneQuery ? { stored, config: g.cfg } : {}), flakes: repoReads.flakes });
       case "read-error":
         return (await (ciFaults ??= loadPassFaults(db).then((fs) => new Map(fs.filter((p) => p.pass === "ci").map((p) => [p.repo, p.error]))))).get(n.repo) ?? null;
       case "questions": return asked("questions", keyOf(n.item)) ? g.round!.questions.get(keyOf(n.item)) ?? [] : await questionsOf(db, n.item);
@@ -2250,6 +2272,9 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
       ids.length ? loadTasks(db, ids).then((m) => { for (const id of ids) g.later.set(needKey({ kind: "task", id }), m.get(id) ?? null); }) : null,
       ...rest.map(async (n) => { g.later.set(needKey(n), await one(n)); }),
     ]));
+    // The comparisons with the default branch read each repo's view once, for every repo in one round trip.
+    const compared = needs.flatMap((n) => (live(n) && (n.kind === "no-new" || n.kind === "from-default") ? [n.item.repo] : []));
+    if (compared.length) await repoReads.views(compared);
     for (const n of needs) if (live(n)) g.later.set(needKey(n), await one(n));
   };
 }

@@ -9,7 +9,7 @@ import { readFailure, type CiFailure, type CompareRead, type FailedCheck, type R
 import { crashed, failedTargets, missedTests, summaryTests, testLocations } from "../core/failure-locations.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
-import { failureIds, failureKey, loadMainCiView, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun, type MainFailures, type MainHead, type PrHeadFailures } from "../data/merge/index.ts";
+import { failureIds, failureKey, loadMainCiView, loadMainCiViews, type MainCiView, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun, type MainFailures, type MainHead, type PrHeadFailures } from "../data/merge/index.ts";
 import { SETTLED, type LatestMainHead } from "../data/mirror/index.ts";
 import { logSignals } from "../task/ci-triage.ts";
 import { slugOf } from "../owners.ts";
@@ -147,7 +147,7 @@ function failedNames(head: MainHead | undefined): string[] {
  * A repo's default-branch heads and their stored failures as one read found them (loadMainCiView): what a comparison with the
  * default branch reads, in memory, however many heads it looks at.
  */
-class MainView {
+export class MainView {
   readonly #rows: Map<string, MainHead>;
   readonly #failures: Map<string, MainFailures>;
 
@@ -157,8 +157,16 @@ class MainView {
   }
 
   static async load(db: Db, repo: string): Promise<MainView> {
-    const v = await loadMainCiView(db, repo);
+    return MainView.of(await loadMainCiView(db, repo));
+  }
+
+  static of(v: MainCiView): MainView {
     return new MainView(v.heads, v.failures);
+  }
+
+  /** The views of `repos`, read in one round trip (loadMainCiViews). */
+  static async loadMany(db: Db, repos: readonly string[]): Promise<Map<string, MainView>> {
+    return new Map([...(await loadMainCiViews(db, repos))].map(([r, v]) => [r, MainView.of(v)]));
   }
 
   row(sha: string): MainHead | undefined {
@@ -328,7 +336,11 @@ export const readHead: HeadRead = readHeadLive;
  * read here) and a repo's latest default-branch head.
  */
 export type HeadReadsInTx = { given?: ReadonlyMap<string, Reading>; missed?: () => void; stored?: StoredReads };
-export type StoredReads = { prHead?: (repo: string, head: string) => PrHeadFailures | null | undefined; latestMain?: (repo: string) => LatestMainHead | null | undefined };
+export type StoredReads = {
+  prHead?: (repo: string, head: string) => PrHeadFailures | null | undefined; latestMain?: (repo: string) => LatestMainHead | null | undefined;
+  /** A repo's default-branch view as the caller's load read it (MainView.loadMany): read once per repo for all its comparisons. */
+  mainView?: (repo: string) => Promise<MainView>;
+};
 
 const storedPrHead = (db: Db, repo: string, head: string, s?: StoredReads): Promise<PrHeadFailures | null> => {
   const held = s?.prHead?.(repo, head);
@@ -486,7 +498,7 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
   if (failing.some((x) => x.run === null && !x.name)) return false;
   const held = o.stored?.latestMain?.(repo);
   // Every head and stored failure the comparison may look at, in one read.
-  const view = await MainView.load(db, repo);
+  const view = await (o.stored?.mainView?.(repo) ?? MainView.load(db, repo));
   const current = held !== undefined ? held ?? undefined : view.latest();
   const heads = failing.some((x) => x.run) ? view.times() : [];
   const sets = new Map<string, Set<string> | "unknown" | "late">();
