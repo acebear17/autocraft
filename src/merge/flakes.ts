@@ -35,8 +35,11 @@ export function testsOf(per: HeadFailures, names: readonly string[]): FailingTes
   });
 }
 
+/** Whether an entry names a test or location rather than a check standing as itself (`id === check` or `check:<name>`). */
+export const namedFailure = (t: FailingTest): boolean => !!t.location || (t.id !== t.check && !t.id.startsWith("check:"));
+
 /** An entry a log named (a location or a test, not a node:test one), not a check standing as itself. */
-const named = (t: FailingTest): boolean => !!t.location || (t.id !== t.check && !isNodeTest(t.id));
+const named = (t: FailingTest): boolean => namedFailure(t) && !isNodeTest(t.id);
 
 /** `tests` when there are some and every one is a named entry in `known`; else null. */
 export function onlyKnown(tests: readonly FailingTest[], known: ReadonlySet<string>): FailingTest[] | null {

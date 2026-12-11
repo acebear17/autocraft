@@ -17,6 +17,7 @@ import type { Effect } from "../effects/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import { takeoverText } from "../task/takeover-text.ts";
+import { namedFailure } from "../merge/flakes.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
 export function next(facts: Facts): Next {
@@ -638,7 +639,8 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
       const notOurs = afterNotOurs(f, ownSide);
       if (notOurs) return notOurs;
       return start(f, "ci-fix", null, {
-        failingChecks: ci.failingChecks.filter((c) => c !== unrunCheck), failingTests: ci.failing.filter((t) => t.check === undefined || t.check !== unrunCheck).map((t) => t.id),
+        failingChecks: ci.failingChecks.filter((c) => c !== unrunCheck),
+        failingTests: (ci.tests ?? ci.failing).filter((t) => t.check === undefined || t.check !== unrunCheck).map((t) => t.id),
         ...(f.redMain ? { redMain: true as const } : {}),
         ...(ci.build?.state === "failed" && ci.build.taskId !== null ? { buildTask: ci.build.taskId } : {}),
       }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
@@ -735,13 +737,14 @@ function notOursAsk(f: PrFacts): Ask | null {
   if (!last || !before || f.ci.state !== "red") return null;
   const batchTests = f.landing.to === "own-side" || !!f.merge.batch;
   const updated = batchTests || (f.tries.update?.updatedFor ?? []).length > 0;
-  const same = sameSet(last.tests, before.tests);
+  const hasNamed = last.tests.some((id) => namedFailure({ id }));
+  const same = hasNamed && sameSet(last.tests, before.tests);
   if (!updated || (!same && ends.length < NOT_OURS_MAX)) return null;
   const tests = (last.tests.length ? last.tests : f.ci.failingChecks).map((t) => t.replace(/^check:/, ""));
   const shown = tests.slice(0, 5).join(", ") + (tests.length > 5 ? `, and ${tests.length - 5} more` : "");
   const head = short(f.github.head);
   const holds = batchTests ? `A merge batch tests the PR on ${f.github.defaultBranch}` : `The branch took ${f.github.defaultBranch}`;
-  const what = shown ? `the failing tests (${shown})` : "the failing checks";
+  const what = shown ? `the failing ${hasNamed ? "tests" : "checks"} (${shown})` : "the failing checks";
   return {
     kind: "failed-twice",
     text: `The CI fix found ${ends.length} times that ${what} at ${head} are not the PR's to fix. ${holds}, and the failed jobs ran again and failed. Try the CI fix again, or answer with instructions?`,
