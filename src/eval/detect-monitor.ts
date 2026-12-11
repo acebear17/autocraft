@@ -230,7 +230,8 @@ function staleCiWaits(out: Out, m: MonitorFacts, now: number, ciP95: Map<string,
     const complete = atHead !== undefined && atHead.overall !== "pending" && atHead.overall !== "none";
     if (atHead && (complete || atHead.mergeable === "CONFLICTING") && at(atHead.fetchedAt) - at(it.updatedAt) >= L.ciReadAfterMs) {
       note = `${refKey(ref)} waits on CI at ${head.slice(0, 8)} while its stored checks there are ${atHead.overall}${atHead.mergeable === "CONFLICTING" ? " and it conflicts" : ""}, read ${dur(at(atHead.fetchedAt) - at(it.updatedAt))} after the item last changed`;
-    } else if (!it.waitSpent) {
+    } else if (!(it.waitSpent && (c === undefined || atHead !== undefined))) {
+      // A spent wait is exempt only while no stored checks exist or they are at the wait's head; checks at another head mean a new head ended it.
       const bound = Math.max(L.ciWaitFactor * (ciP95.get(it.repo) ?? 0), L.ciWaitFloorMs);
       if (now - at(since) >= bound && (atHead?.running ?? 0) === 0) note = `${refKey(ref)} waits on CI at ${head.slice(0, 8)} for ${dur(now - at(since))} (bound ${dur(bound)}) with no check running`;
     }
