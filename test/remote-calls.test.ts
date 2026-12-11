@@ -737,7 +737,9 @@ describe("user-local remote calls", async () => {
     const out = awaitCall(db, followUp, { stickyCap: false });
     await sleep(200);
     assert.equal((await db.get(db.k.selectFrom("remote_calls").select("state").where("id", "=", followUp)))!.state, "queued", "the session's slot is free: its next claim offers the follow-up");
-    await lease(await queue(), slot(1));
+    // The session's slot claims and leases another call (its claim lists that slot's sessions only, and the parent is not among them).
+    const other = await queue();
+    assert.equal((await claimCall(db, bob, { ...claim(), sessions: [], root: slot(1) }, canWrite)).lease?.id, other);
     const o = await Promise.race([out, sleep(10_000).then(() => null)]);
     if (o === null) { await withdrawCall(db, followUp, "test over", ["queued"]); await out.catch(() => {}); }
     assert.equal(o?.state, "unclaimed", "the caller asks again in a fresh session instead of waiting for the slot");
