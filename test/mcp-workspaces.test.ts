@@ -9,9 +9,9 @@ import { addLogin, setWorkspaces } from "../src/access.ts";
 import { AgentWorkspaceServer, BUILD_LOG_DIR, BUILD_TOOL, SETUP_TOOL } from "../src/build/agent-workspaces.ts";
 import { createEnv } from "../src/build/envs.ts";
 import type { KubeApi } from "../src/build/kube-api.ts";
-import { MAX_PATCH_BYTES } from "../src/build/tasks.ts";
 import { getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import type { WorkspaceToolResult } from "../src/build/workspace-tools.ts";
+import { STDIN_MAX_BYTES } from "../src/build/workspace-tool-specs.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { createToken, isRestricted, loadToken } from "../src/dash/mcp/tokens.ts";
 import { connect } from "../src/db.ts";
@@ -293,15 +293,20 @@ test("agents' workspaces take at most half of an environment's workspace slots o
   assert.equal((await open("eve")).isError, false, "a closed workspace gives its place back");
 });
 
-test("a patch that is over 1 MiB once its final newline is added is refused at once", async () => {
+test("a patch over the limit once its final newline is added is refused at once, and one at the limit reaches git apply whole", async () => {
   const w = await fresh();
   const maint = envOf(w, "maintainer");
   const head = "diff --git a/x b/x\n";
-  const full = head + " ".repeat(MAX_PATCH_BYTES - head.length);
+  const full = head + " ".repeat(STDIN_MAX_BYTES - head.length);
   const r = await call(maint, "workspace_open", { repo: "app", patch: full });
   assert.equal(r.isError, true);
-  assert.match(r.text, /larger than 1 MiB/);
-  assert.equal((await call(maint, "workspace_open", { repo: "app", patch: full.slice(0, -1) })).isError, false);
+  assert.match(r.text, new RegExp(`larger than ${STDIN_MAX_BYTES / 1024 ** 2} MiB`));
+  const ws = (await json(maint, "workspace_open", { repo: "app", patch: full.slice(0, -1) })).id;
+  const { server, ran } = fakeServer(w);
+  await server.serve();
+  await settle(server);
+  assert.equal(ran[0]!.args.stdin, `${full.slice(0, -1)}\n`, "the setup gives git apply the whole patch");
+  assert.equal((await json(maint, "workspace_status", { workspace: ws })).patch, "applied");
 });
 
 test("workspace_status says when a resume rebuilt the workspace and lost changes", async () => {

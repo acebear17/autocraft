@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Popover } from "radix-ui";
 import { SealCheckIcon, PencilSimpleIcon, MagnifyingGlassIcon } from "@phosphor-icons/react";
+import { t } from "../../../../src/i18n/index.ts";
 import { useApi, useQuery } from "../../api/client";
 import type { Contributor, ContributorFilter, ContributorList, ContributorSort, RulePreview, Tier, WhitelistRule } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
@@ -161,7 +162,7 @@ function Table({ list, operator, filter, onSort }: { list: ContributorList; oper
           <tr className="border-b border-line">
             <Th k="login" sort={sort} onSort={onSort}>Login</Th>
             <Th k="tier" sort={sort} onSort={onSort} className="w-[220px]">Status</Th>
-            <Th k="merged" sort={sort} onSort={onSort} right className="w-[80px]">Merged</Th>
+            <Th k="merged" sort={sort} onSort={onSort} right className="w-[150px]">Merged</Th>
             <Th k="closed" sort={sort} onSort={onSort} right className="w-[80px] whitespace-normal leading-tight">Closed unmerged</Th>
             <Th k="open" sort={sort} onSort={onSort} right className="w-[64px]">Open</Th>
             <Th k="rate" sort={sort} onSort={onSort} right className="w-[90px]">Merge rate</Th>
@@ -182,7 +183,10 @@ function Table({ list, operator, filter, onSort }: { list: ContributorList; oper
               <td className="max-w-[220px] px-3 py-1.5">
                 <StatusCell c={c} />
               </td>
-              <td className="num px-3 text-right">{num(c.merged)}</td>
+              <td className="num px-3 text-right">
+                {num(c.merged)}
+                <RuleMerged c={c} className="block" />
+              </td>
               <td className="num px-3 text-right">{num(c.closedUnmerged)}</td>
               <td className="num px-3 text-right">{num(c.open)}</td>
               <td className={cn("num px-3 text-right", c.mergeRate !== null && c.mergeRate < list.rule.minRate && "text-ink/50")}>{rateText(c.mergeRate)}</td>
@@ -217,7 +221,10 @@ function Cards({ list, operator }: { list: ContributorList; operator: boolean })
             <StatusCell c={c} />
           </div>
           <div className="num mt-1 flex flex-wrap gap-x-3 text-xs text-ink/55">
-            <span>{num(c.merged)} merged</span>
+            <span>
+              {num(c.merged)} merged
+              <RuleMerged c={c} className="ml-1" />
+            </span>
             <span>{num(c.closedUnmerged)} closed unmerged</span>
             <span>{num(c.open)} open</span>
             <span>rate {rateText(c.mergeRate)}</span>
@@ -225,6 +232,16 @@ function Cards({ list, operator }: { list: ContributorList; operator: boolean })
         </li>
       ))}
     </ul>
+  );
+}
+
+/** The merges the automatic merge rule made alone, which the merged count and the rate leave out. */
+function RuleMerged({ c, className }: { c: Contributor; className?: string }) {
+  if (!c.ruleMerged) return null;
+  return (
+    <span className={cn("whitespace-nowrap text-xs text-ink/60", className)} title={t("Merged by the automatic merge rule alone: not counted for the whitelist")}>
+      {t("+{n} by the rule, not counted", { n: num(c.ruleMerged) })}
+    </span>
   );
 }
 

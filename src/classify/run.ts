@@ -7,7 +7,7 @@ import { loadLiveConfig } from "../data/control/index.ts";
 import { askJevCloudflare, jevCloudflareConfig } from "../agents/jev-cloudflare.ts";
 import { JEV_UNREADABLE_SUMMARY, jevAvailable, jevEnv, jevFailure, jevRateLimitedUntil, jevRateLimitLine, jevRetryAfterMs, markJevRateLimited, markJevUnavailable, markJevUnreadable, markJevWorking, jevStatus } from "../agents/jev.ts";
 import { allocation, itemRepos, NoTakerError, poolRoom, repoBatches, runAsUnit, type PoolRoom, type PoolUnit, stepOf, isHalt } from "../agents/call.ts";
-import { finishRun, inRound, recordRun, takeRound, writeRuns, type RunRecord } from "../agents/runs.ts";
+import { finishRun, inRound, recordRun, takeRound, type RunRecord } from "../agents/runs.ts";
 import { fixTurnMessage, mergeFixFields, needsFixTurn, type Lint, type LintProblem } from "../replylint.ts";
 import { scrubError } from "../agents/text.ts";
 import { hasFixedCredential, scrub } from "../runner/scrub.ts";
@@ -33,7 +33,7 @@ import { findSeq } from "../async-seq.ts";
 import { NO_TAKER_SKIP, skipItem, unitRan } from "../runner/leases.ts";
 import type { Db } from "../db/index.ts";
 import { loadItems as loadMirrorItems, loadRepos } from "../data/mirror/index.ts";
-import { keepEarlierUsage, loadRunsById, recordUsage, type UsageRow } from "../data/inference/index.ts";
+import { loadRunsById, recordUsage, type UsageRow } from "../data/inference/index.ts";
 import { saveJevChunk, saveVerdicts as saveVerdictRows, type JevFailed, type VerdictInput } from "../data/triage/index.ts";
 import { ensurePrompts, guidanceOf } from "../data/prompts/index.ts";
 import { loadCallPrompt } from "../data/runners/index.ts";
@@ -770,12 +770,7 @@ export async function runJev(db: Db, runId: string, items: Item[], width?: numbe
       }), width);
     } finally {
       const runs = await takeRound(db);
-      const kept = await db.write(async () => {
-        await writeRuns(db, runs);
-        if (o.keepEarlier) await keepEarlierUsage(db, runId, sinkUsage.map((r) => r.agent));
-        await recordUsage(db, sinkUsage);
-        return await saveJevChunk(db, { verdicts: verdictRows("jev", runId, verdicts), failed });
-      });
+      const kept = await saveJevChunk(db, { runs, scrub, usage: sinkUsage, keepEarlier: o.keepEarlier, verdicts: verdictRows("jev", runId, verdicts), failed });
       out.saved = kept.stored;
       // Thrown after the commit, so one verdict that cannot be stored costs neither the others nor the usage of calls already paid for.
       if (kept.error !== undefined) throw kept.error;

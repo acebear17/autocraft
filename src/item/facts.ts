@@ -18,7 +18,7 @@ import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
-import { liveTasksMany, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type TriesRows } from "../data/task/index.ts";
+import { liveTasksMany, loadEnvsAndSlotUse, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type TriesRows } from "../data/task/index.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -1503,6 +1503,15 @@ export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pu
 export function poolTakes(envs: readonly EnvRecord[], pool: { active: number; holders: ReadonlySet<string> }): (task: { item: ItemKey; pushes: boolean }) => boolean {
   const free = podsOf(envs, { active: pool.active }), held = podsOf(envs, { active: pool.active, holds: true });
   return ({ item, pushes }) => (pushes ? (pool.holders.has(keyOf(item)) ? held : free).workspace : free.readOnly ?? free.workspace);
+}
+
+/**
+ * The enabled environments and the session environment's pool (workspacePool) at `nowMs`: the environments and the slot use in one
+ * statement, then what workspacePool reads only when needed (the parked rows' bound calls, the idle check).
+ */
+export async function loadPool(db: Db, nowMs: number): Promise<{ envs: EnvRecord[]; pool: Awaited<ReturnType<typeof workspacePool>> }> {
+  const { envs, use } = await loadEnvsAndSlotUse(db, POOL_STATES, nowMs);
+  return { envs, pool: await workspacePool(db, envs, nowMs, use) };
 }
 
 /** The enabled environments workspaceSlotFree reads the slots of. */

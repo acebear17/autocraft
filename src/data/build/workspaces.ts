@@ -1,9 +1,8 @@
 // Workspaces (`workspaces`) (package build-b).
-// reads: runners.remote_calls (through runners.loadCalls)
+// reads: runners.remote_calls
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { loadCalls } from "../runners/index.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { patchRows } from "./row-patch.ts";
 import { loadSizings } from "./sizes.ts";
@@ -68,7 +67,7 @@ const BG_TOOLS = ["shell", "shell_status", "shell_kill"];
 /**
  * One pass of the workspace launcher for `envId`: the live rows; per ready workspace the calls running with their deadlines; the
  * session's background-shell bookkeeping since its pod was created; and the state of each bound remote call that is queued or leased.
- * Three statements in one wave, then one `runners.loadCalls` when a live row is bound to a call.
+ * Three statements in one wave, then one (liveBoundCalls) when a live row is bound to a call.
  */
 export async function loadWorkspacePass(db: Db, envId: string, nowMs: number): Promise<WorkspacePass> {
   const q = queryDb(db), { k } = q;
@@ -212,37 +211,57 @@ export async function patchWorkspaces(db: Db, rows: { id: number; whereState?: W
 /**
  * The calls bound to each workspace that are queued or leased: the one workspaces.remote_call_id names (the session's call, which
  * holds the workspace alone) and the read-only siblings beside it (remote_calls.workspace_id). Workspaces with none are absent.
- * 2 statements.
+ * 1 statement.
  */
 export async function liveBoundCalls(db: Db, rows: readonly Pick<WorkspaceRow, "id" | "remote_call_id">[]): Promise<Map<number, BoundCall[]>> {
   const out = new Map<number, BoundCall[]>();
   if (!rows.length) return out;
-  const q = queryDb(db);
-  const siblings = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "workspace_id"]).where(kx.inList(db, "workspace_id", rows.map((r) => Number(r.id)), "bigint"))
-    .where("state", "in", ["queued", "leased"]));
   const primary = new Map(rows.flatMap((r) => (r.remote_call_id === null ? [] : [[Number(r.remote_call_id), Number(r.id)] as const])));
-  const owner = new Map<number, number>([...siblings.map((c) => [Number(c.id), Number(c.workspace_id)] as const), ...primary]);
-  const states = owner.size ? await loadCalls(db, [...owner.keys()]) : new Map();
-  for (const [id, ws] of owner) {
-    const call = states.get(id);
-    const s = call?.state;
+  const calls = await queryDb(db).all(liveBoundCallsQuery(db, rows.map((r) => Number(r.id)), [...primary.keys()]));
+  for (const c of calls) {
+    const id = Number(c.id), s = c.state;
     if (s !== "queued" && s !== "leased") continue;
+    // The call a workspace names as its session's is that workspace's, whatever workspace_id it carries.
+    const ws = primary.get(id) ?? Number(c.workspace_id);
     let l = out.get(ws);
     if (!l) out.set(ws, l = []);
-    l.push({ id, state: s, alone: primary.has(id), queuedSince: s === "queued" ? call!.queuedSince ?? call!.since : null, leasedSince: s === "leased" ? call!.leasedAt ?? call!.since : null });
+    const since = Number(c.since);
+    l.push({ id, state: s, alone: primary.has(id), queuedSince: s === "queued" ? (c.queued_since === null ? since : Number(c.queued_since)) : null, leasedSince: s === "leased" ? (c.leased_at === null ? since : Number(c.leased_at)) : null });
   }
   return out;
 }
 
+const LIVE_CALL = ["queued", "leased"] as const;
+const BOUND_COLS = ["id", "workspace_id", "state", "since", "queued_since", "leased_at"] as const;
+
+/**
+ * The query of liveBoundCalls: the queued or leased calls bound to workspaces `ids` by remote_calls.workspace_id, and those among
+ * `primaryIds` (the calls the workspaces name as their sessions') bound to none of them that way, each once, by id. Two arms of a
+ * UNION ALL, so each reads its own index (remote_calls_workspace, the primary key) rather than one scan for an OR of both.
+ */
+export function liveBoundCallsQuery(db: Db, ids: readonly number[], primaryIds: readonly number[]) {
+  const k = queryDb(db).k;
+  const byWorkspace = k.selectFrom("main.remote_calls").select(BOUND_COLS).where(kx.inList(db, "workspace_id", [...ids], "bigint")).where("state", "in", LIVE_CALL);
+  if (!primaryIds.length) return byWorkspace.orderBy("id");
+  const named = k.selectFrom("main.remote_calls").select(BOUND_COLS).where(kx.inList(db, "id", [...primaryIds], "bigint")).where("state", "in", LIVE_CALL)
+    .where((eb) => eb.or([eb("workspace_id", "is", null), kx.inList(db, "workspace_id", [...ids], "bigint", true)]));
+  return byWorkspace.unionAll(named).orderBy("id");
+}
+
 /**
  * The query of liveBoundCalls for workspace `id`, for a statement that reads it beside its own: its calls that are queued or leased,
- * the one workspaces.remote_call_id names (`alone`) and those bound by remote_calls.workspace_id. boundCallsOf maps its rows.
+ * the one workspaces.remote_call_id names (`alone`) and those bound by remote_calls.workspace_id, each once. Two arms of a UNION
+ * ALL, each on its own index (remote_calls_workspace, the primary key). boundCallsOf maps its rows.
  */
 export function boundCallsQuery(db: Db, id: number) {
   const k = queryDb(db).k;
   const primary = () => k.selectFrom("main.workspaces as w").select("w.remote_call_id").where("w.id", "=", id);
-  return k.selectFrom("main.remote_calls as c").select((eb) => ["c.id", "c.state", "c.since", "c.queued_since", eb.case().when("c.id", "in", primary()).then(1).else(0).end().as("alone")])
-    .where((eb) => eb.or([eb("c.workspace_id", "=", id), eb("c.id", "in", primary())])).where("c.state", "in", ["queued", "leased"]).orderBy("c.id");
+  const siblings = k.selectFrom("main.remote_calls as c").select((eb) => ["c.id", "c.state", "c.since", "c.queued_since", eb.case().when("c.id", "in", primary()).then(1).else(0).end().as("alone")])
+    .where("c.workspace_id", "=", id).where("c.state", "in", LIVE_CALL);
+  const named = k.selectFrom("main.remote_calls as c").select((eb) => ["c.id", "c.state", "c.since", "c.queued_since", eb.lit(1).as("alone")])
+    .where("c.id", "=", (eb) => eb.selectFrom("main.workspaces as w").select("w.remote_call_id").where("w.id", "=", id)).where("c.state", "in", LIVE_CALL)
+    .where((eb) => eb.or([eb("c.workspace_id", "is", null), eb("c.workspace_id", "!=", id)]));
+  return siblings.unionAll(named).orderBy("id");
 }
 
 /** The calls of boundCallsQuery's rows, as liveBoundCalls lists them for their workspace. Pure. */
@@ -267,15 +286,20 @@ export async function callWorkspaceId(db: Db, callId: number): Promise<number | 
  * Binds a remote call to a live workspace in the caller's transaction (after `runners.enqueueCalls`). A call that holds the
  * workspace alone (a session's turn) is refused while another call bound to it is queued or leased and is not the call's
  * parent, siblings included; a read-only `sibling` (src/build/workspace-call.ts) is refused only while a call holds the workspace
- * alone, and leaves remote_call_id as it is. Throws a 409 when refused or when the workspace is not live. Up to 4 statements.
+ * alone, and leaves remote_call_id as it is. Throws a 409 when refused or when the workspace is not live. One read round trip and
+ * one update.
  */
 export async function bindWorkspaceCall(db: Db, workspaceId: number, callId: number, o: { parentId?: number; sibling?: boolean } = {}): Promise<void> {
   const q = queryDb(db);
   await db.write(async () => {
-    const ws = await q.get(q.k.selectFrom("main.workspaces").select(["id", "remote_call_id"]).where("id", "=", workspaceId).where("state", "in", LIVE_STATES));
+    // The workspace and the calls bound to it in one round trip.
+    const [ws, bound] = await db.together(() => Promise.all([
+      q.get(q.k.selectFrom("main.workspaces").select(["id", "remote_call_id"]).where("id", "=", workspaceId).where("state", "in", LIVE_STATES)),
+      q.all(boundCallsQuery(db, workspaceId)),
+    ]));
     if (!ws) throw new WorkspaceError(409, `workspace ${workspaceId} is not live`);
     // Checked after the enqueue: a resumed job adopts its earlier call, which is then the one bound already.
-    const others = ((await liveBoundCalls(db, [ws])).get(workspaceId) ?? []).filter((c) => c.id !== callId && c.id !== o.parentId && (!o.sibling || c.alone));
+    const others = boundCallsOf(bound).filter((c) => c.id !== callId && c.id !== o.parentId && (!o.sibling || c.alone));
     const other = others[0];
     if (other) throw new WorkspaceError(409, `workspace ${workspaceId} is in use by call ${other.id}, which is ${other.state}`);
     if (!o.sibling) await q.run(q.k.updateTable("main.workspaces").set({ remote_call_id: callId, updated_at: new Date().toISOString() }).where("id", "=", workspaceId));

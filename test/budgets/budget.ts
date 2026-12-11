@@ -36,6 +36,13 @@ export interface Budget {
   perChunk?: number;
   /** Round trips each further chunk costs on Postgres on main today (default `perChunk`). */
   tripsPerChunk?: number;
+  /**
+   * Statements the large run may cost beyond the rest whatever its size: a part of the path whose cost varies from run to run (a
+   * wait's reads that depend on when a stand-in Task Runner takes the call), never with the units. Default 0; give the reason.
+   */
+  slack?: number;
+  /** Round trips of the same (default `slack`). */
+  tripsSlack?: number;
 }
 
 /** One size of a path: its database with the units written, and the path to run on a handle on that database. */
@@ -144,9 +151,9 @@ export async function expectBudget(name: string, unit: (k: number) => Promise<Bu
   const trips = one.roundTrips > 0;
   // What each further unit and chunk costs today, and one more per chunk the large run reads.
   const further = chunks(K, budget.chunk) - chunks(1, budget.chunk);
-  const allowed = (base: number, perUnit: number, perChunk: number): number => base + perUnit * (K - 1) + perChunk * further + chunks(K, budget.chunk);
-  const statements = allowed(one.statements, budget.perUnit, budget.perChunk ?? 0);
-  const roundTrips = allowed(one.roundTrips, budget.tripsPerUnit ?? budget.perUnit, budget.tripsPerChunk ?? budget.perChunk ?? 0);
+  const allowed = (base: number, perUnit: number, perChunk: number, slack: number): number => base + perUnit * (K - 1) + perChunk * further + chunks(K, budget.chunk) + slack;
+  const statements = allowed(one.statements, budget.perUnit, budget.perChunk ?? 0, budget.slack ?? 0);
+  const roundTrips = allowed(one.roundTrips, budget.tripsPerUnit ?? budget.perUnit, budget.tripsPerChunk ?? budget.perChunk ?? 0, budget.tripsSlack ?? budget.slack ?? 0);
   const grown = grownSites(one.texts, many.texts);
   console.log(`budget ${name}${many.delayed ? ` (through the latency proxy, ${DELAY_MS} ms each way)` : ""}: 1 unit ${shown(one, trips)}; ${K} units ${shown(many, trips)}; `
     + `allowed ${statements} statements${trips ? `, ${roundTrips} round trips` : ""}; sent more often:${grown || " nothing"}`);

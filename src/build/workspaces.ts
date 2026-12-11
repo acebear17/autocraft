@@ -6,14 +6,14 @@ import type { Db } from "../db/index.ts";
 import { WORKSPACE_SLOTS } from "../db/domains.ts";
 import { domainWrite } from "../db/domain-write.ts";
 import {
-  addWorkspaceCalls, loadCheckpoint, loadEnvs, loadWorkspaces, markCalls, moveWorkspaces, patchWorkspaces, requestWorkspaces, takeCallNumber as nextCallNumber, WorkspaceError,
+  addWorkspaceCalls, endWorkspaceCall, loadCheckpoint, loadEnvs, loadWorkspaceEnvSettings, loadWorkspaces, markCalls, moveWorkspaces, patchWorkspaces, requestWorkspaces, startWorkspaceCall, takeCallNumber as nextCallNumber, WorkspaceError,
   DEFAULT_WORKSPACE_DEADLINE_SEC, LIVE_STATES, POD_STATES, WORKSPACE_STATES,
 } from "../data/build/index.ts";
 import type { WorkspaceRow, WorkspaceStateName } from "../data/build/index.ts";
 import { workspaceFreed } from "./core-events.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { KubeError, passingStatus, type ExecOptions, type ExecResult, type KubeApi } from "./kube-api.ts";
-import { ciCheckout } from "./pods.ts";
+import { ciCheckout, settingsOf } from "./pods.ts";
 import { availableToolchains, isRustToolchain, repoToolchain } from "./toolchain-choice.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { buildReseeds, buildSelector, WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspace-pods.ts";
@@ -232,11 +232,11 @@ export const isWorkspaceInfra = (e: unknown): boolean => e instanceof WorkspaceI
 
 /** The namespace and pod of a workspace whose pod is up, after checking that the pod labelled with its id is the one the row names. */
 export async function workspacePod(db: Db, api: KubeApi, id: number): Promise<{ ns: string; pod: string; row: WorkspaceRow }> {
-  const row = await getWorkspace(db, id);
+  // The row and its environment's settings in one round trip.
+  const [row, settings] = await db.together(() => Promise.all([getWorkspace(db, id), loadWorkspaceEnvSettings(db, id)]));
   if (!row) throw new WorkspaceInfraError(404, `no workspace ${id}`);
   if ((row.state !== "seeding" && row.state !== "ready") || !row.pod) throw new WorkspaceInfraError(409, `workspace ${id} is ${row.state}, with no pod to run in`);
-  const env = (await loadEnvs(db, { ids: [row.env_id] }))[0];
-  const ns = envSettings(env ?? { settings: null }).namespace;
+  const ns = settingsOf(settings).namespace;
   // An earlier pod of the workspace may still be shutting down (a resume while its node is gone); it never runs anything.
   const pods = (await api.listPods(ns, workspaceSelector(id))).filter((p) => !p.metadata.deletionTimestamp);
   const pod = pods.find((p) => p.metadata.name === row.pod);
@@ -372,6 +372,8 @@ export type WsCallOptions = {
   row?: number;
   /** Counts as activity: the workspace is not parked for 30 min after it. The launcher's own calls do not count. */
   touch?: boolean;
+  /** The workspace's pod as the caller just checked it (workspacePod), for a run of calls that checks it once. */
+  at?: { ns: string; pod: string };
 };
 export type WsCallResult = { callId: number; n: number | null; header: WsHeader | null; output: string; stderr: string; error?: string; truncated: boolean; transport?: true };
 
@@ -382,30 +384,41 @@ export type WsCallResult = { callId: number; n: number | null; header: WsHeader 
  */
 export async function execWs(db: Db, api: KubeApi, id: number, argv: string[], o: WsCallOptions, now: () => number = Date.now): Promise<WsCallResult> {
   const iso = () => new Date(now()).toISOString();
-  const at = await workspacePod(db, api, id);
-  const n = argv[0] === "run" ? await takeCallNumber(db, id) : null;
-  const full = n === null ? argv : ["run", String(n), ...argv.slice(1)];
+  const at = o.at ?? await workspacePod(db, api, id);
+  const numbered = argv[0] === "run";
   const args = JSON.stringify(capJson(o.args ?? { argv }));
   const deadline = new Date(now() + o.timeoutMs + CALL_GRACE_MS).toISOString();
+  const touchAt = o.touch ? iso() : null;
   let callId = o.row;
+  let n: number | null;
   if (callId === undefined) {
-    callId = (await addWorkspaceCalls(db, [{ workspace_id: id, n, tool: o.tool, args, state: "running", result: null, created_at: iso(), started_at: iso(), deadline_at: deadline, finished_at: null, run_id: null }]))[0]!;
+    const started = await startWorkspaceCall(db, id, { tool: o.tool, args, created_at: iso(), started_at: iso(), deadline_at: deadline }, { numbered, touch: touchAt }).catch(mapped);
+    if (!started) throw new WorkspaceInfraError(404, `no workspace ${id}`);
+    ({ id: callId, n } = started);
   } else {
+    n = numbered ? await takeCallNumber(db, id) : null;
     await markCalls(db, [{ id: callId, set: { n, state: "running", started_at: iso(), deadline_at: deadline } }]);
+    if (touchAt) await patchWorkspaces(db, [{ id, set: { last_call_at: touchAt, updated_at: touchAt } }]);
   }
-  const touch = async () => {
-    if (o.touch) await patchWorkspaces(db, [{ id, set: { last_call_at: iso(), updated_at: iso() } }]);
-  };
-  await touch();
+  const full = n === null ? argv : ["run", String(n), ...argv.slice(1)];
   const finish = async (state: "done" | "failed", result: object) => {
-    await markCalls(db, [{ id: callId!, set: { state, result: JSON.stringify(result), finished_at: iso() } }]);
-    await touch();
+    const ended = iso();
+    await endWorkspaceCall(db, callId!, { state, result: JSON.stringify(result), finished_at: ended }, o.touch ? { workspaceId: id, at: ended } : null);
   };
   let r: WsRaw;
   try {
     r = await execHelper(db, api, id, full, { stdin: o.stdin, maxOut: o.maxOut ?? MAX_CALL_OUTPUT, timeoutMs: o.timeoutMs }, at);
   } catch (e) {
     await finish("failed", { error: e instanceof KubeError ? e.message : String((e as Error).message) });
+    // A pod the caller checked once for several calls (`o.at`) may have gone since: its check, made again, names that failure. A
+    // check that passes, or fails otherwise than on the workspace, leaves the exec's own error.
+    if (o.at && e instanceof KubeError) {
+      try {
+        await workspacePod(db, api, id);
+      } catch (x) {
+        if (x instanceof BuildError || x instanceof WorkspaceInfraError) throw x;
+      }
+    }
     throw e;
   }
   const header = r.header;

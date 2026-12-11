@@ -30,11 +30,13 @@ export const comments = (nums: number[], per: number, round: string): ItemEvent[
 
 /**
  * Tracked repo "app" with open PRs 1..n against the default branch, CI running at their heads, each approved for merge and
- * working; then swept until a sweep changes nothing: each waits for a workspace for its final review.
+ * working; then swept until a sweep changes nothing: each waits for a workspace for its final review. `before` sets up the world
+ * before the sweeps (an environment, the workspaces that hold its slots).
  */
-export async function settled(n: number): Promise<World> {
+export async function settled(n: number, before?: (db: World["db"]) => Promise<void>): Promise<World> {
   const w = await (await world()).repo();
   installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
+  await before?.(w.db);
   for (let i = 1; i <= n; i++) {
     const head = `${i}`.padEnd(40, "a");
     await w.pr(i, { head, author: `dev${i}`, ci: "pending" });

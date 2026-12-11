@@ -166,6 +166,19 @@ export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()
 }
 
 /**
+ * enqueueCall for a call bound to a Task Runner login in a session's workspace (runners.enqueueBoundCall): queued, bound to the
+ * workspace and noted on task run `runId` in one write, under the job's calls domain and `locks`; refused, queuing nothing, while
+ * the run's task does not run, the workspace is not live or another call holds it.
+ */
+export async function enqueueBoundCall(db: Db, c: Omit<NewCall, "level">, o: { runId: number; locks: readonly string[]; liveStates: readonly string[] }, nowMs: number = Date.now()): ReturnType<typeof runners.enqueueBoundCall> {
+  const s = stepOf(c.promptId), q = callQueue(c.promptId);
+  const { dataRepos: _, ...call } = c;
+  const r = await runners.enqueueBoundCall(db, { ...call, job: { jobId: s.jobId, step: s.step, stage: s.stage, cls: q.cls, repo: q.repo } }, { ...o, locks: [runners.jobCallsDomain(s.jobId), ...o.locks] }, nowMs);
+  if ("id" in r) unitCalled();
+  return r;
+}
+
+/**
  * The repos of `names` a discord.* call requires write permission on: those not known to be public (loadPublicNamesOf: a public
  * tracked repo or a filing-only one). A Discord call reads public GitHub data and the Discord user's own message, so one over public
  * repos alone requires none and any Task Runner with a free Interactive slot may take it; a private repo in its data keeps it with
@@ -1057,7 +1070,8 @@ export type Outcome =
  * serves every queued tool call of the workspace, also one its listening server may take on its wake: the call's first read, the
  * read after its server starts to listen (a wake sent before that reached nobody), and after a failed serve.
  */
-type Held = { workspaceId: number | null; tools?: () => boolean; parks?: boolean; missed?: boolean };
+/** `keepsReply`: a done call's reply is left for its awaiter, which takes it in a write of its own (AwaitOptions.keepReply). */
+type Held = { workspaceId: number | null; tools?: () => boolean; parks?: boolean; missed?: boolean; keepsReply?: boolean };
 
 /**
  * A tool call queued this long ago that the workspace's listening server has not taken: its wake was lost, so the call's next read
@@ -1125,12 +1139,13 @@ class CallPoller {
       h.workspaceId = o.workspaceId ?? h.workspaceId;
       h.tools = o.tools ?? h.tools;
       h.parks = o.parks ?? h.parks;
+      h.keepsReply = o.keepsReply ?? h.keepsReply;
       return;
     }
     const off = onWake(this.#db, [wakeKey.call(id)], () => this.wake(id));
     // Subscribed before its first read: a call on its wakes now misses none, and is read at its first wait.
     const on = wakeListening(this.#db) && (o.tools?.() ?? true);
-    this.#held.set(id, { n: 1, workspaceId: o.workspaceId ?? null, ...(o.tools && { tools: o.tools }), ...(o.parks && { parks: true }), missed: true, off, on });
+    this.#held.set(id, { n: 1, workspaceId: o.workspaceId ?? null, ...(o.tools && { tools: o.tools }), ...(o.parks && { parks: true }), ...(o.keepsReply && { keepsReply: true }), missed: true, off, on });
   }
   /** A tool call of call `id`'s workspace its server missed (a failed serve): the call's next read, at once, serves it. */
   missed(id: number): void {
@@ -1303,9 +1318,15 @@ class CallPoller {
     }
   }
 
-  /** Answers the waiters of `ids`; the reply of a done call is taken (runners.takeReplies) before it is handed out. */
+  /**
+   * Answers the waiters of `ids`; the reply of a done call is taken (runners.takeReplies) before it is handed out, unless its
+   * awaiter takes it itself (keepsReply), and a failed call's end is marked read.
+   */
   async #hand(batch: ReadonlyMap<number, { reject: (e: unknown) => void }[]>, ids: number[], polls: ReadonlyMap<number, runners.CallPoll>, now: number, resolve: (id: number, p: runners.CallPoll) => void): Promise<void> {
-    const taken = ids.filter((id) => { const c = polls.get(id)!.call; return (c?.state === "done" || c?.state === "failed") && c.consumedAt === null; });
+    const taken = ids.filter((id) => {
+      const c = polls.get(id)!.call;
+      return ((c?.state === "done" && !this.#held.get(id)?.keepsReply) || c?.state === "failed") && c.consumedAt === null;
+    });
     for (const id of ids) if (!taken.includes(id)) resolve(id, polls.get(id)!);
     try {
       await runners.takeReplies(this.#db, taken, now);
@@ -1340,7 +1361,7 @@ const pollerOf = (db: Db): CallPoller => {
 export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Promise<Outcome> {
   const ws = (await toolHostMode(db)) === "pool" ? null : await WorkspaceServer.open(db, id, opts.workspace);
   const poller = pollerOf(db);
-  poller.hold(id, { workspaceId: ws?.workspaceId ?? null, ...(ws && { tools: () => ws.listening() }), ...(!ws && opts.park && { parks: true }) });
+  poller.hold(id, { workspaceId: ws?.workspaceId ?? null, ...(ws && { tools: () => ws.listening() }), ...(!ws && opts.park && { parks: true }), ...(opts.keepReply && { keepsReply: true }) });
   // A tool call whose serve on its wake failed is served at the call's next read, which comes at once.
   if (ws) ws.onMissed = () => poller.missed(id);
   try {
@@ -1371,6 +1392,11 @@ type AwaitOptions = {
    * STICKY_CAP_MS (an item session's turn, whose fallback is bound to the same runner and would wait as long). Default true.
    */
   stickyCap?: boolean;
+  /**
+   * A done call's reply is not taken by the wait: the caller takes it (runners.takeRepliesQuery) in the write that records what
+   * the reply ended, so a stop between the two leaves the reply for the resumed run to adopt.
+   */
+  keepReply?: boolean;
   /**
    * Asked on each poll while the call is queued, after the checks above, with the time the next of them that a wait alone can make
    * due falls due (the follow-up's stick, `maxWaitMs`; Infinity for none), and with `leased` on each poll while a Task Runner runs
