@@ -6,6 +6,7 @@ import type { Db, Dialect } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import { TEST_PG_URL } from "../test-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
+import type { RunRecord, UsageRow } from "../../src/data/inference/index.ts";
 import {
   classifyRun, classifyRunInfo, countVerdicts, currentRunReady, ensureSettled, loadJevFailed, loadLatestVerdicts, loadRefereeRows, loadSettled, loadSettledRows,
   loadVerdicts, markHaikuAlone, markJevFailed, markSpotCheck, pruneClassifyState, recordRefereeFailures, saveJevChunk, saveVerdicts,
@@ -64,6 +65,31 @@ both("a verdict a Jev chunk cannot store leaves what is written with the chunk, 
   assert.equal((await loadVerdicts(db, refs("o/a", 2), RUN)).size, 1);
   assert.equal((await loadJevFailed(db, [{ repo: "o/a", number: 9 }])).get("o/a#9"), "h");
 });
+
+/** A chunk of 3 Jev calls with their runs and usage (renaming an earlier pass's rows); the verdict of o/a#2 cannot be stored. */
+function chunkWithBadVerdict() {
+  const ns = [1, 2, 3];
+  const runs: RunRecord[] = ns.map((n) => ({
+    start: { jobId: null, step: "classify-new", stage: 3, promptId: "classify.jev", promptVersion: "v1", provider: "jev", model: "jev", items: [{ repo: "o/a", number: n }], prompt: `p${n}` },
+    startedAt: AT, endedAt: AT, end: { state: "done", tokens: { input: 10, output: 1, cacheRead: 0, cacheWrite: 0 }, summary: "answered" },
+  }));
+  const usage: UsageRow[] = ns.map((n) => ({ runId: RUN, agent: `jev-o/a#${n}`, stage: "classify", model: "jev", items: 1, u: { input: 10, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0 }, start: AT, end: AT }));
+  const verdicts = ns.map((n) => verdict("o/a", n, "jev", n === 2 ? { at: null as unknown as string } : {}));
+  return { runs, scrub: (t: string) => t, usage, keepEarlier: true, verdicts, failed: [] };
+}
+
+for (const inWrite of [false, true]) {
+  both(`a Jev chunk with a verdict it cannot store writes its runs and usage once, the other verdicts too${inWrite ? ", inside an open write" : ""}`, async ({ db }) => {
+    const q = queryDb(db);
+    const r = inWrite ? await db.write(() => saveJevChunk(db, chunkWithBadVerdict())) : await saveJevChunk(db, chunkWithBadVerdict());
+    assert.deepEqual([...r.stored].sort(), ["o/a#1", "o/a#3"]);
+    assert.ok(r.error, "the verdict's error is returned");
+    const runs = await q.all(q.k.selectFrom("main.agent_runs").select("id"));
+    assert.equal(runs.length, 3, "each call's run is written once");
+    const usage = await q.all(q.k.selectFrom("main.token_usage").select("agent").where("run_id", "=", RUN));
+    assert.deepEqual(usage.map((u) => u.agent).sort(), ["jev-o/a#1", "jev-o/a#2", "jev-o/a#3"], "one usage row per call, none renamed as an earlier pass");
+  });
+}
 
 both("saveJevChunk stores verdicts and failed marks together, and a failed mark is replaced by a later one", async ({ db }) => {
   const { stored } = await saveJevChunk(db, { verdicts: [verdict("o/a", 1, "jev")], failed: [{ repo: "o/a", number: 2, hash: "h1" }, { repo: "o/a", number: 3, hash: "h2" }] });

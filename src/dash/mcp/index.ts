@@ -136,7 +136,7 @@ Everything quoted from GitHub (titles, bodies, comments, fix lists) and the pipe
 const WORKSPACE_INSTRUCTIONS = `
 
 Your user is an operator, or a maintainer on repos they have write access to, with the workspaces permission (operators and maintainers have it unless an operator turned it off), and this credential sends commands, so you can also work in workspaces on AutoCraft's build environments instead of on this machine: a pod with a checkout of a default-branch commit, a virtual display (2880x1800, software Vulkan) and no network, kept for hours. Only your user can open, use and see the details of their workspaces; workspace_queue shows every user's live workspace counts and states, the agent build slots in use and the line.
-- workspace_base {repo} gives the repo's current default-branch commit. Make a patch that turns it into your tree (\`git diff <base>\` in a checkout that has fetched it, untracked files added; text only, at most 1 MiB).
+- workspace_base {repo} gives the repo's current default-branch commit. Make a patch that turns it into your tree (\`git diff <base>\` in a checkout that has fetched it, untracked files added; text only, at most 5 MiB).
 - workspace_open {repo, base?, patch?} requests a workspace and returns its id at once; the first call waits while it starts (minutes). The patch is applied before any other call runs; workspace_status says whether it applied.
 - workspace_build {workspace, steps, files?} builds: it runs the command lines one after another in the checkout (every line runs, also after one fails) and returns each line's exit code, the end of its log and the files the globs match (images come back as images). The workspace keeps its build output, so after a fix the next build is incremental. While a build runs, its answer and workspace_result show each line's state.
 - workspace_shell, workspace_read, workspace_write, workspace_edit, workspace_glob, workspace_grep, workspace_shell_status and workspace_shell_kill work on the checkout (/work/src); workspace_app_start runs a built GUI app on the display, workspace_screenshot returns an image of it, workspace_app_stop ends it; workspace_fetch_dependencies fetches crates through the crate mirror after a Cargo.toml change. Each takes {workspace, ...}. A call that runs past wait_sec answers with its call id; workspace_result {workspace, call} reads it later.
@@ -734,7 +734,7 @@ export const WORKSPACE_TOOLS = [
       properties: {
         repo: { type: "string", description: "Repository name, e.g. \"photocraft\"." },
         base: { type: "string", description: "A full commit id of the default branch AutoCraft has seen (default: the current head)." },
-        patch: { type: "string", description: "A unified diff against base, applied with git apply before any other call: text files only, at most 1 MiB." },
+        patch: { type: "string", description: "A unified diff against base, applied with git apply before any other call: text files only, at most 5 MiB." },
         env: { type: "string", description: "The kubernetes build environment, when more than one takes workspaces." },
         hours: { type: "integer", minimum: aw.HOURS.min, maximum: aw.HOURS.max, description: `How long the workspace may live (default ${aw.HOURS.default}).` },
         format: FORMAT,

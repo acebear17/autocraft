@@ -5,8 +5,8 @@ import type { Db } from "../db/index.ts";
 import { itemId, type ItemKey, type ItemRow, type PodFacts, type RecheckKey, type Tries, type TriesKey, type Wait } from "./contract.ts";
 import { HARNESS_KINDS, type HealthLayer, type Task, type TaskKind } from "../task/contract.ts";
 import { loadItems } from "../data/mirror/index.ts";
-import { loadItemRow } from "../data/item/index.ts";
-import { liveTasksMany, triesAt } from "../data/task/index.ts";
+import { loadItemRows } from "../data/item/index.ts";
+import { liveTasksMany, triesAtMany } from "../data/task/index.ts";
 import { isSessionEnvProblem } from "../build/envs.ts";
 import { loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
 import { loadEnvs } from "../data/build/index.ts";
@@ -14,7 +14,7 @@ import { loadQuiet } from "../data/security/index.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { aheadFor, type AheadView } from "../runner/core-route.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
-import { itemRoutes, layerHealthyNow, liveOf, pausesOf, podsOf, sessionEnvironments, workspacePool } from "./facts.ts";
+import { itemRoutes, layerHealthyNow, liveOf, loadPool, pausesOf, podsOf } from "./facts.ts";
 import { runnerWait } from "./next.ts";
 import { redMainHead } from "./red-main.ts";
 
@@ -55,57 +55,109 @@ function itemOfRef(ref: string): ItemKey | null {
 
 const POOL_LAYERS: readonly HealthLayer[] = ["pod", "workspace"];
 
-/** The workspace pool as the facts read it, with the item's own held workspace. */
-async function podsFor(db: Db, item: ItemKey, nowMs: number): Promise<PodFacts> {
-  const envs = await sessionEnvironments(db, nowMs);
-  const pool = await workspacePool(db, envs, nowMs);
-  return podsOf(envs, { active: pool.active, holds: pool.holders.has(itemId(item)) });
+/**
+ * What the narrow re-checks of one wave read (readWaitState), for the woken items `keyed`: each read is made once, when the first
+ * item that needs it asks, for every item of the wave at once. The pool, the environments, the settings, the trips, the core health
+ * and the routing pass are the same for every item; the live tasks, mirror rows, core rows, tries and quiet marks are read for all
+ * the items in one statement each. A re-check that wakes K items thus reads what it reads for one.
+ */
+export function waitReads(db: Db, keyed: readonly { item: ItemKey; on: RecheckKey }[], at: string) {
+  const nowMs = Date.parse(at);
+  const items = [...new Map(keyed.map((x) => [itemId(x.item), x.item] as const)).values()];
+  const once = <T>(read: () => Promise<T>): (() => Promise<T>) => {
+    let p: Promise<T> | undefined;
+    return () => (p ??= read());
+  };
+  const others = [...new Map(keyed.flatMap((x) => {
+    const other = x.on.kind === "item" ? itemOfRef(x.on.ref) : null;
+    return other ? [[itemId(other), other] as const] : [];
+  })).values()];
+  const surge = items.filter((i) => keyed.some((x) => itemId(x.item) === itemId(i) && x.on.kind === "paused" && x.on.ref === "surge"));
+  const live = once(() => liveTasksMany(db, items));
+  const mirror = once(() => loadItems(db, items, "pr"));
+  const rows = once(() => loadItemRows(db, items));
+  const cfg = once(() => readConfig(db, ["pipeline_enabled"]));
+  const tracked = once(() => loadTrackedRepos(db, [...new Set(items.map((i) => i.repo))]));
+  const trips = once(() => loadTrips(db, { active: true }));
+  const health = once(() => loadCoreHealth(db));
+  const refs = once(() => loadItems(db, others, "ref"));
+  const text = once(() => loadItems(db, surge, "text"));
+  const insiders = once(() => loadInsiders(db));
+  // The tries of every item, from the mirror's heads and the core rows' tries starts, with the newest release of new code.
+  const tries = once(async () => {
+    const [m, r, h] = await Promise.all([mirror(), rows(), health()]);
+    return await triesAtMany(db, items.map((item) => {
+      const row = r.get(itemId(item));
+      return { item, head: row?.kind === "pr" ? m.get(itemId(item))?.head_oid ?? null : null, since: row?.triesSince ?? null };
+    }), h.releasedAt ?? null);
+  });
+  /** The pipeline switch, the item's repo switch and the active trips. */
+  const switches = async (item: ItemKey): Promise<Pick<Holds, "pipelineOn" | "repoOn" | "trips">> => {
+    const [c, t, tr] = await Promise.all([cfg(), tracked(), trips()]);
+    return { pipelineOn: c.pipelineEnabled, repoOn: t.get(item.repo)?.on ?? false, trips: new Set(tr.keys()) };
+  };
+  return {
+    pool: once(() => loadPool(db, nowMs)),
+    envs: once(() => loadEnvs(db, { enabled: true, nowMs })),
+    ahead: once(() => aheadFor(db, nowMs)),
+    quiet: once(() => loadQuiet(db, items.map(itemId))),
+    mirror, health, switches,
+    /** The holds next() checks before the pod and the runner, for the item (Holds). */
+    async holds(item: ItemKey): Promise<Holds> {
+      const id = itemId(item);
+      const [l, sw, rs] = await Promise.all([live(), switches(item), tries()]);
+      return { live: l.get(id) ?? [], ...sw, tries: rs.get(id) ?? {} };
+    },
+    /** The mirror row of `other`, an item a woken item waits on. */
+    async ref(other: ItemKey) {
+      return (await refs()).get(itemId(other));
+    },
+    /** Whether the item's author is outside (src/data/intake isOutsideAuthor). */
+    async outside(item: ItemKey): Promise<boolean> {
+      const [t, ins] = await Promise.all([text(), insiders()]);
+      const author = t.get(itemId(item));
+      return !!author && isOutsideAuthor(author, ins);
+    },
+  };
 }
 
-/** The holds next() checks before the pod and the runner, for the item (Holds); `core` when the caller has read the core health. */
-async function readHolds(db: Db, item: ItemKey, nowMs: number, core?: Awaited<ReturnType<typeof loadCoreHealth>>): Promise<Holds> {
-  const id = itemId(item);
-  const [live, mirror, row, cfg, tracked, trips, health] = await Promise.all([
-    liveTasksMany(db, [item]), loadItems(db, [item], "pr"), loadItemRow(db, item), readConfig(db, ["pipeline_enabled"]), loadTrackedRepos(db, [item.repo]),
-    loadTrips(db, { active: true }), core ?? loadCoreHealth(db),
-  ]);
-  const tries = await triesAt(db, item, row?.kind === "pr" ? mirror.get(id)?.head_oid ?? null : null, row?.triesSince ?? null, health.releasedAt ?? null);
-  return { live: live.get(id) ?? [], pipelineOn: cfg.pipelineEnabled, repoOn: tracked.get(item.repo)?.on ?? false, trips: new Set(trips.keys()), tries };
+/** What one wave of re-checks woken by their keys reads (waitReads). */
+export type WaitReads = ReturnType<typeof waitReads>;
+
+/** The workspace pool as the facts read it, with the item's own held workspace. */
+async function podsFor(reads: WaitReads, item: ItemKey): Promise<PodFacts> {
+  const { envs, pool } = await reads.pool();
+  return podsOf(envs, { active: pool.active, holds: pool.holders.has(itemId(item)) });
 }
 
 /**
  * Reads what `on`, the key that woke `item`, names (WaitState): a few statements, issued at once so they join the caller's
- * `db.together` wave. Null for a key whose wait always takes the full step (ci, github, author, backoff, a batch item, a build
- * pool, the harness layer).
+ * `db.together` wave; with `reads` (waitReads over the wave's items), what the wave's items share is read once for all of them.
+ * Null for a key whose wait always takes the full step (ci, github, author, backoff, a batch item, a build pool, the harness layer).
  */
-export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: string): Promise<WaitState | null> {
-  const nowMs = Date.parse(at);
+export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: string, reads: WaitReads = waitReads(db, [{ item, on }], at)): Promise<WaitState | null> {
   switch (on.kind) {
     case "item": {
       const other = itemOfRef(on.ref);
       if (!other) return null;
-      const row = (await loadItems(db, [other], "ref")).get(itemId(other));
+      const row = await reads.ref(other);
       return { kind: "item", state: row?.state ?? null };
     }
     case "pod": {
       if (on.ref !== `workspace:${item.repo}`) return null;
-      const [pods, holds] = await Promise.all([podsFor(db, item, nowMs), readHolds(db, item, nowMs)]);
+      const [pods, holds] = await Promise.all([podsFor(reads, item), reads.holds(item)]);
       return { kind: "pod", pods, ...holds };
     }
     case "runner": {
       const id = itemId(item);
-      const [holds, ahead, quiet, mirror, pods] = await Promise.all([
-        readHolds(db, item, nowMs), aheadFor(db, nowMs), loadQuiet(db, [id]), loadItems(db, [item], "pr"), podsFor(db, item, nowMs),
-      ]);
-      return { kind: "runner", ahead, quiet: quiet.size > 0, redBranch: !!redMainHead(mirror.get(id)?.head_ref ?? ""), pods, ...holds };
+      const [holds, ahead, quiet, mirror, pods] = await Promise.all([reads.holds(item), reads.ahead(), reads.quiet(), reads.mirror(), podsFor(reads, item)]);
+      return { kind: "runner", ahead, quiet: quiet.has(id), redBranch: !!redMainHead(mirror.get(id)?.head_ref ?? ""), pods, ...holds };
     }
     case "infra": {
       const layer = on.ref;
       if (layer === "harness") return null;
-      const core = await loadCoreHealth(db);
-      const [healthy, envs, holds] = await Promise.all([
-        layerHealthyNow(layer, db), POOL_LAYERS.includes(layer) ? loadEnvs(db, { enabled: true, nowMs }) : Promise.resolve(null), readHolds(db, item, nowMs, core),
-      ]);
+      const core = await reads.health();
+      const [healthy, envs, holds] = await Promise.all([layerHealthyNow(layer, db), POOL_LAYERS.includes(layer) ? reads.envs() : Promise.resolve(null), reads.holds(item)]);
       const { volumes, misconfigured } = envs ? podsOf(envs) : { volumes: undefined, misconfigured: undefined };
       return {
         kind: "infra", healthy, checked: core.layers[layer] !== undefined, releasedAt: core.releasedAt ?? null,
@@ -116,15 +168,8 @@ export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: s
       const by = on.ref.startsWith("switch:") || on.ref === "surge" || on.ref.startsWith("breaker:");
       if (!by) return null;
       const surge = on.ref === "surge";
-      const [cfg, tracked, trips, mirror, text, insiders] = await Promise.all([
-        readConfig(db, ["pipeline_enabled"]), loadTrackedRepos(db, [item.repo]), loadTrips(db, { active: true }), loadItems(db, [item], "pr"),
-        surge ? loadItems(db, [item], "text") : Promise.resolve(null), surge ? loadInsiders(db) : Promise.resolve(null),
-      ]);
-      const author = text?.get(itemId(item));
-      return {
-        kind: "paused", pipelineOn: cfg.pipelineEnabled, repoOn: tracked.get(item.repo)?.on ?? false, trips: new Set(trips.keys()),
-        outside: insiders ? !!author && isOutsideAuthor(author, insiders) : null, redBranch: !!redMainHead(mirror.get(itemId(item))?.head_ref ?? ""),
-      };
+      const [sw, mirror, outside] = await Promise.all([reads.switches(item), reads.mirror(), surge ? reads.outside(item) : Promise.resolve(null)]);
+      return { kind: "paused", ...sw, outside, redBranch: !!redMainHead(mirror.get(itemId(item))?.head_ref ?? "") };
     }
     case "access":
       return { kind: "access" };

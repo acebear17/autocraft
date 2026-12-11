@@ -51,18 +51,70 @@ export async function loadLastCallOf(db: Db, workspaceId: number, callId: number
 
 /**
  * Batched insert returning ids, in row order: one statement per batch, after the insert locks of the workspaces' call streams,
- * so a workspace's calls commit in id order and the dashboard's live refresh (loadWorkspaceCalls `after`) skips none.
+ * so a workspace's calls commit in id order and the dashboard's live refresh (loadWorkspaceCalls `after`) skips none. On
+ * Postgres the locks and the inserts go out in one round trip with their BEGIN and COMMIT.
  */
 export async function addWorkspaceCalls(db: Db, rows: NewWorkspaceCall[]): Promise<number[]> {
   if (!rows.length) return [];
   const q = queryDb(db);
   const parts = kx.batches(rows);
-  return await atomically(db, parts.length + 1, async () => {
-    await db.lockStreams([...new Set(rows.map((r) => streamDomain("workspace_calls", r.workspace_id)))]);
+  const streams = [...new Set(rows.map((r) => streamDomain("workspace_calls", r.workspace_id)))];
+  if (db.dialect === "postgres") {
+    const k = q.k as any;
+    const locks = domainLocks(streams).map((l) => k.selectNoFrom(kx.advisoryXactLock(l).as("locked")));
+    const out = await retryRows(db, () => q.batch([...locks, ...parts.map((part) => q.k.insertInto("main.workspace_calls").values(part).returning("id"))], { rows: true }));
+    return out.slice(locks.length).flatMap((r) => r.rows.map((x) => Number((x as { id: unknown }).id)));
+  }
+  return await atomically(db, parts.length, async () => {
     const ids: number[] = [];
     for (const part of parts) ids.push(...(await q.all(q.k.insertInto("main.workspace_calls").values(part).returning("id"))).map((r) => Number(r.id)));
     return ids;
   });
+}
+
+/** A harness call's row as startWorkspaceCall adds it: running, with no result yet. */
+export type StartedCall = Pick<WorkspaceCallRow, "tool" | "args" | "created_at" | "started_at" | "deadline_at">;
+
+/**
+ * Adds a running harness call to workspace `workspaceId`: with `numbered` it takes the workspace's next `ws run` number for it,
+ * and with `touch` it stamps the workspace's last call at that time. Null when the workspace does not exist. On Postgres one
+ * round trip: the call stream's lock and one statement that moves the workspace's counter and inserts the row.
+ */
+export async function startWorkspaceCall(db: Db, workspaceId: number, row: StartedCall, o: { numbered: boolean; touch: string | null }): Promise<{ id: number; n: number | null } | null> {
+  const full: NewWorkspaceCall = { workspace_id: workspaceId, n: null, ...row, state: "running", result: null, finished_at: null, run_id: null };
+  const q = queryDb(db);
+  if (!o.numbered && o.touch === null) return { id: (await addWorkspaceCalls(db, [full]))[0]!, n: null };
+  const bump = (k: any) => k.updateTable("main.workspaces").set((eb: any) => ({ next_call: eb("next_call", "+", o.numbered ? 1 : 0), ...(o.touch !== null && { last_call_at: o.touch, updated_at: o.touch }) }))
+    .where("id", "=", workspaceId).returning("next_call");
+  if (db.dialect === "postgres") {
+    const k = q.k as any;
+    const lock = domainLocks([streamDomain("workspace_calls", workspaceId)])[0]!;
+    const insert = k.with("w", bump).insertInto("main.workspace_calls").columns(["workspace_id", "n", "tool", "args", "state", "result", "created_at", "started_at", "deadline_at", "finished_at", "run_id"])
+      .expression((eb: any) => eb.selectFrom("w").select([
+        eb.val(workspaceId).as("workspace_id"), o.numbered ? eb("w.next_call", "-", 1).as("n") : eb.val(null).as("n"), eb.val(row.tool).as("tool"), eb.val(row.args).as("args"),
+        kx.literal("running").as("state"), eb.val(null).as("result"), eb.val(row.created_at).as("created_at"), eb.val(row.started_at).as("started_at"), eb.val(row.deadline_at).as("deadline_at"),
+        eb.val(null).as("finished_at"), eb.val(null).as("run_id"),
+      ])).returning(["id", "n"]);
+    const [, out] = await retryRows(db, () => q.batch([k.selectNoFrom(kx.advisoryXactLock(lock).as("locked")), insert], { rows: true }));
+    const r = out!.rows[0] as { id: unknown; n: unknown } | undefined;
+    return r ? { id: Number(r.id), n: r.n === null ? null : Number(r.n) } : null;
+  }
+  return await atomically(db, 2, async () => {
+    const w = await q.get(bump(q.k)) as { next_call: number } | undefined;
+    if (!w) return null;
+    const n = o.numbered ? Number(w.next_call) - 1 : null;
+    const r = await q.get(q.k.insertInto("main.workspace_calls").values({ ...full, n }).returning("id"));
+    return { id: Number(r!.id), n };
+  });
+}
+
+/** Ends harness call `id` with `set` and, with `touch`, stamps its workspace's last call: one write, on Postgres one round trip. */
+export async function endWorkspaceCall(db: Db, id: number, set: Pick<WorkspaceCallRow, "state" | "result" | "finished_at">, touch: { workspaceId: number; at: string } | null): Promise<void> {
+  const q = queryDb(db);
+  await retryRows(db, () => q.batch([
+    q.k.updateTable("main.workspace_calls").set(set).where("id", "=", id),
+    ...(touch ? [q.k.updateTable("main.workspaces").set({ last_call_at: touch.at, updated_at: touch.at }).where("id", "=", touch.workspaceId)] : []),
+  ], { rows: true }));
 }
 
 /** The workspace whose tools call `callId` uses, as callWorkspaceId finds it, as a scalar subquery. */

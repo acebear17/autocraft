@@ -29,11 +29,10 @@ import { patchProblem } from "../worker/patch.ts";
 import { workspaceDiff } from "../task/diff.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "./kube-api.ts";
-import { MAX_PATCH_BYTES } from "./tasks.ts";
 import { forgetBuildPods } from "./workspace-build.ts";
 import { IDLE_PARK_MS } from "./workspace-launch.ts";
 import { CALL_CHANNEL, parseResult, REPLY_CHANNEL, settleImages } from "./workspace-relay.ts";
-import { isToolName, SESSION_IMAGES, TOOL_DEFINITIONS, TOOL_NAMES } from "./workspace-tool-specs.ts";
+import { isToolName, SESSION_IMAGES, STDIN_MAX_BYTES, TOOL_DEFINITIONS, TOOL_NAMES } from "./workspace-tool-specs.ts";
 import { SESSION_LIMITS, WorkspaceSession, type ToolImage, type WorkspaceToolResult } from "./workspace-tools.ts";
 import { capJson, createWorkspace, endWorkspace, getWorkspace, LIVE_STATES, type WorkspaceRow } from "./workspaces.ts";
 import { section } from "../loop-sections.ts";
@@ -95,7 +94,7 @@ export function parseOpen(repo: string, raw: Record<string, unknown>, by: string
     if (typeof raw.patch !== "string" || raw.patch.includes("\0")) throw new BuildError(400, "patch must be the text of a unified diff");
     patch = raw.patch.endsWith("\n") ? raw.patch : `${raw.patch}\n`;
     // Measured with the final newline: the setup passes the patch on the shell tool's stdin, which has the same cap.
-    if (Buffer.byteLength(patch) > MAX_PATCH_BYTES) throw new BuildError(400, "patch is larger than 1 MiB; open a workspace on a default-branch commit closer to your tree");
+    if (Buffer.byteLength(patch) > STDIN_MAX_BYTES) throw new BuildError(400, "patch is larger than 5 MiB; open a workspace on a default-branch commit closer to your tree");
     const problem = patchProblem(raw.patch);
     if (problem) throw new BuildError(400, `${problem} (binary files, symlinks and paths outside the tree cannot be sent; write them in the workspace instead)`);
   }

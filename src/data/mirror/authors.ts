@@ -4,8 +4,6 @@ import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import type { AuthorHistory, AuthorPermissionRow, AuthorPermissionSave } from "./types.ts";
 
-const stateSum = (eb: kx.AnyEb, state: string) => eb.fn.sum<number>(eb.case().when("state", "=", state).then(eb.lit(1)).else(eb.lit(0)).end());
-
 /** Bound GitHub account id per login. */
 export async function loadAuthorIds(db: Db, logins: string[] | "all"): Promise<Map<string, number>> {
   const out = new Map<string, number>();
@@ -100,23 +98,31 @@ export async function saveAuthorPermissions(db: Db, rows: AuthorPermissionSave[]
 
 /**
  * Merged, closed and open PR counts per login and account, over every repo; `logins` narrows who is listed, `repo` lists only
- * logins with a PR there (their counts still cover every repo) and shows that repo only. One statement.
+ * logins with a PR there (their counts still cover every repo) and shows that repo only. A PR AutoCraft merged on the automatic
+ * merge rule's approval alone (its `merges` row has path `rule`) counts in `ruleMerged`, not in `merged`: the rule takes up only
+ * whitelisted authors' PRs, so its own merges would otherwise raise the standing that let them in. One statement.
  */
 export async function loadAuthorHistory(db: Db, o: { logins?: string[]; repo?: string } = {}): Promise<AuthorHistory[]> {
   if (o.logins && !o.logins.length) return [];
   const q = queryDb(db);
-  const perRepo = q.k.selectFrom("items").select((eb) => ["author", "author_id", "repo", stateSum(eb, "MERGED").as("merged"), stateSum(eb, "CLOSED").as("closed"), stateSum(eb, "OPEN").as("open"), eb.fn.max<string | null>("merged_at").as("last_merge")])
-    .where("kind", "=", "pr").where("author", "is not", null)
-    .$if(!!o.logins, (b) => b.where(kx.inList(db, "author", o.logins!)))
-    .groupBy(["author", "author_id", "repo"]);
+  const byRule = q.k.selectFrom("merges").select(["repo", "number"]).distinct().where("outcome", "=", "merged").where("path", "=", "rule");
+  const perRepo = q.k.selectFrom("items as i").leftJoin(byRule.as("r"), (j) => j.onRef("r.repo", "=", "i.repo").onRef("r.number", "=", "i.number")).select((eb) => {
+    const sum = (state: string, rule?: boolean) => eb.fn.sum<number>(eb.case()
+      .when(rule === undefined ? eb("i.state", "=", state) : eb.and([eb("i.state", "=", state), eb("r.number", rule ? "is not" : "is", null)]))
+      .then(eb.lit(1)).else(eb.lit(0)).end());
+    return ["i.author", "i.author_id", "i.repo", sum("MERGED", false).as("merged"), sum("MERGED", true).as("rule_merged"), sum("CLOSED").as("closed"), sum("OPEN").as("open"), eb.fn.max<string | null>("i.merged_at").as("last_merge")];
+  })
+    .where("i.kind", "=", "pr").where("i.author", "is not", null)
+    .$if(!!o.logins, (b) => b.where(kx.inList(db, "i.author", o.logins!)))
+    .groupBy(["i.author", "i.author_id", "i.repo"]);
   const rows = await q.all(q.k.selectFrom(perRepo.as("t"))
-    .select((eb) => ["t.author as login", "t.author_id", eb.fn.sum<number>("t.merged").as("merged"), eb.fn.sum<number>("t.closed").as("closed"), eb.fn.sum<number>("t.open").as("open"),
+    .select((eb) => ["t.author as login", "t.author_id", eb.fn.sum<number>("t.merged").as("merged"), eb.fn.sum<number>("t.rule_merged").as("rule_merged"), eb.fn.sum<number>("t.closed").as("closed"), eb.fn.sum<number>("t.open").as("open"),
       eb.fn.max<string | null>("t.last_merge").as("last_merge"),
       kx.groupConcat(db, o.repo ? eb.case().when("t.repo", "=", o.repo).then(eb.ref("t.repo")).end() : eb.ref("t.repo"), ",", "t.repo").as("repos")])
     .groupBy(["t.author", "t.author_id"])
     .$if(!!o.repo, (b) => b.having((eb) => eb.fn.sum(eb.case().when("t.repo", "=", o.repo!).then(eb.lit(1)).else(eb.lit(0)).end()), ">", 0))
     .orderBy("t.author").orderBy("t.author_id", (x) => x.asc().nullsFirst()));
-  return rows.map((r) => ({ login: r.login!, author_id: r.author_id === null ? null : Number(r.author_id), merged: Number(r.merged), closed: Number(r.closed), open: Number(r.open), lastMerge: r.last_merge, repos: r.repos ? String(r.repos).split(",") : [] }));
+  return rows.map((r) => ({ login: r.login!, author_id: r.author_id === null ? null : Number(r.author_id), merged: Number(r.merged), ruleMerged: Number(r.rule_merged), closed: Number(r.closed), open: Number(r.open), lastMerge: r.last_merge, repos: r.repos ? String(r.repos).split(",") : [] }));
 }
 
 /** Merged PRs by the GitHub account `authorId` in repos of `owner` (case-insensitive). One statement. */

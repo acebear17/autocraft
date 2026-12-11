@@ -181,6 +181,56 @@ test("after a fix and an accepted author push, the question no longer recommends
   assert.notEqual(n.ask.text, rec.text);
 });
 
+test("loadFacts populates ci.tests from parsed head logs and keeps check:<name> when a check named no test (#1562)", async () => {
+  const { installFactsDeps, loadFacts } = await import("../src/item/facts.ts");
+  const { savePrHeadFailures } = await import("../src/data/merge/index.ts");
+  const { T0, T1, world } = await import("./world-db.ts");
+  const w = await (await world()).repo();
+  const head = "1562".padEnd(40, "a");
+  try {
+    installFactsDeps({ sensitive: async () => [] });
+    await w.pr(1, { head, ci: "failure" });
+    await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = 1").run();
+    await w.db.prepare("UPDATE pr_checks SET checks = ? WHERE repo = 'app' AND number = 1").run(
+      JSON.stringify([
+        { name: "AutoCraft CI", state: "failure", conclusion: "failure" },
+        { name: "lint", state: "failure", conclusion: "failure" },
+      ]),
+    );
+    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, accepted_head, updated_at)
+      VALUES ('app', 1, 'pr', 'working', 'merge', 'op', ?, 'github', ?, ?)`).run(T0, head, T0);
+    await savePrHeadFailures(w.db, {
+      repo: "app",
+      headSha: head,
+      state: "read",
+      keys: {
+        "AutoCraft CI": { steps: [{ step: "test", keys: ["test suite::alpha"], targets: [], crash: false }], tests: ["suite::alpha"], summary: ["suite::alpha"], bad: null, runId: null },
+        lint: { steps: [{ step: "lint", keys: [], targets: [], crash: false }], tests: [], summary: null, bad: null, runId: 10 },
+      },
+      reason: null,
+      readAt: T0,
+    });
+    const f = await loadFacts(w.db, { repo: "app", number: 1 }, T1);
+    assert.ok(f && f.kind === "pr");
+    assert.deepEqual(f.ci.tests, [
+      { id: "suite::alpha", check: "AutoCraft CI" },
+      { id: "check:lint", check: "lint" },
+    ]);
+    const ready = { first: "op", ready: true };
+    const n = next({
+      ...f,
+      runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready },
+      pods: { workspace: true, build: true },
+      review: { ...f.review, fullCovered: true, finalCovered: true },
+    });
+    assert.ok(n.type === "start-task" && n.task.kind === "ci-fix", JSON.stringify(n));
+    assert.deepEqual(n.task.trigger.failingTests, ["suite::alpha", "check:lint"]);
+  } finally {
+    installFactsDeps({});
+    w.close();
+  }
+});
+
 test("a push do that answered the review's recommendation owes a fix-check, and counts as made once it is checked", () => {
   const goalReview = row({ goal: "review", fullReview: false, approved: null, acceptedHead: "b" });
   const full = task(1, { result: { summary: "", recommendation: { text: "Fix 1 and 3, then merge.", commands: [{ word: "fix", parts: [1, 3] }, { word: "merge", fullReview: false }] } } });

@@ -8,6 +8,7 @@ import { after, before, describe, test } from "node:test";
 import type { RunnersReply } from "../web/src/api/types.ts";
 import { addLogin, setWorkspaces } from "../src/access.ts";
 import { splitRunnerTokens } from "../src/db.ts";
+import { STDIN_MAX_BYTES } from "../src/build/workspace-tool-specs.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
@@ -146,10 +147,10 @@ describe("over HTTP", async () => {
     assert.match(String((noAgent.body.error as { message: string }).message), /tick Agent access/);
   });
 
-  test("with the workspaces permission, which a maintainer has by default, a tool call of a credential that sends commands may carry a patch of up to 1 MiB, past the dashboard's usual body cap", async () => {
+  test("with the workspaces permission, which a maintainer has by default, a tool call of a credential that sends commands may carry a patch at the workspace limit that JSON escaping doubles, past the dashboard's usual body cap", async () => {
     const commands = (await createToken(db, "maint", "patcher", { canAnswer: true })).token;
     const large = (token: string) => post("/mcp", { jsonrpc: "2.0", id: 1, method: "ping", params: { pad: "x".repeat(100 * 1024) } }, token);
-    const open = async () => await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "workspace_open", arguments: { repo: "app", patch: "+".repeat(900 * 1024) } } }, commands);
+    const open = async () => await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "workspace_open", arguments: { repo: "app", patch: "\t".repeat(STDIN_MAX_BYTES - 1) } } }, commands);
     // Turned off, the usual cap holds; turned back on, a credential made before reaches the tool.
     await setWorkspaces(db, "cli", "maint", false);
     assert.equal((await large(commands)).status, 413, "turned off");

@@ -48,7 +48,7 @@ import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.
 import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, olderVersion, settingsOf, WORKSPACE_HELPER, type RemoteView } from "./view.ts";
 import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
-import { outsideJob } from "../runner/job-scope.ts";
+import { currentScope, outsideJob } from "../runner/job-scope.ts";
 
 export { judges, olderVersion, roleFits, runnerTakes, WORKSPACE_HELPER };
 export type { Cand };
@@ -163,6 +163,19 @@ export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()
   const id = await runners.enqueueCall(db, { ...call, job: { jobId: s.jobId, step: s.step, stage: s.stage, cls: q.cls, repo: q.repo }, ...(repos && { repos }) }, nowMs);
   unitCalled();
   return id;
+}
+
+/**
+ * enqueueCall for a call bound to a Task Runner login in a session's workspace (runners.enqueueBoundCall): queued, bound to the
+ * workspace and noted on task run `runId` in one write, under the job's calls domain and `locks`; refused, queuing nothing, while
+ * the run's task does not run, the workspace is not live or another call holds it.
+ */
+export async function enqueueBoundCall(db: Db, c: Omit<NewCall, "level">, o: { runId: number; locks: readonly string[]; liveStates: readonly string[] }, nowMs: number = Date.now()): ReturnType<typeof runners.enqueueBoundCall> {
+  const s = stepOf(c.promptId), q = callQueue(c.promptId);
+  const { dataRepos: _, ...call } = c;
+  const r = await runners.enqueueBoundCall(db, { ...call, job: { jobId: s.jobId, step: s.step, stage: s.stage, cls: q.cls, repo: q.repo } }, { ...o, locks: [runners.jobCallsDomain(s.jobId), ...o.locks] }, nowMs);
+  if ("id" in r) unitCalled();
+  return r;
 }
 
 /**
@@ -1057,7 +1070,8 @@ export type Outcome =
  * serves every queued tool call of the workspace, also one its listening server may take on its wake: the call's first read, the
  * read after its server starts to listen (a wake sent before that reached nobody), and after a failed serve.
  */
-type Held = { workspaceId: number | null; tools?: () => boolean; parks?: boolean; missed?: boolean };
+/** `keepsReply`: a done call's reply is left for its awaiter, which takes it in a write of its own (AwaitOptions.keepReply). */
+type Held = { workspaceId: number | null; tools?: () => boolean; parks?: boolean; missed?: boolean; keepsReply?: boolean };
 
 /**
  * A tool call queued this long ago that the workspace's listening server has not taken: its wake was lost, so the call's next read
@@ -1125,12 +1139,13 @@ class CallPoller {
       h.workspaceId = o.workspaceId ?? h.workspaceId;
       h.tools = o.tools ?? h.tools;
       h.parks = o.parks ?? h.parks;
+      h.keepsReply = o.keepsReply ?? h.keepsReply;
       return;
     }
     const off = onWake(this.#db, [wakeKey.call(id)], () => this.wake(id));
     // Subscribed before its first read: a call on its wakes now misses none, and is read at its first wait.
     const on = wakeListening(this.#db) && (o.tools?.() ?? true);
-    this.#held.set(id, { n: 1, workspaceId: o.workspaceId ?? null, ...(o.tools && { tools: o.tools }), ...(o.parks && { parks: true }), missed: true, off, on });
+    this.#held.set(id, { n: 1, workspaceId: o.workspaceId ?? null, ...(o.tools && { tools: o.tools }), ...(o.parks && { parks: true }), ...(o.keepsReply && { keepsReply: true }), missed: true, off, on });
   }
   /** A tool call of call `id`'s workspace its server missed (a failed serve): the call's next read, at once, serves it. */
   missed(id: number): void {
@@ -1186,13 +1201,30 @@ class CallPoller {
 
   /**
    * The next poll of call `id`: the first at once, later ones at its next read (see CallPoller), which comes by `by` at the latest
-   * when the caller's wait limit (maxWaitMs, a follow-up's stick) falls due then.
+   * when the caller's wait limit (maxWaitMs, a follow-up's stick) falls due then. A job's wait throws its JobEndedError as soon as
+   * the job is cut (killed, abandoned): the poller's reads are no job's, and a call read on its wakes may not be read again for
+   * minutes, so the cut job would otherwise run on until then.
    */
   next(id: number, by: number = Infinity): Promise<Polled> {
+    const signal = currentScope()?.signal;
+    if (signal?.aborted) return Promise.reject(signal.reason as Error);
     return new Promise((resolve, reject) => {
+      const onAbort = (): void => {
+        const list = this.#waiting.get(id);
+        const rest = list?.filter((w) => w !== waiter) ?? [];
+        if (rest.length) this.#waiting.set(id, rest);
+        else this.#waiting.delete(id);
+        reject(signal!.reason as Error);
+      };
+      const waiter = {
+        resolve: (p: Polled) => { signal?.removeEventListener("abort", onAbort); resolve(p); },
+        reject: (e: unknown) => { signal?.removeEventListener("abort", onAbort); reject(e); },
+        by,
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       const list = this.#waiting.get(id);
-      if (list) list.push({ resolve, reject, by });
-      else this.#waiting.set(id, [{ resolve, reject, by }]);
+      if (list) list.push(waiter);
+      else this.#waiting.set(id, [waiter]);
       this.#schedule();
     });
   }
@@ -1303,9 +1335,15 @@ class CallPoller {
     }
   }
 
-  /** Answers the waiters of `ids`; the reply of a done call is taken (runners.takeReplies) before it is handed out. */
+  /**
+   * Answers the waiters of `ids`; the reply of a done call is taken (runners.takeReplies) before it is handed out, unless its
+   * awaiter takes it itself (keepsReply), and a failed call's end is marked read.
+   */
   async #hand(batch: ReadonlyMap<number, { reject: (e: unknown) => void }[]>, ids: number[], polls: ReadonlyMap<number, runners.CallPoll>, now: number, resolve: (id: number, p: runners.CallPoll) => void): Promise<void> {
-    const taken = ids.filter((id) => { const c = polls.get(id)!.call; return (c?.state === "done" || c?.state === "failed") && c.consumedAt === null; });
+    const taken = ids.filter((id) => {
+      const c = polls.get(id)!.call;
+      return ((c?.state === "done" && !this.#held.get(id)?.keepsReply) || c?.state === "failed") && c.consumedAt === null;
+    });
     for (const id of ids) if (!taken.includes(id)) resolve(id, polls.get(id)!);
     try {
       await runners.takeReplies(this.#db, taken, now);
@@ -1327,9 +1365,10 @@ const pollerOf = (db: Db): CallPoller => {
  * Waits for the call's result. The process's poller reads every waiting call together, on the call's wakes with a bounded
  * fallback while wakes reach the process and every allocation.pollMs while they do not (CallPoller), and ends a lost lease. A queued call is withdrawn when the job is cancelled or the pipeline is switched off (the halt is
  * thrown), after `maxWaitMs` in the queue (WaitLimitError; a GivenBackError when its bound runner stayed full at every look of the wait, parks included), and, for a follow-up, after STICKY_MS while its session's helper
- * runs no live lease and reported no status lately, else after STICKY_CAP_MS unless `stickyCap` is false; such a follow-up, and
- * one a claim withdrew because its helper no longer holds the session (SESSION_FALLBACK_PREFIX), comes back `unclaimed` with
- * why. A call the dashboard withdrew because no Task Runner could take it
+ * runs no live lease and reported no status lately, else after STICKY_CAP_MS unless `stickyCap` is false, and at once while another
+ * call of that helper runs in the slot that holds the session (CallPoll.parentSlotBusy: only that slot's claims offer the session,
+ * and its call may run past any wait limit); such a follow-up, and one a claim withdrew because its helper no longer holds the
+ * session (SESSION_FALLBACK_PREFIX), comes back `unclaimed` with why. A call the dashboard withdrew because no Task Runner could take it
  * (takers.ts) throws a NoTakerError and counts as a skipped item (skipItem), so the planner runs the step again. A call withdrawn
  * because of its item (runners.ITEM_WITHDRAWN_PREFIX: merged or closed, its work ended, or taken over by a person's workflow) throws an
  * ItemWithdrawnError: the item is skipped without a failure, and nothing plans it again on that account. While the
@@ -1340,7 +1379,7 @@ const pollerOf = (db: Db): CallPoller => {
 export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Promise<Outcome> {
   const ws = (await toolHostMode(db)) === "pool" ? null : await WorkspaceServer.open(db, id, opts.workspace);
   const poller = pollerOf(db);
-  poller.hold(id, { workspaceId: ws?.workspaceId ?? null, ...(ws && { tools: () => ws.listening() }), ...(!ws && opts.park && { parks: true }) });
+  poller.hold(id, { workspaceId: ws?.workspaceId ?? null, ...(ws && { tools: () => ws.listening() }), ...(!ws && opts.park && { parks: true }), ...(opts.keepReply && { keepsReply: true }) });
   // A tool call whose serve on its wake failed is served at the call's next read, which comes at once.
   if (ws) ws.onMissed = () => poller.missed(id);
   try {
@@ -1368,9 +1407,15 @@ type AwaitOptions = {
   };
   /**
    * False: a follow-up waits for its session's connected helper as long as `maxWaitMs` and `giveBack` let any call, with no
-   * STICKY_CAP_MS (an item session's turn, whose fallback is bound to the same runner and would wait as long). Default true.
+   * STICKY_CAP_MS (an item session's turn, whose fallback is bound to the same runner and would wait as long), unless the
+   * session's slot runs another call. Default true.
    */
   stickyCap?: boolean;
+  /**
+   * A done call's reply is not taken by the wait: the caller takes it (runners.takeRepliesQuery) in the write that records what
+   * the reply ended, so a stop between the two leaves the reply for the resumed run to adopt.
+   */
+  keepReply?: boolean;
   /**
    * Asked on each poll while the call is queued, after the checks above, with the time the next of them that a wait alone can make
    * due falls due (the follow-up's stick, `maxWaitMs`; Infinity for none), and with `leased` on each poll while a Task Runner runs
@@ -1451,8 +1496,9 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
       }
       if (queued) {
         const waited = nowMs - (queued.queuedSince ?? queued.since);
-        if (queued.parentId !== null && ((opts.stickyCap !== false && waited >= STICKY_CAP_MS) || (waited >= STICKY_MS && !poll.parentLive))) {
-          const why = poll.parentLive ? `the Task Runner holding the session did not take the follow-up in ${Math.round(STICKY_CAP_MS / 60_000)} min` : "the Task Runner holding the session is not connected";
+        if (queued.parentId !== null && (poll.parentSlotBusy || (opts.stickyCap !== false && waited >= STICKY_CAP_MS) || (waited >= STICKY_MS && !poll.parentLive))) {
+          const why = poll.parentSlotBusy ? "the Task Runner slot holding the session is running another call"
+            : poll.parentLive ? `the Task Runner holding the session did not take the follow-up in ${Math.round(STICKY_CAP_MS / 60_000)} min` : "the Task Runner holding the session is not connected";
           if (await withdrawCall(db, id, `${runners.SESSION_FALLBACK_PREFIX}${why}`, ["queued"])) return { state: "unclaimed", why };
           continue;
         }

@@ -33,6 +33,8 @@ interface Page {
   label: string;
   icon?: Icon;
   also?: string[];
+  /** Further permission for the rail entry only; the route's own permission still decides who can open the page. */
+  rail?: Permission;
 }
 
 const MAIN: Page[] = [
@@ -52,7 +54,8 @@ const REFERENCE: Page[] = [
   { to: "/audit", label: tk("Audit log") },
 ];
 const ADMIN: Page[] = [
-  { to: "/admin/users", label: tk("Users and access"), also: ["/contributors"] },
+  { to: "/admin/users", label: tk("Users and access") },
+  { to: "/contributors", label: tk("Contributors"), rail: "operator" },
   { to: "/repos", label: tk("Repos") },
   { to: "/admin/health", label: tk("Health") },
   { to: "/admin/settings", label: tk("Instance settings"), also: ["/pipeline"] },
@@ -76,7 +79,7 @@ function routeOf(p: Page, routes: RouteDef[]): RouteDef | undefined {
 function useRail(user: User, routes: RouteDef[]) {
   const opens = (p: Page) => {
     const r = routeOf(p, routes);
-    return !!r && (!r.permission || can(user, r.permission));
+    return !!r && (!r.permission || can(user, r.permission)) && (!p.rail || can(user, p.rail));
   };
   const staff = user.role !== "viewer";
   return {

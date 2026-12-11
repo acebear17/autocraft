@@ -632,7 +632,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   type WriteSettings = { classes: ReadonlySet<DomainClass>; mode: WriteMode; gate: boolean };
   let writeSetting: (WriteSettings & { at: number; generation: number }) | undefined;
   const writeSettings = async (read: (q: K.CompiledQuery) => Promise<K.QueryResult<unknown>>): Promise<WriteSettings> => {
-    const now = performance.now();
+    const now = Date.now();
     const generation = domainSettingGeneration();
     if (writeSetting && writeSetting.generation === generation && now - writeSetting.at < DOMAINS_TTL_MS) return writeSetting;
     const gateSelect = `SELECT '' AS key, to_regclass(${quoteLiteral(WRITE_GATE)})::text AS value`;

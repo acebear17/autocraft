@@ -69,14 +69,18 @@ export type PollRow = {
   /** A failed call its helper stopped at a progress limit: JSON {limit, lastText} (remote_calls.stop). */
   stop: string | null;
 };
-/** `parentLive`: for a queued follow-up, the helper that ran its parent holds a lease that heartbeats or reported its status lately (STATUS_FRESH_MS). */
 /**
  * The waits' fields of a queued call; `repos` are the repos of its items and its own repo, as in QueuedCall; `roomSeenAt`: when a
  * give-back check first found its bound login able to take it or not full (`room_seen_at`), else null; `refusedToken`: the runner
  * token whose model declined the call (`refused_token`), else null.
  */
 export type QueuedWait = { parentId: number | null; queuedMs: number; queuedSince: number | null; since: number; promptId: string; tier: Tier; repos: string[]; roomSeenAt: number | null; refusedToken: number | null };
-export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since: number }; lost: boolean; gone: boolean; parentLive: boolean; queued: QueuedWait | null };
+/**
+ * `parentLive`: for a queued follow-up, the helper that ran its parent holds a lease that heartbeats or reported its status lately
+ * (STATUS_FRESH_MS). `parentSlotBusy`: for a queued follow-up, another lease of that helper runs in the path root its parent ran in
+ * (a macOS slot, whose claims alone offer the session), so the follow-up waits for that lease to end.
+ */
+export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since: number }; lost: boolean; gone: boolean; parentLive: boolean; parentSlotBusy: boolean; queued: QueuedWait | null };
 
 export type UserSettings = {
   reserve: Reserve; repos: string[]; interactiveSlots: number | null; manualOnly: boolean;

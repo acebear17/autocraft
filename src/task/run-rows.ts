@@ -78,6 +78,10 @@ export class RunRows {
   #envsStale = false;
   #history: History | null = null;
   #once: Once = { calls: new Map(), origins: new Map(), bound: new Map(), repos: new Map(), items: new Map(), workspaces: new Map() };
+  /** The calls the last wake read, not taken by their readers. */
+  #woken = new Map<number, CallSummary | null>();
+  /** The calls of the run's passes record the last wake read: dropped after a wait (dropSlow), in which they may have ended. */
+  #passCalls: readonly number[] = [];
 
   constructor(db: Db, taskId: number, runId: number | null = null) {
     this.#db = db;
@@ -89,7 +93,7 @@ export class RunRows {
    * One look: the counters, and the rows whose counter moved (all of them at the first look, and for a workspace not read yet).
    * After a wake every look reads the environments at their counter too; `slow` also the repo and item.
    */
-  async #look(workspaceId: number | null, o: { wake?: { item: ItemKey; callIds: readonly number[]; try?: number; records?: boolean }; slow?: boolean; earlierOf?: number } = {}): Promise<void> {
+  async #look(workspaceId: number | null, o: { wake?: { item: ItemKey; callIds: readonly number[]; try?: number; records?: boolean; passCalls?: boolean }; slow?: boolean; earlierOf?: number } = {}): Promise<void> {
     if (workspaceId !== null && workspaceId !== this.#workspaceId) {
       this.#workspaceId = workspaceId;
       this.#workspace = undefined;
@@ -141,10 +145,12 @@ export class RunRows {
       const earlier = new Map((r.sessions ?? []).filter((x) => x.state === "live").map((x) => [x.id, r.earlier!.get(x.id) ?? []]));
       this.#history = { runs: r.runs, tries: r.tries, earlier, records: r.records ?? null };
     }
+    this.#woken = new Map([...wake.callIds, ...(r.passCalls ?? [])].map((id) => [id, r.calls?.get(id) ?? null]));
+    this.#passCalls = r.passCalls ?? [];
     this.#once = {
       ...this.#once,
       sessions: r.sessions ?? [], ...(r.pass !== undefined && { pass: r.pass }),
-      calls: new Map(wake.callIds.map((id) => [id, r.calls?.get(id) ?? null])), origins: new Map(wake.callIds.map((id) => [id, r.origins?.get(id) ?? null])),
+      calls: new Map([...wake.callIds, ...(r.passCalls ?? [])].map((id) => [id, r.calls?.get(id) ?? null])), origins: new Map([...wake.callIds, ...(r.passCalls ?? [])].map((id) => [id, r.origins?.get(id) ?? null])),
       bound: new Map(this.#workspaceId !== null && r.bound ? [[this.#workspaceId, r.bound]] : []),
       workspaces: new Map(this.#workspaceId !== null && this.#workspace !== undefined ? [[this.#workspaceId, this.#workspace]] : []),
     };
@@ -153,11 +159,14 @@ export class RunRows {
   /**
    * The wake's look, before the run goes on from where its job left it: the run's call `callId` and workspace `workspaceId` as they
    * are now, with the parts RunRowsWake names. With `try`, the run's history too (`records`: with the earlier runs' records).
+   * `passes`: a kind with passes, whose record's calls the wake reads too, so its passes take back their calls without a read each.
    */
-  async wake(o: { item: ItemKey; callId: string | null; workspaceId: string | null; try?: number; records?: boolean }): Promise<void> {
+  async wake(o: { item: ItemKey; callId: string | null; workspaceId: string | null; try?: number; records?: boolean; passes?: boolean }): Promise<void> {
     const id = o.callId === null ? NaN : Number(o.callId);
     const ws = o.workspaceId === null ? NaN : Number(o.workspaceId);
-    await this.#look(Number.isSafeInteger(ws) ? ws : null, { wake: { item: o.item, callIds: Number.isSafeInteger(id) ? [id] : [], ...(o.try !== undefined && { try: o.try, records: o.records === true }) } });
+    await this.#look(Number.isSafeInteger(ws) ? ws : null, {
+      wake: { item: o.item, callIds: Number.isSafeInteger(id) ? [id] : [], ...(o.try !== undefined && { try: o.try, records: o.records === true }), ...(o.passes && { passCalls: true }) },
+    });
   }
 
   /**
@@ -215,6 +224,11 @@ export class RunRows {
     return take(this.#once.calls, id);
   }
 
+  /** Call `id` as the last wake read it (null: gone), whether or not a reader took it; undefined when the wake did not read it. */
+  wokenCall(id: number): CallSummary | null | undefined {
+    return this.#woken.get(id);
+  }
+
   /**
    * The session call `id` continues and the prompt it was queued with, as the wake read them (null: gone); undefined when the wake
    * did not read it. Not taken: both are fixed when the call is queued.
@@ -258,6 +272,10 @@ export class RunRows {
     this.#envsStale = true;
     this.#once.repos.clear();
     this.#once.items.clear();
+    for (const id of this.#passCalls) {
+      this.#woken.delete(id);
+      this.#once.calls.delete(id);
+    }
   }
 
   /** The task's runs, oldest first, as the wake read them and the run changed them since; undefined with no history read. */
