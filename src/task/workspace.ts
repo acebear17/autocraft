@@ -291,7 +291,7 @@ async function readyRow(e: WorkspaceEnv, id: number, o: { park?: boolean } = {})
     if (w.state === "parked" && !await resumeWorkspace(e.db, id, now())) return { lost: `workspace ${id} is parked and could not be resumed${w.error ? `: ${w.error}` : ""}` };
     if (!LIVE_STATES.includes(w.state as WorkspaceStateName)) return { lost: `workspace ${id} is ${w.state}${w.error ? `: ${w.error}` : ""}` };
     if (now() > until) return { lost: `workspace ${id} was not ready within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})` };
-    await park?.(Math.min(until, now() + PARK_RECHECK_MS));
+    if (w.state !== "parked") await park?.(Math.min(until, now() + PARK_RECHECK_MS));
     await sleep(e.pollMs ?? 3000);
   }
 }

@@ -33,11 +33,11 @@ import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead 
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem, workspaceSlotsOf } from "../build/envs.ts";
-import { idleReady, jobKeepsWorkspace, resumePending } from "../build/workspace-idle.ts";
-import { itemSessionOf, RESUME_TRIES } from "../build/workspaces.ts";
+import { countEnvSlots, jobKeepsWorkspace, resumePending } from "../build/workspace-idle.ts";
+import { itemSessionOf, RESUME_TRIES, resumeWanted } from "../build/workspaces.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import type { JobRow } from "../data/jobs/types.ts";
-import { promisedSlots, sessionEnvs, unplacedRuns } from "../build/slot-promises.ts";
+import { sessionEnvs } from "../build/slot-promises.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksFrom, optionalChecksOf } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
@@ -1319,15 +1319,16 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
 }
 
 /**
- * The parked workspaces among `parked` that the launcher brings back by itself (src/build/workspace-idle.ts resumePending): a bound
- * call queued or leased and resumes left, less an item session's whose call is only queued while workspace_wait_park holds it
- * (the setting on, and the pool has requests waiting: a requested row among `requested`, or items waiting for a slot). Such a
- * row takes a slot at the launcher's next pass, so the claim counts it. A row the launcher ends before it gets that far is left
+ * The parked workspaces among `parked` that hold a slot at the claim: those whose resume was held back by a full pool
+ * (`resume_wanted_at` within `RESUME_WANTED_MS`, src/build/workspaces.ts resumeWanted) and those the launcher brings back by
+ * itself (src/build/workspace-idle.ts resumePending): a bound call queued or leased and resumes left, less an item session's
+ * whose call is only queued while workspace_wait_park holds it (the setting on, and the pool has requests waiting: a requested
+ * row among `requested`, a held resume, or items waiting for a slot). A row the launcher ends before it gets that far is left
  * out: an item session's whose session is not among `sessionIds` (the live ones), and a review's whose job no longer keeps it
  * (jobKeepsWorkspace). Nothing is read when no parked row has resumes left; the bound calls (2 statements and the calls' states,
- * for every row with resumes left), the review jobs (one), the setting and the waiters only for a held candidate.
+ * for every row with resumes left and no live held resume), the review jobs (one), the setting and the waiters only for a held candidate.
  */
-async function resumingParked(db: Db, parked: readonly WorkspaceRow[], requested: boolean, sessionIds: ReadonlySet<number>): Promise<WorkspaceRow[]> {
+async function resumingParked(db: Db, parked: readonly WorkspaceRow[], requested: boolean, sessionIds: ReadonlySet<number>, nowMs: number): Promise<WorkspaceRow[]> {
   const left = parked.filter((w) => {
     if (w.resume_tries >= RESUME_TRIES) return false;
     const session = itemSessionOf(w);
@@ -1340,14 +1341,17 @@ async function resumingParked(db: Db, parked: readonly WorkspaceRow[], requested
   const loaded = jobs.size ? await loadJobs(db, [...new Set(jobs.values())]) : new Map<number, JobRow>();
   const kept = left.filter((w) => !jobs.has(w.id) || jobKeepsWorkspace(loaded.get(jobs.get(w.id)!)));
   if (!kept.length) return [];
-  const live = await liveBoundCalls(db, kept);
+  const wanted = kept.filter((w) => resumeWanted(w, nowMs));
+  const rest = kept.filter((w) => !resumeWanted(w, nowMs));
+  if (!rest.length) return wanted;
+  const live = await liveBoundCalls(db, rest);
   const bound = (w: WorkspaceRow): "queued" | "leased" | null => {
     const calls = live.get(w.id);
     return !calls ? null : calls.some((c) => c.state === "leased") ? "leased" : "queued";
   };
-  const held = kept.some((w) => resumePending(w, bound(w), false) && !resumePending(w, bound(w), true));
-  const waitPark = held && (await readConfig(db, [SETTINGS.workspaceWaitPark.name])).workspaceWaitPark && (requested || await workspaceSlotWaiters(db) > 0);
-  return kept.filter((w) => resumePending(w, bound(w), waitPark));
+  const held = rest.some((w) => resumePending(w, bound(w), false) && !resumePending(w, bound(w), true));
+  const waitPark = held && (await readConfig(db, [SETTINGS.workspaceWaitPark.name])).workspaceWaitPark && (requested || wanted.length > 0 || await workspaceSlotWaiters(db) > 0);
+  return [...wanted, ...rest.filter((w) => resumePending(w, bound(w), waitPark))];
 }
 
 /**
@@ -1369,24 +1373,18 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
   // other claim waits for.
   const { workspaces, runs, sessions, runTasks } = read ? slotUseOf(read, env.id) : await loadSlotUse(db, env.id, POOL_STATES);
   const all = [...workspaces.values()].filter((w) => w.state !== "parked");
-  const resuming = await resumingParked(db, [...workspaces.values()].filter((w) => w.state === "parked"), all.some((w) => w.state === "requested"), new Set(sessions.map((s) => s.id)));
+  const resuming = await resumingParked(db, [...workspaces.values()].filter((w) => w.state === "parked"), all.some((w) => w.state === "requested"), new Set(sessions.map((s) => s.id)), nowMs);
   const readyAt = new Map<string, string>();
   for (const w of all) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
-  const unplaced = unplacedRuns(runs);
-  // Leaving idle ready workspaces out matters only once the count could reach the slots: below that, skip the idle check.
-  const idle = all.some((w) => w.state === "ready") && all.length + resuming.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
-  const rows = [...all.filter((w) => !idle.has(w.id)), ...resuming];
+  const { rows, active } = await countEnvSlots(db, env.id, slots, nowMs, all, {
+    extra: resuming,
+    session: { runs, sessions, runTasks },
+  });
   // The items whose live pushing session holds a ready workspace among the counted rows: their next task reuses it. An idle one
   // is not counted, so it gave its slot up: its item claims only while a slot is free, like any other.
-  const holders = (): Set<string> => {
-    const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
-    return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
-  };
-  const active = rows.length;
-  const held = { holders: holders(), readyAt };
-  if (active >= slots) return { active, ...held };
-  if (active + unplaced.length < slots) return { active: active + unplaced.length, ...held };
-  return { active: active + promisedSlots(rows, unplaced, sessions, runTasks), ...held };
+  const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
+  const holders = new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
+  return { active, holders, readyAt };
 }
 
 /**
