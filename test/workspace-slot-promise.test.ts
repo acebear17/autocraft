@@ -6,20 +6,23 @@ import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { writeSetting } from "../src/data/control/index.ts";
-import { endSessionRow, insertRun, insertSession, insertTask, moveTask, updateSession } from "../src/data/task/index.ts";
+import { endRun, endSessionRow, insertRun, insertSession, insertTask, moveTask, updateSession } from "../src/data/task/index.ts";
 import { createEnv } from "../src/build/envs.ts";
 import type { ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
+import { workspaceEnvSelector } from "../src/build/workspace-pods.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
-import { createWorkspace, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, moveWorkspace, RESUME_TRIES } from "../src/build/workspaces.ts";
+import { createWorkspace, endWorkspace, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, moveWorkspace, RESUME_TRIES, RESUME_WANTED_MS, resumeWorkspace } from "../src/build/workspaces.ts";
+import { YIELD_IDLE_MS } from "../src/build/workspace-idle.ts";
 import { workspaceSlotFree } from "../src/item/facts.ts";
 import { launchRecord, type LaunchRow } from "../src/sched/wait-line.ts";
 
 class FakeKube implements KubeApi {
+  pods = new Map<string, KPod>();
   async getNode() { return null; }
-  async listPods() { return []; }
+  async listPods() { return [...this.pods.values()]; }
   async createPod() {}
-  async deletePod() {}
+  async deletePod(_ns: string, name: string) { this.pods.delete(name); }
   async podLog() { return ""; }
   async listPvcs() { return []; }
   async createPvc() {}
@@ -41,9 +44,18 @@ async function setup(slots = 1) {
   await putRepos(db, { name: "open-app", visibility: "public" });
   await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, workspaceSlots: slots } }, "op");
   const state = new WorkspaceState();
-  const pass = async () => {
-    await workspacePass({ db, api: new FakeKube(), defaultImage: null, log: () => {} }, state);
+  const kube = new FakeKube();
+  const pass = async (now = Date.now()) => {
+    await workspacePass({ db, api: kube, defaultImage: null, log: () => {}, now: () => now }, state);
     await state.idle();
+  };
+  const addRunningPod = (id: number, pod: string, startedAt: string) => {
+    const [k1, k2] = workspaceEnvSelector("pods").split(",").map((kv) => kv.split("="));
+    kube.pods.set(pod, {
+      metadata: { name: pod, labels: { [k1![0]!]: k1![1]!, [k2![0]!]: k2![1]!, "craft.build/workspace": String(id) } },
+      spec: { nodeName: "node-a" },
+      status: { phase: "Running", containerStatuses: [{ name: "ws", ready: true, state: { running: { startedAt } } }] },
+    } as KPod);
   };
   // A workspace that is not an item session's, as an agent or the CLI requests one.
   const other = async () => await createWorkspace(db, { repo: "open-app", baseSha: "c".repeat(40), envId: "pods", owner: "cli" });
@@ -60,7 +72,7 @@ async function setup(slots = 1) {
     const callId = await queueWorkspaceCall(db, { workspaceId: id, promptId: "workspace.try", promptVersion: "1", model: "opus", tier: "top", effort: "medium", stdin: "x", timeoutSeconds: 600, maxTurns: 5, items: [] });
     await db.run(db.k.updateTable("remote_calls").set({ state: call, queued_since: call === "queued" ? Date.now() : null }).where("id", "=", callId));
   };
-  return { db, pass, other, parked, bind };
+  return { db, pass, other, parked, bind, addRunningPod };
 }
 
 test("with no claimed run, a workspace that is not an item session's takes a free slot", async () => {
@@ -168,5 +180,114 @@ test("a parked workspace whose bound call lapsed sends the capacity re-check onc
   await s.db.run(s.db.k.updateTable("remote_calls").set({ state: "cancelled" }).where("state", "=", "queued"));
   await s.pass();
   assert.ok(rechecks > first, "the new call's lapse sends its own");
+  await s.db.close();
+});
+
+test("resuming a parked workspace does not take a slot promised to a claimed run, and holds the next freed slot against new claims", async () => {
+  const t0 = Date.now();
+  const at = new Date(t0).toISOString();
+  const s = await setup(2);
+  // Fill both slots: one busy ready workspace, and one item session's workspace that then parks.
+  const busy = await s.other();
+  assert.ok(await moveWorkspace(s.db, busy, ["requested"], "ready", { pod: "ws-busy" }, t0));
+  s.addRunningPod(busy, "ws-busy", at);
+  const parked = await s.parked();
+
+  // Claim a new run for a second item: one slot is free, so the claim is promised that slot.
+  const item2 = { repo: "open-app", number: 8 };
+  const item3 = { repo: "open-app", number: 9 };
+  const session2 = await insertSession(s.db, { item: item2, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: at });
+  const task2 = await insertTask(s.db, { item: item2, kind: "implement", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "b".repeat(40) }, at);
+  assert.ok(await moveTask(s.db, task2.id, ["queued"], { state: "running", at }));
+  await insertRun(s.db, { taskId: task2.id, try: 1, runner: { login: "runner", helper: null }, callId: null, workspaceId: null, claimedAt: at });
+  assert.equal(await workspaceSlotFree(s.db, item3, t0), false, "busy workspace plus the claimed run fill both slots");
+
+  // Trying to resume the parked workspace — directly or through a leased bound call — leaves it parked and records resume_wanted_at.
+  assert.equal(await resumeWorkspace(s.db, parked, t0 + 1_000), true, "a held resume still reports the workspace as coming back");
+  let pw = (await getWorkspace(s.db, parked))!;
+  assert.equal(pw.state, "parked", "the parked workspace does not take the claimed run's promised slot");
+  assert.ok(pw.resume_wanted_at !== null, "the refused resume records resume_wanted_at");
+  await s.bind(parked, "leased");
+  await s.pass(t0 + 2_000);
+  assert.equal((await getWorkspace(s.db, parked))!.state, "parked", "a leased bound call does not push the parked row into the promised slot either");
+
+  // The claimed run requests its workspace and starts first in its promised slot (even with a leased call on the parked row).
+  const own = await createWorkspace(s.db, { repo: "open-app", baseSha: "b".repeat(40), envId: "pods", owner: `${ITEM_SESSION_WORKSPACE_OWNER} ${session2.id}` }, t0 + 3_000);
+  await updateSession(s.db, session2.id, { workspaceId: String(own), head: "b".repeat(40) });
+  assert.equal(await resumeWorkspace(s.db, parked, t0 + 3_500), true);
+  assert.equal((await getWorkspace(s.db, parked))!.state, "parked", "the parked row still waits behind the claimed run's requested workspace");
+  await s.pass(t0 + 4_000);
+  assert.equal((await getWorkspace(s.db, own))!.state, "starting", "the claimed run's workspace starts first");
+  assert.equal((await getWorkspace(s.db, parked))!.state, "parked", "the parked workspace waits until another slot frees");
+
+  // Once the busy workspace frees its slot, the held resume blocks a third claim from starving it, and then starts on the next pass.
+  assert.ok(await endWorkspace(s.db, busy, t0 + 5_000));
+  assert.equal(await workspaceSlotFree(s.db, item3, t0 + 5_000), false, "the held resume reserves the freed slot against new claims");
+  await s.pass(t0 + 6_000);
+  pw = (await getWorkspace(s.db, parked))!;
+  assert.equal(pw.state, "starting", "the parked workspace takes the freed slot");
+  assert.equal(pw.resume_wanted_at, null, "resume_wanted_at clears once the workspace resumes");
+  await s.db.close();
+});
+
+test("a claimed run resuming its own session's parked workspace is not blocked by its own promised slot", async () => {
+  const t0 = Date.now();
+  const at = new Date(t0).toISOString();
+  const s = await setup(1);
+  const parked = await s.parked();
+  const owner = (await getWorkspace(s.db, parked))!.owner!;
+  const sessionId = Number(owner.slice(ITEM_SESSION_WORKSPACE_OWNER.length + 1));
+
+  const task = await insertTask(s.db, { item, kind: "implement", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, at);
+  assert.ok(await moveTask(s.db, task.id, ["queued"], { state: "running", at, sessionId }));
+  await insertRun(s.db, { taskId: task.id, try: 1, runner: { login: "runner", helper: null }, callId: null, workspaceId: null, claimedAt: at });
+
+  assert.equal(await resumeWorkspace(s.db, parked, t0 + 1_000), true);
+  const w = (await getWorkspace(s.db, parked))!;
+  assert.equal(w.state, "requested", "the run's own promised slot does not block resuming its session's parked workspace");
+  assert.equal(w.resume_wanted_at, null);
+  await s.pass(t0 + 2_000);
+  assert.equal((await getWorkspace(s.db, parked))!.state, "starting");
+  await s.db.close();
+});
+
+test("an expired held resume stops holding a slot and is cleared by the launcher", async () => {
+  const t0 = Date.now();
+  const at = new Date(t0).toISOString();
+  const s = await setup(1);
+  const parked = await s.parked();
+  const item2 = { repo: "open-app", number: 8 };
+  const item3 = { repo: "open-app", number: 9 };
+  const task2 = await insertTask(s.db, { item: item2, kind: "implement", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "b".repeat(40) }, at);
+  assert.ok(await moveTask(s.db, task2.id, ["queued"], { state: "running", at }));
+  const run2 = await insertRun(s.db, { taskId: task2.id, try: 1, runner: { login: "runner", helper: null }, callId: null, workspaceId: null, claimedAt: at });
+
+  assert.equal(await resumeWorkspace(s.db, parked, t0), true);
+  assert.equal((await getWorkspace(s.db, parked))!.state, "parked");
+  assert.ok((await getWorkspace(s.db, parked))!.resume_wanted_at !== null);
+
+  await endRun(s.db, run2.id, { end: "cancelled", error: "stopped" }, { at: new Date(t0 + 1_000).toISOString() });
+  assert.equal(await workspaceSlotFree(s.db, item3, t0 + 1_000), false, "held resume blocks new claims while fresh");
+
+  const stale = t0 + RESUME_WANTED_MS + 1_000;
+  assert.equal(await workspaceSlotFree(s.db, item3, stale), true, "once stale, the held resume no longer holds a slot");
+  await s.pass(stale);
+  const pw = (await getWorkspace(s.db, parked))!;
+  assert.equal(pw.state, "parked", "a stale held resume with no bound call does not resume on its own");
+  assert.equal(pw.resume_wanted_at, null, "the launcher clears the stale resume_wanted_at");
+  await s.db.close();
+});
+
+test("a parked workspace resumes when the only occupied slot is an idle ready workspace", async () => {
+  const t0 = Date.now();
+  const s = await setup(1);
+  const idle = await s.other();
+  assert.ok(await moveWorkspace(s.db, idle, ["requested"], "ready", { pod: "ws-idle" }, t0 - YIELD_IDLE_MS - 1_000));
+  const parked = await s.parked();
+
+  assert.equal(await resumeWorkspace(s.db, parked, t0), true);
+  const pw = (await getWorkspace(s.db, parked))!;
+  assert.equal(pw.state, "requested", "an idle ready workspace does not block resuming into requested so yieldSlots can park it");
+  assert.equal(pw.resume_wanted_at, null);
   await s.db.close();
 });

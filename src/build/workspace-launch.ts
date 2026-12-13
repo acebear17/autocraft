@@ -81,7 +81,7 @@ import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
 import { CARGO_MARK_FILE, changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
 import { launchOrder } from "./launch-order.ts";
 import { REPLY_CHANNEL } from "./workspace-relay.ts";
-import { CALL_GRACE_MS, describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, WorkspaceInfraError, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
+import { CALL_GRACE_MS, describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWanted, tryResumeWorkspace, WorkspaceInfraError, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
 import { infraOf } from "../github/push-error.ts";
 import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
@@ -278,7 +278,7 @@ const liveRows = async (c: Ctx): Promise<WorkspaceRow[]> =>
   [...(await loadWorkspaces(c.d.db, { env: c.env.id, states: LIVE_STATES })).values()].sort((a, b) => a.id - b.id);
 
 /** Patches a row only while columns of it still hold what the pass read. */
-async function patchIf(c: Ctx, w: WorkspaceRow, whereState: WorkspaceStateName[], where: Partial<Pick<WorkspaceRow, "pvc" | "pod" | "checkpoint_error">>, set: Partial<Omit<WorkspaceRow, "id">>): Promise<boolean> {
+async function patchIf(c: Ctx, w: WorkspaceRow, whereState: WorkspaceStateName[], where: Partial<Pick<WorkspaceRow, "pvc" | "pod" | "checkpoint_error" | "resume_wanted_at">>, set: Partial<Omit<WorkspaceRow, "id">>): Promise<boolean> {
   return await patchWorkspaces(c.d.db, [{ id: w.id, whereState, where, set }]) > 0;
 }
 
@@ -297,8 +297,9 @@ async function envPass(c: Ctx): Promise<void> {
   // resumingParked), and the call was withdrawn or expired since, which no event tells. The items the claim refused check again, once per row
   // and bound call: noted with the row's remote_call_id, so a call bound after the note sends its own re-check.
   const lapsed: WorkspaceRow[] = [];
+  const checkNow = c.now();
   for (const w of c.pass.rows) {
-    if (w.state === "parked" && w.resume_tries < RESUME_TRIES && !resumesOf(c, w)) {
+    if (w.state === "parked" && w.resume_tries < RESUME_TRIES && !resumesOf(c, w) && !resumeWanted(w, checkNow)) {
       // A call bound since the row was noted (remote_call_id moved on) lapsed too, whether or not a pass saw it live.
       const noted = c.state.parkedFree.get(w.id);
       if (!noted || noted.call !== w.remote_call_id) lapsed.push(w);
@@ -511,8 +512,8 @@ async function waitParkOf(c: Ctx): Promise<WaitPark | null> {
   const cfg = await readConfig(db, [SETTINGS.workspaceWaitPark.name, SETTINGS.workspaceWaitParkGraceSec.name, SETTINGS.workspaceWaitParkWhen.name]);
   if (!cfg.workspaceWaitPark) return null;
   const graceMs = cfg.workspaceWaitParkGraceSec * 1000;
-  const pressure = c.pass.rows.some((w) => w.state === "requested") || await workspaceSlotWaiters(db) > 0;
   const now = c.now();
+  const pressure = c.pass.rows.some((w) => w.state === "requested" || (w.state === "parked" && resumeWanted(w, now))) || await workspaceSlotWaiters(db) > 0;
   // Only an idle ready workspace with no bound call can be in a gate wait; a parked one is held only by its queued call.
   const idle = c.pass.rows.filter((w) => w.state === "ready" && itemSessionOf(w) !== null && !c.pass.bound.has(w.id) && now - lastCallOf(w) >= graceMs);
   const items = new Map<number, ItemKey>();
@@ -898,7 +899,7 @@ function podFailure(pod: KPod): string {
 async function reviewWorkspaceDone(c: Ctx, w: WorkspaceRow): Promise<string | null> {
   const job = reviewWorkspaceJob(w);
   if (job === undefined) return null;
-  if (job === null) return w.state === "parked" && !resumesOf(c, w) ? "idle" : null;
+  if (job === null) return w.state === "parked" && !resumesOf(c, w) && !resumeWanted(w, c.now()) ? "idle" : null;
   const j = (await loadJobs(c.d.db, [job])).get(job);
   return jobKeepsWorkspace(j) ? null : "its job is gone";
 }
@@ -918,10 +919,24 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
   }
   if (w.state === "parked") {
     const bound = resumesOf(c, w);
+    const wanted = resumeWanted(w, now);
+    if (w.resume_wanted_at !== null && !wanted) {
+      if (await patchIf(c, w, ["parked"], { resume_wanted_at: w.resume_wanted_at }, { resume_wanted_at: null, updated_at: new Date(now).toISOString() })) {
+        await workspaceFreed(c.d.db);
+      }
+    }
     // Held while only queued (waitHolds): the claim's slot count leaves it out by the same rule (resumePending).
     if (bound && !resumePending(w, bound, !!c.waitPark?.pressure)) return;
     if (bound) {
-      if (await resumeWorkspace(c.d.db, w.id, now)) c.d.log(`workspace launcher: workspace ${w.id} resuming for call ${w.remote_call_id} (${bound})${w.pvc ? " on its volume" : "; rebuilding from base and checkpoint"}`);
+      if (await tryResumeWorkspace(c.d.db, w.id, now) === "resumed") {
+        c.d.log(`workspace launcher: workspace ${w.id} resuming for call ${w.remote_call_id} (${bound})${w.pvc ? " on its volume" : "; rebuilding from base and checkpoint"}`);
+      }
+      return;
+    }
+    if (wanted) {
+      if (await tryResumeWorkspace(c.d.db, w.id, now, { recordWait: false }) === "resumed") {
+        c.d.log(`workspace launcher: workspace ${w.id} resuming${w.pvc ? " on its volume" : "; rebuilding from base and checkpoint"}`);
+      }
       return;
     }
     // TODO(AUTO-43): also delete parked volumes oldest first when the node's disk passes 70%, once there is a disk metric.

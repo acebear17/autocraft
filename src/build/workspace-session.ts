@@ -20,7 +20,7 @@ import { queueWorkspaceCall } from "./workspace-call.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS } from "./workspace-launch.ts";
 import { availableToolchains, repoToolchain } from "./toolchain-choice.ts";
 import { OWN_CALLS, WORKSPACE_SERVER } from "./workspace-tools.ts";
-import { cleanOutput, createWorkspace, endWorkspace, execWs, getWorkspace, LIVE_STATES, refuseWarmWriter, resumeWorkspace, type WorkspaceStateName } from "./workspaces.ts";
+import { cleanOutput, createWorkspace, endWorkspace, execWs, getWorkspace, LIVE_STATES, refuseWarmWriter, tryResumeWorkspace, type WorkspaceStateName } from "./workspaces.ts";
 
 export const TRY_STEP = "workspace-try";
 export const TRY_PROMPT_ID = "workspace.try";
@@ -159,8 +159,9 @@ export async function runTrySession(ctx: StepContext): Promise<string> {
         if (!w) return await fail(`workspace ${wsId} is gone`);
         if (w.state === "ready") break;
         if (w.state === "parked") {
-          if (!await resumeWorkspace(db, wsId)) return await fail(`workspace ${wsId} is parked and could not be resumed${w.error ? `: ${w.error}` : ""}`);
-          ctx.log(`workspace ${wsId} parked; resuming it`);
+          const r = await tryResumeWorkspace(db, wsId);
+          if (r === "refused") return await fail(`workspace ${wsId} is parked and could not be resumed${w.error ? `: ${w.error}` : ""}`);
+          if (r === "resumed") ctx.log(`workspace ${wsId} parked; resuming it`);
         }
         if (!TAKEN_STATES.includes(w.state)) return await fail(`workspace ${wsId} is ${w.state}${w.error ? `: ${w.error}` : ""}`);
         if (Date.now() - waitFrom > READY_LIMIT_MS) return await fail(`workspace ${wsId} was not ready within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})`);
